@@ -40,10 +40,6 @@ const GSET: &[Gsetting] = &[
         name: "hubcron",
         max: 1,
     },
-    Gsetting {
-        name: "sgrant",
-        max: 1,
-    },
 ];
 const _: () = assert!(GSET.len() <= HUB_GSETTINGS_MAX);
 
@@ -57,7 +53,6 @@ fn gs_get(state: &HubState, name: &str) -> (i32, i64) {
         "upgradehistory" => (state.uhist_keep_setting, state.uhist_keep_ts),
         "botcron" => (state.bot_cron_setting, state.bot_cron_ts),
         "hubcron" => (state.hub_cron_setting, state.hub_cron_ts),
-        "sgrant" => (state.sgrant_setting, state.sgrant_ts),
         _ => (0, 0),
     }
 }
@@ -75,9 +70,6 @@ fn gs_put(state: &mut HubState, name: &str, v: i32, ts: i64) {
     } else if name == "hubcron" {
         state.hub_cron_setting = v;
         state.hub_cron_ts = ts;
-    } else if name == "sgrant" {
-        state.sgrant_setting = v;
-        state.sgrant_ts = ts;
     }
 }
 
@@ -225,10 +217,16 @@ pub fn gsetting_set(state: &mut HubState, name: &str, value: i32) -> bool {
 
 /// hub_gsetting_ingest(): `rest` = "<name>|<value>|<ts>".  None if it does
 /// not parse or names a setting this hub does not have, else whether it won.
+/// A retired setting (sgrant) parses and never wins.
 pub fn gsetting_ingest(state: &mut HubState, rest: &str) -> Option<bool> {
     let p1 = rest.find('|')?;
     if rest.starts_with("cr.") && rest.is_char_boundary(5) && p1 > 5 {
         return cron_ingest(state, &rest[..p1], &rest[p1 + 1..]);
+    }
+    // hs|sgrant: 2.5.4's one-time +s grant marker (pool plan D11), dropped in
+    // 2.5.5 (D9).  Read quietly as a no-op: never stored, never written back.
+    if &rest[..p1] == "sgrant" {
+        return Some(false);
     }
     let g = gs_find(&rest[..p1])?;
     let after = &rest[p1 + 1..];

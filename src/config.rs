@@ -18,7 +18,7 @@ use crate::connlimits::Group;
 use crate::consts::*;
 use crate::cstr::{atoll, now, split_fields, trunc_string};
 use crate::state::{HubState, IpAclAdd, MaskRecord, UserRecord, lww_next_ts, parse_uint};
-use crate::{access, crypto, ratelimit, storage};
+use crate::{access, crypto, storage};
 
 // ---------------------------------------------------------------------------
 // a|/o| user record codec (docs/passwordless.md §3.1)
@@ -140,6 +140,9 @@ pub fn write(state: &mut HubState) {
             &state.bind_ip
         }
     ));
+    if !state.bind_ip6.is_empty() {
+        buf.push_str(&format!("bind_ip6|{}\n", state.bind_ip6));
+    }
     if !state.public_ip.is_empty() {
         buf.push_str(&format!(
             "public|{}|{}\n",
@@ -453,16 +456,16 @@ fn load_ip_acl_line(state: &mut HubState, list: char, v: &str, console: bool) ->
         }
         None => (head, false),
     };
-    let Some(mut e) = ratelimit::ip_acl_parse(pattern) else {
+    let Some(mut e) = crate::addr::ip_acl_parse(pattern) else {
         crate::hlog_warning!(
-            "[CONFIG] Dropping invalid {name} entry '{}' (not an IPv4 address or CIDR)\n",
-            trunc_string(pattern, 41)
+            "[CONFIG] Dropping invalid {name} entry '{}' (not an IP address or CIDR)\n",
+            trunc_string(pattern, 51)
         );
         return false;
     };
     e.added = ts;
     e.console = console;
-    let r = ratelimit::ip_acl_add(state, list, &e);
+    let r = crate::addr::ip_acl_add(state, list, &e);
     if r == IpAclAdd::Full {
         crate::hlog_warning!(
             "[CONFIG] {name} full ({MAX_IP_ACL_ENTRIES}); dropping {}\n",
@@ -783,6 +786,7 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
         match k {
             "port" => state.port = crate::cstr::atoi(v),
             "bind_ip" => state.bind_ip = trunc_string(v, 64),
+            "bind_ip6" => state.bind_ip6 = trunc_string(v, 64),
             // public|<ip>|<ts>: only ever a looked-up global IPv4 address
             "public" => {
                 let (ip, at) = v.split_once('|').unwrap_or((v, ""));

@@ -283,20 +283,6 @@ pub struct Revoked {
     pub del_ts: i64,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct PendingOpRequest {
-    pub request_id: String,
-    pub requester_uuid: String,
-    pub target_uuid: String,
-    pub channel: String,
-    /// FD to send the response back to (-1 if a local bot).
-    pub origin_fd: i32,
-    /// ...and that link's conn_serial.
-    pub origin_serial: u64,
-    pub timestamp: i64,
-    pub active: bool,
-}
-
 /// One election (see CMD_CHAN_PROBE).  `from_fd` is the peer the question
 /// came from (-1: this hub started it); `admin_fd` the console owed the
 /// answer.
@@ -354,6 +340,18 @@ pub struct ChanElectHub {
     pub asked: i64,
     pub ready: i64,
     pub tried: bool,
+}
+
+/// `bot move` asked here for a bot on another hub (CMD_BOT_MOVE_REQ): the
+/// console waiting on the home hub's answer.  C `bot_move_wait[]`.
+#[derive(Clone, Debug, Default)]
+pub struct BotMoveWait {
+    pub active: bool,
+    pub id: String,
+    pub who: String,
+    pub admin_fd: i32,
+    pub admin_serial: u64,
+    pub deadline: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -447,17 +445,21 @@ pub struct IpRateLimit {
 
 /// IP allow/deny list entry (admin opcodes 0x38-0x3D).  The lists are local to
 /// this hub: never replicated to peers, never pushed to bots; config lines
-/// `w|<pattern>|<ts>` (allow) and `x|<pattern>|<ts>` (deny).  IPv4 only (the
-/// hub listens on AF_INET).  `pattern` is canonical: a bare address, or
-/// network/N with the host bits cleared; net/mask are its parsed form.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `w|<pattern>|<ts>` (allow) and `x|<pattern>|<ts>` (deny), `wc|`/`xc|` for
+/// the console scope.  IPv4 or IPv6 (2.5.5 H4).  `pattern` is canonical
+/// (`addr::ip_format` of the network, host bits cleared): a bare address, or
+/// network/N when N is shorter than the family's 32 / 128 bits.
+/// family/net/prefix are its parsed form (IPv4 in net[0..4]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpAcl {
-    pub pattern: [u8; IP_ACL_PATTERN_MAX],
-    pub pattern_len: usize,
-    /// Host byte order.
-    pub net: u32,
-    /// Host byte order.
-    pub mask: u32,
+    /// Canonical text, at most IP_ACL_PATTERN_MAX - 1 bytes.
+    pub pattern: String,
+    /// Network bytes, host bits cleared.
+    pub net: [u8; 16],
+    /// `crate::addr::IpFam`: V4 or V6 (V4 when default-built, never stored so).
+    pub family: crate::addr::IpFam,
+    /// 0..=32 (V4) or 0..=128 (V6).
+    pub prefix: u8,
     pub added: i64,
     /// D27: applies only once the first bytes say SSH (`wc|`/`xc|` lines).
     pub console: bool,
@@ -465,24 +467,16 @@ pub struct IpAcl {
 
 impl IpAcl {
     pub fn pattern(&self) -> &str {
-        std::str::from_utf8(&self.pattern[..self.pattern_len]).unwrap_or("")
+        &self.pattern
     }
 
-    pub fn set_pattern(&mut self, s: &str) -> bool {
-        let b = s.as_bytes();
-        if b.len() >= IP_ACL_PATTERN_MAX {
-            return false;
-        }
-        self.pattern = [0; IP_ACL_PATTERN_MAX];
-        self.pattern[..b.len()].copy_from_slice(b);
-        self.pattern_len = b.len();
-        true
-    }
-
-    /// Same network, prefix and scope — how add refuses a duplicate and
-    /// remove finds its target.
+    /// Same family, network, prefix and scope — how add refuses a duplicate
+    /// and remove finds its target (hub_addr.c ip_acl_find).
     pub fn same_net(&self, other: &IpAcl) -> bool {
-        self.net == other.net && self.mask == other.mask && self.console == other.console
+        self.family == other.family
+            && self.prefix == other.prefix
+            && self.net == other.net
+            && self.console == other.console
     }
 }
 
@@ -833,7 +827,7 @@ impl UpgradePhase {
 
 /// `pending_upgrade_t`: the network upgrade this hub is driving, if any.
 ///
-/// Modeled on [`PendingOpRequest`]: a run carries its own id, routes its
+/// Modeled on the old op request table: a run carries its own id, routes its
 /// status back down `origin_fd`, and every node it touches gets a row.
 /// Volatile on purpose — a hub that restarts mid-run has no business
 /// resuming someone else's plan; it comes back with the freeze flag still set
@@ -894,7 +888,7 @@ pub struct RecentPurge {
     pub received_at: i64,
 }
 
-/// Track recently seen OP_FORWARD_REQUEST ids to prevent packet storms.
+/// Track recently seen forwarded request ids to prevent packet storms.
 #[derive(Clone, Debug, Default)]
 pub struct SeenForward {
     pub request_id: String,
@@ -1044,7 +1038,7 @@ pub struct BotRoster {
 /// loop can rely on numeric ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lane {
-    /// CMD_OP_REQUEST/GRANT/FAILED, CMD_OP_FORWARD_*
+    /// Elections, upgrade control, CHAN_* answers.
     Urgent = 0,
     /// Small per-key deltas (b|uuid|h|...), global add/del
     Delta = 1,
@@ -1296,6 +1290,8 @@ pub struct HubClient {
     pub bot_irc_link: String,
     /// 005 NETWORK= (IRC_LINK 4th field), "" = unknown.
     pub bot_irc_network: String,
+    /// A malformed server report was logged (once a link).
+    pub pool_report_bad_noted: bool,
     /// CMD_BOT_CHAN_STATE, "" = none.
     pub bot_chan_state: String,
     /// "c" / "rs", empty = unreported.
@@ -1442,6 +1438,7 @@ impl HubClient {
             bot_irc_entry: String::new(),
             bot_irc_link: String::new(),
             bot_irc_network: String::new(),
+            pool_report_bad_noted: false,
             bot_chan_state: String::new(),
             bot_variant: String::new(),
             bot_cron: String::new(),
@@ -1568,6 +1565,13 @@ pub struct HubState {
     /// What the listener actually bound at startup: bind_ip / port changed
     /// since take effect on the next start (the console's "pending").
     pub listen_ip: String,
+    /// 2.5.5 H4: a second, IPv6-only listener beside an IPv4 bind_ip
+    /// (config `bind_ip6|`, "" = none; takes effect at the next start).
+    pub bind_ip6: String,
+    /// The bind_ip6 listener, or None.
+    pub listener6: Option<TcpListener>,
+    /// What bind_ip6 bound, or "".
+    pub listen_ip6: String,
     pub listen_port: i32,
     /// This hub's public IPv4 address as the DNS "what is my address"
     /// servers see it (`pubip`): looked up at -setup, every start and daily,
@@ -1633,9 +1637,10 @@ pub struct HubState {
     /// Permanent: never purged (`revoke`).
     pub revoked: Vec<Revoked>,
 
-    pub pending_op_requests: Vec<PendingOpRequest>,
     pub pending_chan_requests: Vec<PendingChanRequest>,
     pub chan_elections: Vec<ChanElect>,
+    /// Remote `bot move`s in flight (admin::bot_move_tick).
+    pub bot_move_wait: Vec<BotMoveWait>,
     /// "Election table full": when the last warning went out, and the
     /// refusals counted since (elect::full_note / full_flush).
     pub ce_full_at: i64,
@@ -1657,9 +1662,6 @@ pub struct HubState {
     pub hub_cron_setting: i32,
     pub bot_cron_ts: i64,
     pub hub_cron_ts: i64,
-    /// hs|sgrant: 1 once every +b admin was given +s (server pool plan D11).
-    pub sgrant_setting: i32,
-    pub sgrant_ts: i64,
     /// Server pool (pool.rs, volatile): the wrong-network strike lists per
     /// entry, the bots' server orders, and the `server rebalance force`
     /// waves this hub drives.
@@ -1762,7 +1764,7 @@ pub struct HubState {
     pub purge_floor: i64,
     pub purge_floor_until: i64,
 
-    /// OP_FORWARD_REQUEST deduplication: an LRU ring of MAX_SEEN_FORWARD_IDS
+    /// Forwarded-request deduplication: an LRU ring of MAX_SEEN_FORWARD_IDS
     /// slots prevents infinite re-broadcast storms.
     pub seen_forwards: Vec<SeenForward>,
     /// Next slot to write (ring index).
@@ -1878,6 +1880,9 @@ impl HubState {
             port: 0,
             bind_ip: String::new(),
             listen_ip: String::new(),
+            bind_ip6: String::new(),
+            listener6: None,
+            listen_ip6: String::new(),
             listen_port: 0,
             public_ip: String::new(),
             public_ip_at: 0,
@@ -1908,9 +1913,9 @@ impl HubState {
             floor_warned: false,
             peers: Vec::new(),
             revoked: Vec::new(),
-            pending_op_requests: vec![PendingOpRequest::default(); MAX_PENDING_OP_REQUESTS],
             pending_chan_requests: vec![PendingChanRequest::default(); MAX_PENDING_CHAN_REQUESTS],
             chan_elections: vec![ChanElect::default(); MAX_CHAN_ELECTIONS],
+            bot_move_wait: vec![BotMoveWait::default(); BOT_MOVE_SLOTS],
             ce_full_at: 0,
             ce_full_n: 0,
             rollcalls: vec![HubRollcall::default(); MAX_ROLLCALLS],
@@ -1954,8 +1959,6 @@ impl HubState {
             hub_cron_setting: 0,
             bot_cron_ts: 0,
             hub_cron_ts: 0,
-            sgrant_setting: 0,
-            sgrant_ts: 0,
             pool_strikes: vec![crate::pool::PoolStrikes::default(); MAX_POOL_SERVERS],
             pool_linked: Vec::new(),
             pool_order: Default::default(),

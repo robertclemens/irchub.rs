@@ -124,10 +124,11 @@ pub fn should_initiate_scheduled_purge(state: &HubState) -> bool {
 /// each block is `ip:port:uuid:name|<peer>,<peer>,...;` — our own block
 /// first, then any block a peer reported that we do not already carry.
 pub fn broadcast_mesh_state(state: &mut HubState) {
+    // The address as host:port text ("[v6]:port" for IPv6, 2.5.5 H4:
+    // process_mesh_state reads both).
     let mut payload = format!(
-        "{}:{}:{}:{}|",
-        state.bind_ip,
-        state.port,
+        "{}:{}:{}|",
+        crate::addr::hostport(&state.bind_ip, i64::from(state.port)),
         if state.hub_uuid.is_empty() {
             "-"
         } else {
@@ -149,10 +150,10 @@ pub fn broadcast_mesh_state(state: &mut HubState) {
                 .clients
                 .iter()
                 .any(|c| c.typ == ClientType::Hub && c.authenticated && c.fd == p.fd);
+        // ip:port:is_up:uuid:friendly_name, (ip:port as host:port text)
         let block = format!(
-            "{}:{}:{}:{}:{},",
-            p.ip,
-            p.port,
+            "{}:{}:{}:{},",
+            crate::addr::hostport(&p.ip, i64::from(p.port)),
             i32::from(is_up),
             if p.uuid.is_empty() { "-" } else { &p.uuid },
             if p.friendly_name.is_empty() {
@@ -172,7 +173,7 @@ pub fn broadcast_mesh_state(state: &mut HubState) {
 
     // Aggregate gossip from peers: add any block whose owner we do not
     // already list.
-    let my_sig = format!("{}:{}", state.bind_ip, state.port);
+    let my_sig = crate::addr::hostport(&state.bind_ip, i64::from(state.port));
     let gossips: Vec<String> = state
         .peers
         .iter()
@@ -263,25 +264,47 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
     // Gossip shape: connected:total:bots:bot_list|ip:port:uuid:friendly_name|...
     let Some(bar) = payload.find('|') else { return };
     let mesh_start = &payload[bar + 1..];
-    // Parse: ip:port:uuid:friendly_name|
-    let f: Vec<&str> = mesh_start.splitn(4, ':').collect();
-    // As C's "%255[^:]:%d:...": nothing past a port that is not a number.
-    let port_ok = f.len() >= 2 && {
-        let (_, m) = crate::cstr::strtoll(f[1]);
-        m > 0 && m == f[1].len()
+    // Parse: ip:port:uuid:friendly_name|.  2.5.5 H4: an IPv6 hub sends
+    // "[v6]:port:..."; the bracketed address is skipped as one field (only
+    // the uuid and name are used).  An unterminated bracket reads no fields.
+    use crate::cstr::{Fmt, sscanf};
+    const TAIL: [Fmt; 5] = [
+        Fmt::Int,
+        Fmt::Lit(":"),
+        Fmt::Set(63, b":"),
+        Fmt::Lit(":"),
+        Fmt::Set(63, b"|"),
+    ];
+    let (fields, cv) = if mesh_start.starts_with('[') {
+        let rb = mesh_start.find(']');
+        let bar = mesh_start.find('|');
+        match rb {
+            Some(rb) if mesh_start[rb + 1..].starts_with(':') && bar.is_none_or(|b| rb < b) => {
+                // the address counts as the first field
+                let cv = sscanf(&mesh_start[rb + 2..], &TAIL);
+                (1 + cv.len(), cv)
+            }
+            _ => (0, Vec::new()),
+        }
+    } else {
+        // "%255[^:]:%d:%63[^:]:%63[^|]", the address dropped from the list
+        let mut fmt = vec![Fmt::Set(255, b":"), Fmt::Lit(":")];
+        fmt.extend_from_slice(&TAIL);
+        let mut cv = sscanf(mesh_start, &fmt);
+        let n = cv.len();
+        if n > 0 {
+            cv.remove(0);
+        }
+        (n, cv)
     };
-    if f.len() < 3 || !port_ok {
-        return;
-    }
-    let remote_uuid = trunc_string(f[2], 64);
-    let remote_name = if f.len() >= 4 {
-        trunc_string(
-            match f[3].find('|') {
-                Some(i) => &f[3][..i],
-                None => f[3],
-            },
-            64,
-        )
+    // cv: port, uuid, name (as many as were read)
+    let remote_uuid = if fields >= 3 {
+        cv[1].s().to_string()
+    } else {
+        String::new()
+    };
+    let remote_name = if fields >= 4 {
+        cv[2].s().to_string()
     } else {
         String::new()
     };
@@ -391,11 +414,6 @@ pub(crate) fn peer_version_str(state: &HubState, ci: usize) -> String {
         .unwrap_or_default()
 }
 
-fn peer_takes_sync_digest(state: &HubState, ci: usize) -> bool {
-    let v = peer_version_str(state, ci);
-    !v.is_empty() && crate::update::version_cmp(&v, SYNC_DIGEST_MIN_HUB) != std::cmp::Ordering::Less
-}
-
 fn sd_send(state: &mut HubState, ci: usize, text: &[u8]) {
     if let Some(m) = QueuedMsg::new(CMD_SYNC_DIGEST, Lane::Bulk, text)
         && queue::enqueue(&mut state.clients[ci], m)
@@ -422,8 +440,9 @@ fn sd_push(state: &mut HubState, ci: usize, packet: &str, kinds: &[Vec<u8>], all
 }
 
 /// One periodic anti-entropy round: to each peer the digest of `full`, or
-/// the full state to a peer older than SYNC_DIGEST_MIN_HUB and on every
-/// SYNC_DIGEST_FULL_EVERY-th round (S2).  C `hub_anti_entropy_round`.
+/// the full state to a peer whose version is not known yet, on every
+/// SYNC_DIGEST_FULL_EVERY-th round (S2, the backstop: 2.5.5 D2) and when the
+/// digest cannot be built.  C `hub_anti_entropy_round`.
 pub fn anti_entropy_round(state: &mut HubState, full: &str) {
     let dg = crate::sync_digest::digest(full.as_bytes());
     let lane = if full.len() > 1024 {
@@ -432,7 +451,7 @@ pub fn anti_entropy_round(state: &mut HubState, full: &str) {
         Lane::Delta
     };
     for ci in state.peer_clients() {
-        let digest = dg.is_some() && peer_takes_sync_digest(state, ci) && {
+        let digest = dg.is_some() && peer_version_level(state, ci) == 2 && {
             let c = &mut state.clients[ci];
             c.sd_rounds = c.sd_rounds.wrapping_add(1);
             !c.sd_rounds.is_multiple_of(SYNC_DIGEST_FULL_EVERY)
@@ -540,55 +559,6 @@ pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
     }
 }
 
-/// Whether a connected bot running `version` takes N|/S| in its config
-/// (POOL_MIN_BOT).  C `hub_bot_version_takes_pool`.
-pub fn bot_version_takes_pool(version: &str) -> bool {
-    !version.is_empty()
-        && crate::update::version_cmp(version, POOL_MIN_BOT) != std::cmp::Ordering::Less
-}
-
-/// Whether peer `ci` takes server pool N|/S| sync lines (POOL_MIN_HUB).  An
-/// older hub reads an unknown sync key as "uuid|key|..." and stores a
-/// phantom bot named "N" or "S", so those lines never reach it.  C
-/// `peer_takes_pool`.
-pub fn peer_takes_pool(state: &HubState, ci: usize) -> bool {
-    let v = peer_version_str(state, ci);
-    !v.is_empty() && crate::update::version_cmp(&v, POOL_MIN_HUB) != std::cmp::Ordering::Less
-}
-
-/// N|, S|, the hs|sgrant marker and a bot's pm| (b|<uuid>|pm|...): new in
-/// POOL_MIN_HUB.  `l` is the rest of the payload from a line's start.
-fn line_is_pool(l: &[u8]) -> bool {
-    (l.len() >= 2 && (l[0] == b'N' || l[0] == b'S') && l[1] == b'|')
-        || l.starts_with(b"hs|sgrant|")
-        || (l.len() > 2 + 36 + 4
-            && l[0] == b'b'
-            && l[1] == b'|'
-            && &l[2 + 36..2 + 36 + 4] == b"|pm|")
-}
-
-/// `payload` without its N|/S| lines; None when it has none (send it as it
-/// is).  C `strip_pool_lines`.
-fn strip_pool_lines(payload: &str) -> Option<String> {
-    let b = payload.as_bytes();
-    let mut starts = Vec::new();
-    let mut at = 0;
-    for line in payload.split_inclusive('\n') {
-        starts.push(at);
-        at += line.len();
-    }
-    if !starts.iter().any(|&i| line_is_pool(&b[i..])) {
-        return None;
-    }
-    let mut out = String::with_capacity(payload.len());
-    for (line, &i) in payload.split_inclusive('\n').zip(&starts) {
-        if !line_is_pool(&b[i..]) {
-            out.push_str(line);
-        }
-    }
-    Some(out)
-}
-
 /// One sync payload onto peer `ci`'s queue (every sync to a peer goes
 /// through it).  Held, not sent, while the peer's version is not known:
 /// `peer_sync_release` sends the full state once it is.  C
@@ -608,12 +578,6 @@ pub fn peer_enqueue_sync(
         }
         return;
     }
-    let stripped = if peer_takes_pool(state, ci) {
-        None
-    } else {
-        strip_pool_lines(payload)
-    };
-    let payload = stripped.as_deref().unwrap_or(payload);
     if payload.is_empty() {
         return;
     }
@@ -1308,7 +1272,7 @@ fn sync_bot_entry(state: &mut HubState, ptr: &str, cnt: &mut SyncCounters) {
     if stored {
         cnt.updates += 1;
         // seen/t are hub-side metadata; bots don't consume them.
-        if key != "seen" && key != "t" && key != "pm" {
+        if key != "seen" && key != "t" {
             cnt.bot_push_updates += 1;
         }
         let line = format!("b|{uuid}|{key}|{val}|{ts}\n");
@@ -1716,20 +1680,6 @@ pub fn execute_purge(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strip_pool_lines_for_old_peers() {
-        let u = "11111111-2222-3333-4444-555555555555";
-        let p = format!(
-            "c|#a||add|1\nS|x|2\nN|main|3\nhs|sgrant|1|4\nhs|autopurge|0|4\nb|{u}|pm|9|5\nb|{u}|n|nick|5\n"
-        );
-        let o = strip_pool_lines(&p).unwrap();
-        assert_eq!(
-            o,
-            format!("c|#a||add|1\nhs|autopurge|0|4\nb|{u}|n|nick|5\n")
-        );
-        assert!(strip_pool_lines("c|#a||add|1\n").is_none());
-    }
 
     /// A hub with authenticated peer links s (fd 10), x (fd 11), y (fd 12).
     fn three_peers() -> (HubState, Vec<std::net::TcpListener>) {

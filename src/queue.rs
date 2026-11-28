@@ -372,15 +372,11 @@ mod tests {
     fn urgent_overflow_is_fatal_others_drop_oldest() {
         let mut c = client();
         for i in 0..MAX_QUEUE_PER_LANE {
-            let m = QueuedMsg::new(
-                CMD_OP_FORWARD_REQUEST,
-                Lane::Urgent,
-                format!("{i}").as_bytes(),
-            )
-            .unwrap();
+            let m = QueuedMsg::new(CMD_CHAN_ELECT_FWD, Lane::Urgent, format!("{i}").as_bytes())
+                .unwrap();
             assert!(enqueue(&mut c, m));
         }
-        let m = QueuedMsg::new(CMD_OP_FORWARD_REQUEST, Lane::Urgent, b"over").unwrap();
+        let m = QueuedMsg::new(CMD_CHAN_ELECT_FWD, Lane::Urgent, b"over").unwrap();
         assert!(!enqueue(&mut c, m));
 
         for i in 0..MAX_QUEUE_PER_LANE {

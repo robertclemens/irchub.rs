@@ -59,7 +59,11 @@ impl Counts {
     /// and those from `ip`.
     fn count_pre(&self, ip: &str) -> (usize, usize) {
         let live = self.pre.iter().filter(|p| !p.dropped);
-        (live.clone().count(), live.filter(|p| p.ip == ip).count())
+        let k = crate::addr::limit_key(ip); // IPv6: per /64 (H4)
+        (
+            live.clone().count(),
+            live.filter(|p| crate::addr::limit_key(&p.ip) == k).count(),
+        )
     }
 
     fn unregister(&mut self, id: u64) {

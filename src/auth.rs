@@ -472,6 +472,7 @@ pub fn disconnect_client(state: &mut HubState, ci: usize) {
     if state.clients[ci].internal {
         let serial = state.clients[ci].conn_serial;
         crate::elect::forget_admin(state, serial);
+        crate::admin::bot_move_forget_admin(state, fd, serial);
     }
     // fd -1: a socket handed to the SSH console, not a disconnect.
     if fd >= 0 {

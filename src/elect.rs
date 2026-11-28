@@ -136,14 +136,14 @@ fn count(e: &ChanElect, st: u8) -> usize {
     e.bots.iter().filter(|b| b.st == st).count()
 }
 
-/// A hub version that takes ELECT_END and batched own-op elections.
+/// A hub that takes ELECT_END and batched own-op elections: every hub the
+/// mesh admits (floor 2.5.4), so only "version known" is asked.
 fn version_new(v: &str) -> bool {
     !v.is_empty()
-        && crate::update::version_cmp(v, CHAN_ELECT_BATCH_MIN_HUB) != std::cmp::Ordering::Less
 }
 
 /// Every hub this one knows (gossip and its own links) runs
-/// CHAN_ELECT_BATCH_MIN_HUB or newer: only then may own op be batched.
+/// a known version: only then may own op be batched.
 fn batch_ok(state: &HubState) -> bool {
     state
         .mesh_hubs
@@ -1642,6 +1642,7 @@ pub fn process_elect_fwd(state: &mut HubState, ci: usize, payload: &str) {
         return;
     };
     if id.is_empty()
+        || requester.is_empty() // ADMIN, a bot's or a user's uuid: never empty (2.5.5 D5)
         || !(chan_kind_valid(&kind)
             || kind == "op"
             || kind == "mode"

@@ -25,7 +25,6 @@ pub const MAX_BUFFER: usize = 16384;
 pub const SALT_SIZE: usize = 16;
 pub const GCM_IV_LEN: usize = 12;
 pub const GCM_TAG_LEN: usize = 16;
-pub const MAX_PENDING_OP_REQUESTS: usize = 500;
 /// PBKDF2-HMAC-SHA256 rounds for the .irchub.cnf and .irchub.pass keys
 /// (OWASP's 2023 figure).  2.5.0 moved both files here from 100k; every
 /// release since carries min_from 2.5.0 or later, so only this count is read.
@@ -41,8 +40,10 @@ pub const BOT_PROTO_USER_FLAGS: i32 = 3;
 /// with a "upgrade it by hand" line.  2.5.2 raised it to 2.5.1 (every node
 /// reads only PBKDF2 600k files, reports K|, and has dropped .pass.prev);
 /// 2.5.4 to 2.5.3: every node speaks the sequenced link framing, presence v2
-/// and the hub roll call, and every bot takes tree deltas.
-pub const MESH_MIN_VERSION: &str = "2.5.3";
+/// and the hub roll call, and every bot takes tree deltas; 2.5.5 to 2.5.4:
+/// every node speaks the server pool, sync digests, config deltas and
+/// request-id channel requests.
+pub const MESH_MIN_VERSION: &str = "2.5.4";
 pub const KEY_FP_LEN: usize = 19; // "ab12:cd34:ef56:7890"
 pub const HUB_PID_FILE: &str = ".irchub.pid";
 pub const HUB_PASS_FILE: &str = ".irchub.pass";
@@ -124,8 +125,7 @@ pub const PURGE_ID_HEX: usize = 16;
 /// Seconds a purge refuses re-creating older tombstones (the purge floor).
 pub const PURGE_FLOOR_HOLD: i64 = 600;
 
-// OP_FORWARD_REQUEST deduplication — prevents packet storms
-pub const OP_FORWARD_TTL_SECONDS: i64 = 60;
+// Forwarded-id deduplication ring — prevents packet storms
 pub const MAX_SEEN_FORWARD_IDS: usize = 256;
 /// The longest key the ring is given: the plan keys ("pb:<driver>:<step>",
 /// "pc:<started>:<at>") are built in 96-byte buffers.  A key cut to fit would
@@ -143,7 +143,7 @@ pub const HIDEPINGPONG: bool = true;
 /// the bots tree and the one every upgrade comparison is made against.
 pub const HUB_VERSION: &str = match option_env!("IRCHUB_VERSION") {
     Some(v) => v,
-    None => "2.5.4",
+    None => "2.5.5",
 };
 
 /// Signed-release channel for the hub (irchub-releases).  Same Ed25519 key
@@ -238,7 +238,8 @@ pub const CMD_ADMIN_SET_PUBKEY: u8 = 0x1E;
 pub const CMD_ADMIN_SYNC_MESH: u8 = 0x1F;
 pub const CMD_ADMIN_CREATE_BOT: u8 = 0x32; // 50 decimal
 pub const CMD_ADMIN_REKEY_BOT: u8 = 0x20;
-pub const CMD_ADMIN_DISCONNECT_BOT: u8 = 0x21;
+/// 0x21 was CMD_ADMIN_DISCONNECT_BOT (`bot kick`, home hub only); retired in
+/// 2.5.5 for `bot move <bot> hub` (CMD_ADMIN_BOT_MOVE, any hub).  Reserved.
 pub const CMD_ADMIN_BOT_STATUS: u8 = 0x22;
 pub const CMD_BOT_KEY_UPDATE: u8 = 0x40;
 
@@ -259,13 +260,14 @@ pub const CMD_ADMIN_SET_BOT_PASS: u8 = 0x30; // RETIRED
 pub const CMD_ADMIN_OP_USER: u8 = 0x31;
 
 // Bot-to-bot op commands (via hub)
-pub const CMD_OP_REQUEST: u8 = 0x28;
-pub const CMD_OP_GRANT: u8 = 0x29;
-pub const CMD_OP_FAILED: u8 = 0x2A;
-pub const CMD_OP_FORWARD_REQUEST: u8 = 0x33;
-pub const CMD_OP_FORWARD_GRANT: u8 = 0x34;
-pub const CMD_OP_FORWARD_FAILED: u8 = 0x35;
-pub const CMD_PEER_REKEY_BOT: u8 = 0x42;
+// 0x28-0x2A (CMD_OP_REQUEST / _GRANT / _FAILED) and 0x33-0x35
+// (CMD_OP_FORWARD_REQUEST / _GRANT / _FAILED) were the pre-election op path: a
+// bot naming another bot to op it, routed hub to hub.  The channel-request
+// election (CMD_CHAN_REQUEST op) replaced it in 2.5.4; removed in 2.5.5.
+// Never reuse the values.
+// 0x42 was CMD_PEER_REKEY_BOT (a peer-forwarded bot rekey, never sent: bot keys
+// are per bot and rekey is bot-local); its reject-only handler went in 2.5.5.
+// Never reuse the value.
 pub const CMD_BOT_RELAY: u8 = 0x50;
 pub const CMD_BOT_MSG: u8 = 0x51;
 
@@ -308,7 +310,7 @@ pub const CMD_ADMIN_SET_USERKEY: u8 = 0x55;
 /// volatile runtime facts: parking them in the LWW config would persist them
 /// to disk, replicate them with tombstones, drag them through the purge
 /// policy and leave a dead hub's bots reading "online, uptime 40d" forever.
-/// They also do not belong in the per-bot ingest whitelist {t,n,h,pub,seen,d,hl,pm}
+/// They also do not belong in the per-bot ingest whitelist {t,n,h,pub,seen,d,hl}
 /// -- that bound is what makes the payload ceilings below provable.
 ///
 /// So presence rides its own gossip: every hub reports the bots currently
@@ -321,12 +323,13 @@ pub const CMD_BOT_TREE: u8 = 0x58;
 /// ---- Channel-access requests (unban / invite / key) -----------------------
 /// A bot locked out of a managed channel (474 banned, 473 invite-only, 475
 /// bad key) asks the mesh to let it back in.  The requesting bot supplies only
-/// `kind|channel`; the hub fills in the requester's nick and hostmask from its
+/// `kind|channel|rid`; the hub fills in the requester's nick and hostmask from its
 /// own `n`/`h` records for that authenticated UUID.  Mirrors ircbot/bot.h.
 pub const CMD_CHAN_REQUEST: u8 = 0x59;
-pub const CMD_CHAN_ACTION: u8 = 0x5A;
+// 0x5A (CMD_CHAN_ACTION, a blind fan-out to every bot) and 0x5C
+// (CMD_CHAN_FWD_REQUEST, its hub to hub flood) were removed in 2.5.5; never
+// reuse the values.
 pub const CMD_CHAN_REPLY: u8 = 0x5B;
-pub const CMD_CHAN_FWD_REQUEST: u8 = 0x5C;
 pub const CMD_CHAN_FWD_REPLY: u8 = 0x5D;
 
 // ---- Channel-request election (docs/plans/2026-10-07_chan_election_plan.md
@@ -340,7 +343,7 @@ pub const CMD_CHAN_FWD_REPLY: u8 = 0x5D;
 // one hub with a ready bot (ELECT_DO -> ELECT_DONE, along the same path).
 // A bot that has not answered when CHAN_ELECT_PROBE_WAIT runs out counts as
 // a no ("no answer"): every bot the mesh admits answers probes, so it is
-// never sent a blind old-style CMD_OP_GRANT / CMD_CHAN_ACTION (that skipped
+// never sent a blind old-style op grant / chan action (that skipped
 // +bitch).  Mirrors irchub/hub.h.
 //   PROBE      hub->bot  eid|kind|channel
 //   PROBE_ACK  bot->hub  eid|1| or eid|0|reason
@@ -533,8 +536,26 @@ pub const CMD_BOT_MOVE: u8 = 0x98;
 pub const CMD_BOT_CHAN_STATE: u8 = 0x9A;
 /// Hub -> Bot: dial this pinned hub next (bot move).
 pub const CMD_BOT_HUB_MOVE: u8 = 0x9B;
-/// Console: bot move <bot> hub|server <to>.
+/// Console: bot move <bot> hub [<to>]|server <to>.
 pub const CMD_ADMIN_BOT_MOVE: u8 = 0x9C;
+/// 2.5.5 `bot move` from any hub (plan H2).  A console hub the bot is not on
+/// floods `"<id>|<ts>|<origin hub uuid>|<admin uuid>|<bot uuid>|<kind>|<to>"`
+/// (deduplicated by id, dropped past CFG_RESYNC_TTL, only to 2.5.5 peers).
+/// The bot's home hub re-checks the admin's +b from its own copy of the user
+/// record, acts, and floods `"<id>|<origin hub uuid>|<reply text>"` back; the
+/// origin hands the reply to the console that asked (BOT_MOVE_WAIT s, else
+/// bot.no_answer).  kind hub with an empty `<to>` drops the bot's link (the
+/// old `bot kick`; CMD_ADMIN_DISCONNECT_BOT 0x21 is retired and reserved).
+pub const CMD_BOT_MOVE_REQ: u8 = 0x9D;
+/// Hub <-> Hub flood back to the origin.
+pub const CMD_BOT_MOVE_ANS: u8 = 0x9E;
+pub const BOT_MOVE_MIN_HUB: &str = "2.5.5";
+/// s the console waits for the home hub.
+pub const BOT_MOVE_WAIT: i64 = 15;
+/// remote moves in flight on one hub.
+pub const BOT_MOVE_SLOTS: usize = 8;
+/// reply text carried back.
+pub const BOT_MOVE_ANS_MAX: usize = 2048;
 /// Bots moved at once (and <= a quarter of those up).
 pub const REBALANCE_WAVE_MAX: usize = 5;
 /// s a wave may take before the next.
@@ -548,12 +569,11 @@ pub const CFG_RESYNC_TTL: i64 = 60;
 /// Hub <-> hub, point-to-point: `"v|1\n"` + one `"s|<kind>|<records>|<sha256hex>\n"`
 /// per record kind (sync_digest.rs) in place of the periodic full state, or
 /// `"r|<kind>[,<kind>...]\n"` / `"r|*\n"` to pull a peer's records of those
-/// kinds.  Only to a peer at SYNC_DIGEST_MIN_HUB or later; every
-/// SYNC_DIGEST_FULL_EVERY-th round is full anyway (2.5.4 only), and a kind
+/// kinds.  A peer whose version is not known yet gets the full round; so
+/// does every SYNC_DIGEST_FULL_EVERY-th round (the backstop), and a kind
 /// still differing after SYNC_DIGEST_STUCK repaired rounds sends the whole
 /// state both ways.  As hub.h.
 pub const CMD_SYNC_DIGEST: u8 = 0x94;
-pub const SYNC_DIGEST_MIN_HUB: &str = "2.5.4";
 pub const SYNC_DIGEST_FULL_EVERY: u32 = 6;
 pub const SYNC_DIGEST_STUCK: u32 = 3;
 pub const SYNC_DIGEST_WARN_EVERY: i64 = 3600;
@@ -621,11 +641,10 @@ pub const MAX_CHAN_ELECTIONS: usize = 64;
 pub const CHAN_ELECT_RESERVE: usize = 16;
 /// Own-op batching: an origin op election gathers the local bots' own op
 /// requests for its channel CHAN_ELECT_BATCH_WAIT s before it probes, up to
-/// CHAN_ELECT_BATCH_MAX bots; only when every hub known runs
-/// CHAN_ELECT_BATCH_MIN_HUB (which also gates ELECT_END).
+/// CHAN_ELECT_BATCH_MAX bots; only when every hub known has
+/// reported its version (which also gates ELECT_END; floor 2.5.4).
 pub const CHAN_ELECT_BATCH_WAIT: i64 = 1;
 pub const CHAN_ELECT_BATCH_MAX: usize = 32;
-pub const CHAN_ELECT_BATCH_MIN_HUB: &str = "2.5.4";
 /// "Election table full": one warning, then a count every this many s.
 pub const CHAN_ELECT_FULL_LOG: i64 = 60;
 pub const CHAN_ELECT_REASON_MAX: usize = 48;
@@ -924,16 +943,6 @@ pub const POOL_R_LINE_MAX_CFG: usize = 2 + 8 + 4 + 4 + 3 + 4 + 64 * (36 + 1) + 2
 pub const POOL_RECORDS_MAX: usize = MAX_NETWORKS * POOL_N_LINE_MAX_CFG
     + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX_CFG
     + POOL_R_LINE_MAX_CFG;
-/// The oldest hub a peer must run to be sent N|/S| sync lines, and the oldest
-/// bot sent them in its config.  A 2.5.3 hub reads an unknown sync key as a
-/// per-bot line and creates a phantom bot "S"/"N".
-pub const POOL_MIN_HUB: &str = "2.5.4";
-pub const POOL_MIN_BOT: &str = "2.5.4";
-/// s after a bot's first migration offer (its 2.5.3 s| lines, stamp 0) that
-/// more of it is taken under opt 'h': one offer spans a few CMD_CONFIG_PUSH
-/// frames.  After it, never again (per-bot pm|, mesh-wide).  2.5.5 drops the
-/// opt 'h' exception.
-pub const POOL_MIGRATE_WINDOW: i64 = 300;
 /// `global_entries`: the old c/m/o rows (MAX_BOT_ENTRIES), then C, D, B, N, S.
 pub const MAX_GLOBAL_ENTRIES: usize = MAX_BOT_ENTRIES
     + MAX_CHANNELS
@@ -985,11 +994,11 @@ pub const USER_ACCESS_MIGRATE_TS: i64 = 1;
 // sent (payloads carry only real records at real sizes).
 //
 // They are true hard bounds because ingest is bounded: per-bot state is
-// restricted to the whitelist {t,n,h,pub,seen,d,hl,pm} with per-key value caps in
+// restricted to the whitelist {t,n,h,pub,seen,d,hl} with per-key value caps in
 // storage::update_entry, so a bot has at most BOT_SYNC_FIELDS entries whose
 // lines never approach value[1024].  Keep this shared contract identical with
 // ircbot/bot.h (MAX_CONFIG_PAYLOAD).
-/// {t,n,h,pub,seen,d,hl,pm} = 8, +slack; hl has its own HL_LINE_MAX.
+/// {t,n,h,pub,seen,d,hl} = 7, +slack (pm went in 2.5.5); hl has its own HL_LINE_MAX.
 pub const BOT_SYNC_FIELDS: usize = 9;
 pub const GLOBAL_LINE_MAX: usize = 1088;
 pub const BOT_FIELD_LINE: usize = 320;
@@ -1110,10 +1119,9 @@ pub const MAX_BULK_PAYLOAD: usize = if MAX_CONFIG_PAYLOAD > MAX_SYNC_PAYLOAD {
 pub const BOT_PRESENCE_INTERVAL: i64 = 60;
 // Every bot (MESH_MIN_VERSION 2.5.3) applies CMD_BOT_TREE_DELTA and checks
 // the tree hash a keepalive PING carries ("t|<fnv64hex>").
-/// Bots from this version take CMD_CONFIG_DELTA and check the config hash a
-/// keepalive carries ("c|<sha256hex>", a second line after any t|); older
-/// ones get full pushes and t| alone.
-pub const CFG_DELTA_MIN_BOT: &str = "2.5.4";
+/// Every bot (MESH_MIN_VERSION 2.5.4) takes CMD_CONFIG_DELTA and checks the
+/// config hash a keepalive carries ("c|<sha256hex>", a second line after any
+/// t|) once it holds a base.
 /// Change pushes are coalesced: news from the mesh (peer gossip, links, TTL
 /// expiry) reaches bots at most once per BOT_TREE_COALESCE — it is already up
 /// to a gossip interval old — while a change to this hub's own bots goes out
@@ -1197,8 +1205,17 @@ pub const DELTA_HARD_BUDGET_BPS: i64 = 64 * 1024;
 
 // ---- IP allow/deny list entries --------------------------------------------
 pub const MAX_IP_ACL_ENTRIES: usize = 64;
-pub const IP_ACL_PATTERN_MAX: usize = 19; // "255.255.255.255/32" + NUL
-pub const IP_ACL_LINE_MAX: usize = 48; // w|<pattern>|<ts>\n
+pub const IP_ACL_PATTERN_MAX: usize = 44; // canonical: 39-char IPv6 + "/128" + NUL
+pub const IP_ACL_INPUT_MAX: usize = 50; // typed / loaded: 45-char IPv6 text + "/128" + NUL
+pub const IP_ACL_LINE_MAX: usize = 72; // xc|<pattern>|<20-char ts>\n + NUL (C IP_ACK_LINE_MAX)
+
+// ---- IP literals and host:port text (hub_addr.h, 2.5.5 H4) ------------------
+/// Longest canonical IP text + NUL ("ffff:...:ffff" is 39; INET6_ADDRSTRLEN).
+pub const HUB_IP_TEXT_MAX: usize = 46;
+/// Longest IP literal text taken as input (bound before any parse).
+pub const HUB_IP_INPUT_MAX: usize = 64;
+/// "[" + 63-byte host + "]:" + 5 port digits + NUL: any ip[64] field fits.
+pub const HUB_HOSTPORT_MAX: usize = 72;
 
 pub const CONFIG_WRITE_DEBOUNCE_S: i64 = 5;
 

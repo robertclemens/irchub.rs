@@ -199,19 +199,12 @@ fn bot_config_hash(payload: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// A bot that applies CMD_CONFIG_DELTA and checks the keepalive config hash
-/// (CFG_DELTA_MIN_BOT and up); as C `bot_takes_cfg_deltas`.
-pub fn bot_takes_cfg_deltas(c: &crate::state::HubClient) -> bool {
-    !c.bot_version.is_empty()
-        && crate::update::version_cmp(&c.bot_version, CFG_DELTA_MIN_BOT) != std::cmp::Ordering::Less
-}
-
 fn hex32(h: &[u8; 32]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// send_config_to_bot(): queue this bot its config on its BULK lane — a
-/// delta of the text it holds (S, `cfg_base`) when it takes them, else the
+/// delta of the text it holds (S, `cfg_base`) when there is one, else the
 /// full text.
 ///
 /// Coalesced on a per-bot key so a burst of
@@ -239,8 +232,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
         c.cfg_hold_at = 0;
     }
     let id = state.clients[ci].id.clone();
-    let pool = crate::mesh::bot_version_takes_pool(&state.clients[ci].bot_version);
-    let payload = Zeroizing::new(storage::generate_bot_payload(state, &id, pool));
+    let payload = Zeroizing::new(storage::generate_bot_payload(state, &id));
     if payload.is_empty() {
         crate::hlog_warning!(
             "[HUB] No config to send to {id}\n",
@@ -254,11 +246,11 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
         return;
     }
 
-    // A delta against S when the bot takes them and S is known.
+    // A delta against S when S is known (every bot takes them: floor 2.5.4).
     let delta = {
         let c = &state.clients[ci];
         match &c.cfg_base {
-            Some(base) if !force && bot_takes_cfg_deltas(c) => {
+            Some(base) if !force => {
                 use sha2::{Digest, Sha256};
                 let nh: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
                 let cap = payload.len() * crate::cfg_delta::CFG_DELTA_MAX_PCT / 100
@@ -624,46 +616,6 @@ fn push_sync(state: &mut HubState, s: &mut String, fd: i32, line: &str) {
     s.push_str(line);
 }
 
-/// A bot's migration of its 2.5.3 s| list (stamp-0 S| lines, sent once on
-/// its first pool-aware link): the first such line stamps pm|<now> on the
-/// bot, mesh-wide; under opt 'h' its lines are taken for POOL_MIGRATE_WINDOW
-/// after that, never later (2.5.5 ends this opt 'h' exception).  False also
-/// for a bot with no record.  C `pool_migrate_gate`.
-fn pool_migrate_gate(state: &mut HubState, ci: usize, buf: &mut String, updates: &mut u32) -> bool {
-    let id = state.clients[ci].id.clone();
-    let fd = state.clients[ci].fd;
-    let Some(b) = state.bots.iter().find(|b| b.uuid == id) else {
-        return false;
-    };
-    let pm = b.entry("pm").map(|e| e.value.clone());
-    let now_ts = crate::cstr::now();
-    let Some(pm) = pm else {
-        let v = now_ts.to_string();
-        let ts = crate::state::lww_next_ts(0);
-        if !crate::storage::update_entry(state, &id, "pm", &v, "", "", ts) {
-            return false;
-        }
-        *updates += 1;
-        push_sync(state, buf, fd, &format!("b|{id}|pm|{v}|{ts}\n"));
-        crate::hlog_info!(
-            "[POOL] {} is migrating its s| list to the pool\n",
-            state.who_client(ci)
-        );
-        return true;
-    };
-    #[cfg(feature = "test-hooks")]
-    // A sandbox cannot wait 5 minutes to see a second offer refused.
-    let window = std::env::var("IRCHUB_TEST_POOL_MIGRATE_WINDOW")
-        .ok()
-        .map(|v| i64::from(crate::cstr::atoi(&v)))
-        .filter(|v| *v > 0)
-        .unwrap_or(POOL_MIGRATE_WINDOW);
-    #[cfg(not(feature = "test-hooks"))]
-    let window = POOL_MIGRATE_WINDOW;
-    let (first, used) = crate::cstr::strtoll(&pm);
-    used == pm.len() && first <= now_ts && now_ts - first <= window
-}
-
 /// The v| protocol a config push carries (0 when unreadable), -1 when it has
 /// no v| line.
 fn push_proto(payload: &str) -> i64 {
@@ -900,19 +852,12 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
             }
             'S' => {
                 // Server pool entry (plan §4): storage::pool_bot_write holds
-                // the rules.  A stamp-0 line is the bot's migration of its s|
-                // list: pool_migrate_gate marks the first one (pm|) and says
-                // whether opt 'h' still takes it.
-                let migrate_ok = data.rfind('|').is_some_and(|b| &data[b + 1..] == "0")
-                    && pool_migrate_gate(state, ci, &mut sync_buffer, &mut updates);
+                // the rules.  A stamp-0 line is the bot's offer of its own s|
+                // list; opt 'h' drops it (2.5.5 A1).
                 let who = state.who_client(ci);
-                if let Some((sval, sts)) = crate::storage::pool_bot_write(
-                    state,
-                    &who,
-                    data,
-                    hub_only_mutations,
-                    migrate_ok,
-                ) {
+                if let Some((sval, sts)) =
+                    crate::storage::pool_bot_write(state, &who, data, hub_only_mutations)
+                {
                     updates += 1;
                     push_sync(state, &mut sync_buffer, fd, &format!("S|{sval}|{sts}\n"));
                 }
@@ -1178,6 +1123,17 @@ fn process_bot_delta(state: &mut HubState, ci: usize, payload: &str) {
     if state.opt(OPT_HUB_ONLY_MUTATIONS) && matches!(key.as_str(), "a" | "o" | "m" | "c" | "p") {
         crate::hlog_warning!(
             "[HUB] opt 'h' active: REJECTED bot delta '{key}' from {id} (hub-authoritative)\n",
+            id = state.who_client(ci)
+        );
+        return;
+    }
+    // 2.5.5 A1 defence in depth: of the per-bot keys the store takes, a bot
+    // writes only its own nick (n), hostmask (h), public key (pub) and hub
+    // list (hl).  t / seen / d are the hub's own metadata; under opt 'h' a
+    // bot may not set them either.
+    if state.opt(OPT_HUB_ONLY_MUTATIONS) && matches!(key.as_str(), "t" | "seen" | "d") {
+        crate::hlog_warning!(
+            "[HUB] opt 'h' active: REJECTED bot delta '{key}' from {id} (hub metadata)\n",
             id = state.who_client(ci)
         );
         return;
@@ -1470,7 +1426,6 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
             send_config_to_bot(state, ci, true);
         }
         CMD_BOT_DELTA => process_bot_delta(state, ci, payload),
-        CMD_OP_REQUEST => opflow::process_op_request(state, ci, payload),
         CMD_CHAN_REQUEST => opflow::process_chan_request(state, ci, payload),
         CMD_USER_CHAN_REQUEST => crate::elect::process_user_chan_request(state, ci, payload),
         CMD_CHAN_REPLY => opflow::process_chan_reply(state, ci, payload),
@@ -1781,9 +1736,6 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
                 mesh::peer_sync_release(state, ci);
             }
         }
-        CMD_OP_FORWARD_REQUEST => opflow::process_forward_op_request(state, ci, payload),
-        CMD_OP_FORWARD_GRANT => opflow::process_forward_op_grant(state, payload),
-        CMD_OP_FORWARD_FAILED => opflow::process_forward_op_failed(state, payload),
         CMD_BOT_RELAY_FWD => process_peer_bot_relay(state, ci, payload),
         CMD_ACTIVITY => crate::activity::process(state, ci, payload),
         CMD_UPGRADE_HISTORY => crate::uhist::process(state, ci, payload),
@@ -1791,11 +1743,12 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         CMD_UPGRADE_FORGET => upgrade::peer_forget(state, ci, payload),
         CMD_CFG_RESYNC => peer_cfg_resync(state, ci, payload),
         CMD_BOT_MOVE => crate::pool::peer_bot_move(state, ci, payload),
+        CMD_BOT_MOVE_REQ => crate::admin::peer_bot_move_req(state, ci, payload),
+        CMD_BOT_MOVE_ANS => crate::admin::peer_bot_move_ans(state, ci, payload),
         CMD_SYNC_DIGEST => mesh::process_sync_digest(state, ci, payload),
         CMD_PRESENCE2 => crate::presence2::rx(state, ci, payload),
         CMD_HUB_ROLLCALL => crate::rollcall::peer_rollcall(state, ci, payload),
         CMD_HUB_ROLLCALL_ACK => crate::rollcall::peer_rollcall_ack(state, ci, payload),
-        CMD_CHAN_FWD_REQUEST => opflow::process_forward_chan_request(state, ci, payload),
         CMD_CHAN_FWD_REPLY => opflow::process_forward_chan_reply(state, ci, payload),
         CMD_CHAN_ELECT_FWD => crate::elect::process_elect_fwd(state, ci, payload),
         CMD_CHAN_ELECT_ACK => crate::elect::process_elect_ack(state, ci, payload),
@@ -1832,12 +1785,6 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
             }
         }
         CMD_UPGRADE_STAGE => upgrade::process_peer_stage(state, ci, payload),
-        // v3: per-bot independent keys.  A peer-forwarded bot rekey would
-        // carry a private key, so it is rejected.
-        CMD_PEER_REKEY_BOT => crate::hlog_warning!(
-            "[HUB] Rejected CMD_PEER_REKEY_BOT from peer {}: per-bot independent keys; rekey is bot-local.\n",
-            state.clients[ci].ip
-        ),
         CMD_SYNC_REQUEST => {
             // The peer is asking for our full state immediately.
             crate::hlog_debug!(

@@ -14,6 +14,7 @@
 //! | `hub_pubip.c`     | `pubip`                                           |
 //! | `hub_connlimits.c`| `connlimits`                                      |
 //! | `hub_main.c`      | `main.rs`, `logging`, `net`, `tool`               |
+//! | `hub_addr.c`      | `addr` (IP literals, host:port, allow/deny lists) |
 //! | `hub_logic.c`     | `queue`, `ratelimit`, `auth`, `presence`, `mesh`, |
 //! |                   | `opflow`, `admin`, `client`, `activity`           |
 //! | `hub_console*.c`  | `console` (`mod.rs` core side, `ssh`, `ui`)       |
@@ -27,6 +28,7 @@
 
 pub mod access;
 pub mod activity;
+pub mod addr;
 pub mod admin;
 pub mod auth;
 pub mod cfg_delta;
@@ -40,6 +42,7 @@ pub mod crypto;
 pub mod cstr;
 pub mod elect;
 pub mod elf_needs;
+pub mod field_codec;
 pub mod glob_overlap;
 pub mod logging;
 pub mod mesh;

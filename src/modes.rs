@@ -565,6 +565,14 @@ pub fn ban_protected(state: &HubState, mask: &str) -> (ModesStatus, String) {
     if mask.is_empty() {
         return (ModesStatus::BadMask, String::new());
     }
+    // Masks and hosts are stored escaped (plan H3): match them raw, so a
+    // '?' covers a '|' as it does on IRC.  The C hub decodes into a
+    // BAN_MASK_MAX + MAX_MASK_LEN + 1 buffer.
+    let rawmask = crate::field_codec::unescape(mask);
+    if rawmask.len() > BAN_MASK_MAX + MAX_MASK_LEN {
+        return (ModesStatus::BadMask, String::new());
+    }
+    let mask: &str = &rawmask;
     // Trusted bots: the hostmask each one reported (a literal host, not a
     // pattern: matched one-sided).
     for b in &state.bots {
@@ -574,6 +582,7 @@ pub fn ban_protected(state: &HubState, mask: &str) -> (ModesStatus, String) {
         let Some(h) = bot_entry_value(b, "h", MAX_MASK_LEN) else {
             continue;
         };
+        let h = crate::field_codec::unescape(&h);
         if h.is_empty() || !glob_match(mask, &h) {
             continue;
         }
@@ -589,7 +598,7 @@ pub fn ban_protected(state: &HubState, mask: &str) -> (ModesStatus, String) {
         let Some(u) = state.user_records.iter().find(|u| u.uuid == m.uuid) else {
             continue;
         };
-        if !u.is_active || !hostmask_overlap(mask, &m.mask) {
+        if !u.is_active || !hostmask_overlap(mask, &crate::field_codec::unescape(&m.mask)) {
             continue;
         }
         return (ModesStatus::Protected, format!("user {}", u.name));

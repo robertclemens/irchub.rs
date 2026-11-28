@@ -519,7 +519,6 @@ enum Pre {
     #[default]
     None,
     BotDel,
-    BotKick,
     PeerDel,
     Opt,
     UserDel,
@@ -759,6 +758,18 @@ struct CmdDef {
     args: Option<&'static str>,
 }
 
+const POOL_ADD_USAGE: &str = "server add <host[:port]> [weight=<1-100>] [max=<0-100>]";
+const POOL_SET_USAGE: &str = "server set <host[:port]|uuid> [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]";
+
+/// A server setting typed as two words ("port 6697"): the words server add
+/// and server set take (C `pool_set_key`).
+fn pool_set_key(w: &[u8], add: bool) -> bool {
+    const KEYS: [&[u8]; 4] = [b"weight", b"max", b"enabled", b"port"];
+    KEYS.iter()
+        .position(|k| *k == w)
+        .is_some_and(|i| !add || i < 2)
+}
+
 macro_rules! cmd {
     ($c:expr, $s:expr, $op:expr, $b:expr, $n:expr, $o:expr, $cf:expr, $pre:expr, $fx:expr, $u:expr, $h:expr, $a:expr) => {
         CmdDef {
@@ -789,8 +800,7 @@ const CMDS: &[CmdDef] = &[
     cmd!("bot", Some("revoked"), CMD_ADMIN_LIST_REVOKED, B::None, 0, 0, Cf::None, Pre::None, "", "bot revoked", "deleted bots: told to wipe their config if they ever connect", None),
     cmd!("bot", Some("add"), CMD_ADMIN_CREATE_BOT, B::Pipe, 3, 0, Cf::None, Pre::None, "", "bot add <nick> <uuid> <key>", "register a bot from the identity its -setup printed", Some("uuid and key: run ./ircbot -id on the bot's host")),
     cmd!("bot", Some("del"), CMD_ADMIN_DEL, B::Arg, 1, 0, Cf::Yn, Pre::BotDel, "", "bot del <uuid|nick>", "delete a bot everywhere for good (asks y/N; wipes its config and stops it)", None),
-    cmd!("bot", Some("kick"), CMD_ADMIN_DISCONNECT_BOT, B::Arg, 1, 0, Cf::Yn, Pre::BotKick, "", "bot kick <uuid|nick>", "drop its connection to this hub (asks y/N; it reconnects)", None),
-    cmd!("bot", Some("move"), CMD_ADMIN_BOT_MOVE, B::Pipe, 3, 0, Cf::None, Pre::None, "", "bot move <uuid|nick> hub|server <to>", "move a bot to another of its hubs, or its IRC link to another pool server", Some("run it on the bot's hub; hub list shows where bots are")),
+    cmd!("bot", Some("move"), CMD_ADMIN_BOT_MOVE, B::Pipe, 2, 1, Cf::None, Pre::None, "", "bot move <uuid|nick> hub [<to>] | server <to>", "move a bot to another of its hubs, or its IRC link to another pool server; hub with no <to> drops its hub link (it dials a hub of its list)", Some("works from any hub; hub list shows where bots are")),
     cmd!("bot", Some("rekey"), CMD_ADMIN_REKEY_BOT, B::Arg, 1, 0, Cf::None, Pre::None, "", "bot rekey <uuid>", "how to rekey a bot (only the bot can)", None),
     cmd!("bot", Some("resync"), CMD_ADMIN_BOT_RESYNC, B::Arg, 1, 0, Cf::None, Pre::None, "", "bot resync <uuid|nick|all>", "send a bot (or every bot) its whole config again, from whichever hub it is on", None),
     cmd!("bot", Some("tree"), CMD_CONSOLE, B::Fixed, 0, 0, Cf::None, Pre::None, "get|tree", "bot tree", "every hub and bot as a tree", None),
@@ -799,7 +809,7 @@ const CMDS: &[CmdDef] = &[
     cmd!("hub", Some("list"), CMD_ADMIN_LIST_PEERS, B::None, 0, 0, Cf::None, Pre::None, "", "hub list", "the other hubs, the mesh links and their health", None),
     cmd!("hub", Some("add"), CMD_ADMIN_ADD_PEER, B::PeerAdd, 5, 0, Cf::None, Pre::None, "", "hub add <ip> <port> <uuid> <name|-> <key>", "link another hub", Some("uuid and key: hub show or ./irchub -id on that hub")),
     cmd!("hub", Some("del"), CMD_ADMIN_DEL_PEER, B::Arg, 1, 0, Cf::Yn, Pre::PeerDel, "", "hub del <uuid|name>", "unlink a hub from this hub only (shows which hubs and bots still list it; asks y/N)", None),
-    cmd!("hub", Some("set"), 0, B::HubSet, 0, 3, Cf::None, Pre::None, "", "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; cron: every hub, or one until the next global", None),
+    cmd!("hub", Some("set"), 0, B::HubSet, 0, 3, Cf::None, Pre::None, "", "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, bindip6, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; cron: every hub, or one until the next global", None),
     cmd!("hub", Some("sync"), CMD_ADMIN_SYNC_MESH, B::None, 0, 0, Cf::None, Pre::None, "", "hub sync", "send a full sync to every linked hub", None),
     cmd!("hub", Some("stats"), CMD_ADMIN_STATS, B::None, 0, 0, Cf::None, Pre::None, "", "hub stats", "traffic, connections and maintenance timers", None),
     cmd!("hub", Some("rekey"), CMD_ADMIN_REGEN_KEYS, B::None, 0, 0, Cf::Type, Pre::None, "", "hub rekey", "new hub keypair; every other hub and bot must re-learn it", None),
@@ -833,8 +843,8 @@ const CMDS: &[CmdDef] = &[
     cmd!("channel", Some("kick"), CMD_ADMIN_KICK_USER, B::ChanKick, 2, 0, Cf::None, Pre::None, "", "channel kick <#chan> <nick> [reason]", "have one opped bot kick a user (never a bot or authorised user)", None),
     cmd!("channel", Some("ban"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "channel ban <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "the same as ban add: list a ban, and one opped bot sets it now", None),
     cmd!("server", Some("list"), CMD_ADMIN_POOL, B::Pool, 0, 0, Cf::None, Pre::None, "", "server list", "the IRC servers every hub-managed bot dials from, and the bots on each", None),
-    cmd!("server", Some("add"), CMD_ADMIN_POOL, B::Pool, 1, 2, Cf::None, Pre::None, "", "server add <host[:port]> [weight=<1-100>] [max=<0-100>]", "add a server to the pool (or bring back a removed one)", None),
-    cmd!("server", Some("set"), CMD_ADMIN_POOL, B::Pool, 2, 3, Cf::None, Pre::None, "", "server set <host[:port]|uuid> weight=<1-100> max=<0-100> enabled=on|off", "change one server's weight, cap or whether bots use it", None),
+    cmd!("server", Some("add"), CMD_ADMIN_POOL, B::Pool, 1, 4, Cf::None, Pre::None, "", POOL_ADD_USAGE, "add a server to the pool (or bring back a removed one)", None),
+    cmd!("server", Some("set"), CMD_ADMIN_POOL, B::Pool, 2, 8, Cf::None, Pre::None, "", POOL_SET_USAGE, "change one server's weight, cap, port or whether bots use it", None),
     cmd!("server", Some("del"), CMD_ADMIN_POOL, B::Pool, 1, 1, Cf::Yn, Pre::None, "", "server del <host[:port]|uuid> [force]", "remove a server (asks y/N; the last usable one only with force)", None),
     cmd!("server", Some("clear"), CMD_ADMIN_POOL, B::Pool, 1, 0, Cf::None, Pre::None, "", "server clear <host[:port]|uuid>", "undo a wrong-network flag", None),
     cmd!("server", Some("order"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server order [nick|uuid]", "the server order the hubs gave each bot: its first server, where it is now", None),
@@ -884,7 +894,7 @@ const GROUPS: [(&str, &str); 12] = [
 #[rustfmt::skip]
 const CMD_FLAGS: &[(&str, &str, &str)] = &[
     ("bot", "add", "b"),
-    ("bot", "del", "b"), ("bot", "kick", "b"), ("bot", "rekey", "b"),
+    ("bot", "del", "b"), ("bot", "rekey", "b"),
     ("bot", "move", "b"),
     ("bot", "resync", "b"),
     ("bot", "set", "b"),
@@ -1013,14 +1023,13 @@ const CMD_HELP: &[CmdHelp] = &[
                                 bot is told to wipe its config and exit, now if it is connected, else whenever it next \
                                 connects to any hub; its uuid can never be added again"),
      concat!("bot del alpha\nbot del ", ex_uuid!())),
-    ("bot", Some("kick"), Some("uuid|nick\ta connected bot's uuid or its nick (Tab completes both); asks y/N; \
-                                 it reconnects"),
-     concat!("bot kick alpha\nbot kick ", ex_uuid!())),
-    ("bot", Some("move"), Some("uuid|nick\ta bot connected to this hub (Tab completes both)\n\
-                                hub|server\thub: another hub in the bot's own hub list (a key it pinned); server: a \
-                                usable server of the pool\n\
-                                to\tthe hub's name or uuid, or the server's host[:port]"),
-     "bot move alpha hub hub2\nbot move alpha server irc2.example.net:6667"),
+    ("bot", Some("move"), Some("uuid|nick\ta connected bot, on this hub or any other (Tab completes both); \
+                                the bot's own hub does the move, and checks your +b itself\n\
+                                hub|server\thub: another hub in the bot's own hub list (a key it pinned) that is linked to \
+                                the bot's hub; server: a usable server of the pool\n\
+                                to\tthe hub's name or uuid, or the server's host[:port].  hub with no <to> drops the bot's \
+                                hub link: it dials a hub of its list again (maybe the same one)"),
+     "bot move alpha hub hub2\nbot move alpha hub\nbot move alpha server irc2.example.net:6667"),
     ("bot", Some("rekey"), Some("uuid\tthe bot's uuid; prints how to rekey it on its host"),
      concat!("bot rekey ", ex_uuid!())),
     ("bot", Some("resync"), Some("uuid|nick|all\tthe bot's uuid or its nick (Tab completes both), or all.  \
@@ -1063,13 +1072,14 @@ const CMD_HELP: &[CmdHelp] = &[
                                 to run on each (hub del there, -hub on the bot)"),
      concat!("hub del east\nhub del ", ex_uuid!())),
     ("hub", Some("set"),
-     Some("setting\tname, bindip, port, pubkey or autopurge; alone it shows them all. ssh and conn \
+     Some("setting\tname, bindip, bindip6, port, pubkey or autopurge; alone it shows them all. ssh and conn \
            are this hub's connection limits: hub set ssh | hub set conn show them; ssh <name> \
            <value|default> changes one (ssh: preauth preauthip sessions grace authtries idle \
            authfail connect block cmdrate; conn: perip churn authfail startups). N:S is N per S seconds; \
            block doubles per repeat within 24 h up to 24 h. A change applies to the next \
            connection\n\
-           value\tname: this hub's name · bindip: the address it listens on · port: 1-65535 · \
+           value\tname: this hub's name · bindip: the address it listens on · bindip6: a second, \
+           IPv6-only one beside an IPv4 bindip (off = none) · port: 1-65535 · \
            pubkey: the key its private key derives (a new key is hub rekey) · \
            autopurge: days to keep tombstones, 0 = off\n\
            #|uuid|name key\ta linked hub (its number in hub list, its uuid, or its name), then \
@@ -1233,13 +1243,17 @@ const CMD_HELP: &[CmdHelp] = &[
     ("server", Some("add"),
      Some("host[:port]\tthe server; no port = 6667; 6697 is TLS\n\
            weight=\t1-100 (default 1): a weight-2 server takes twice the bots\n\
-           max=\t0-100 (default 0, no cap): bots on it before others are preferred"),
+           max=\t0-100 (default 0, no cap): at most this many bots start on it"),
      "server add irc.example.net\nserver add irc.example.net:6697 weight=2 max=20"),
     ("server", Some("set"),
-     Some("host[:port]|uuid\tas server list shows it\nweight=\t1-100\nmax=\t0-100 (0 = no cap)\n\
+     Some("host[:port]|uuid\tas server list shows it (a host alone: its only entry)\n\
+           weight=\t1-100: its share of the bots\nmax=\t0-100 (0 = no cap): at most this many start on it\n\
            enabled=\toff: no bot dials it (bots on it stay); on: back in use\n\
-           force\twith enabled=off on the last usable server"),
-     "server set irc.example.net weight=3\nserver set irc.example.net enabled=off"),
+           port=\t1-65535: move it to another port (6697 = TLS)\n\
+           force\twith enabled=off on the last usable server\n\
+           key value\tthe same as key=value (port 6697); several in one line"),
+     "server set irc.example.net weight=3\nserver set irc.example.net enabled=off\n\
+      server set irc.example.net port 6697"),
     ("server", Some("del"),
      Some("host[:port]|uuid\tas server list shows it; bots on it stay until they disconnect\n\
            force\tneeded for the last usable server: without one no bot can reconnect"),
@@ -1313,7 +1327,6 @@ const ARG_COMP: &[ArgComp] = &[
     ("bot", Some("show"), Some(0), Ck::BotNick),
     ("server", Some("order"), Some(0), Ck::BotNick),
     ("bot", Some("del"), Some(0), Ck::BotNick),
-    ("bot", Some("kick"), Some(0), Ck::BotOn),
     ("bot", Some("move"), Some(0), Ck::BotOn),
     ("bot", Some("move"), Some(1), Ck::Words("hub server")),
     ("bot", Some("rekey"), Some(0), Ck::Bot),
@@ -1350,7 +1363,7 @@ const ARG_COMP: &[ArgComp] = &[
         "server",
         Some("set"),
         None,
-        Ck::Words("weight= max= enabled=on enabled=off force"),
+        Ck::Words("weight= max= enabled=on enabled=off port= force"),
     ),
     ("server", Some("del"), Some(1), Ck::Words("force")),
     (
@@ -1424,7 +1437,7 @@ fn netset_words(p1: &[u8], p2: &[u8]) -> &'static str {
 /// hub set <setting> | ssh <name> <value> | conn <name> <value> | <hub> key <key>
 fn hubset_words(pos: usize, p1: &[u8], p2: &[u8]) -> &'static str {
     if pos == 0 {
-        "name bindip port pubkey autopurge ssh conn cron"
+        "name bindip bindip6 port pubkey autopurge ssh conn cron"
     } else if pos == 1 && eq_ic(p1, "cron") {
         "global" // and the hubs' names and uuids
     } else if pos == 2 && eq_ic(p2, "cron") {
@@ -1434,7 +1447,7 @@ fn hubset_words(pos: usize, p1: &[u8], p2: &[u8]) -> &'static str {
     } else if pos == 1 && eq_ic(p1, "conn") {
         "perip churn authfail startups"
     } else if pos == 1
-        && !["name", "bindip", "port", "pubkey", "autopurge"]
+        && !["name", "bindip", "bindip6", "port", "pubkey", "autopurge"]
             .iter()
             .any(|w| eq_ic(p1, w))
     {
@@ -2567,6 +2580,9 @@ struct Words {
     w: Vec<(usize, usize)>,
     /// words past MAX_WORDS were left over
     more: bool,
+    /// 2.5.5 H3: a name argument's escaped form, in place of its word (the
+    /// `w` offsets still point into the line as typed)
+    esc: Vec<Option<Vec<u8>>>,
 }
 
 impl Words {
@@ -2594,7 +2610,8 @@ impl Words {
             p += 1;
         }
         let more = p < buf.len();
-        Words { buf, w, more }
+        let esc = vec![None; w.len()];
+        Words { buf, w, more, esc }
     }
 
     fn n(&self) -> usize {
@@ -2602,9 +2619,53 @@ impl Words {
     }
 
     fn get(&self, i: usize) -> &[u8] {
+        if let Some(e) = &self.esc[i] {
+            return e;
+        }
         let (s, e) = self.w[i];
         &self.buf[s..e]
     }
+}
+
+/// 2.5.5 H3 (C `name_arg`): is argument k (0 = the first after the command
+/// words) a nick, a channel or a mask?  Those may hold '|' and go out
+/// escaped.
+fn name_arg(c: &CmdDef, ws: &Words, argi: usize, k: usize) -> bool {
+    const T: [(&str, &str, u32); 21] = [
+        ("bot", "show", 1),
+        ("bot", "del", 1),
+        ("bot", "move", 1),
+        ("bot", "resync", 1),
+        ("bot", "add", 1),
+        ("server", "order", 1),
+        ("user", "chan", 4),
+        ("user", "mask", 4),
+        ("channel", "show", 1),
+        ("channel", "who", 1),
+        ("channel", "add", 1),
+        ("channel", "del", 1),
+        ("channel", "mode", 1),
+        ("channel", "set", 1),
+        ("channel", "op", 3),
+        ("channel", "invite", 3),
+        ("channel", "kick", 3),
+        ("channel", "ban", 3),
+        ("ban", "list", 1),
+        ("ban", "add", 3),
+        ("ban", "del", 3),
+    ];
+    let Some(sub) = c.sub else {
+        return false;
+    };
+    if k > 30 {
+        return false;
+    }
+    if c.cmd == "bot" && sub == "set" {
+        return k == 1 && argi < ws.n() && eq_ic(ws.get(argi), "cron");
+    }
+    T.iter()
+        .find(|t| t.0 == c.cmd && t.1 == sub)
+        .is_some_and(|t| (t.2 >> k) & 1 != 0)
 }
 
 fn find_cmd(ws: &Words) -> Option<(&'static CmdDef, usize)> {
@@ -2673,7 +2734,7 @@ fn flag_cmds(f: u8) -> String {
 
 /// (path, brief, usage, text, examples): generated from irchub hub_console_ui.c TOPICS
 #[rustfmt::skip]
-const TOPICS: &[(&str, &str, &str, &str, &str); 44] = &[
+const TOPICS: &[(&str, &str, &str, &str, &str); 58] = &[
     ("bot set flood", "how many commands, messages or CTCPs a bot takes before it acts", "bot set flood <cmd|msg|ctcp> <N:S|off|default>", "N:S = more than N in S seconds trips it (N 1-1000, S 1-3600); off = no limit; default = back to the built-in.\ncmd counts per user: extras are dropped, 3x the rate ignores the user.  msg and ctcp count per host: the host is ignored for ignoretime.  Every bot on every hub gets the same values.", "bot set flood cmd 10:30\nbot set flood msg off\nbot set flood ctcp default"),
     ("bot set ignoretime", "how long a flooding host or user stays ignored", "bot set ignoretime <min|default>", "Minutes, 1-1440; default = back to the built-in 10 min.  Every bot gets the same value.", "bot set ignoretime 20\nbot set ignoretime default"),
     ("bot set sendq", "how fast a bot talks to its IRC server", "bot set sendq <B:I|default>", "B lines (1-100) at once, then one every I ms (0-10000, 0 = no delay); default = back to the built-in 10:100.  Every bot gets the same value.", "bot set sendq 5:250\nbot set sendq default"),
@@ -2681,6 +2742,7 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 44] = &[
     ("bot resync all", "every bot, from whichever hub each is on", "bot resync all", "Sends every bot its whole config again instead of only what changed.", "bot resync all"),
     ("hub set name", "this hub's name", "hub set name <name>", "A-Z a-z 0-9 . _ -, 1-63 characters.", "hub set name west"),
     ("hub set bindip", "the address this hub listens on", "hub set bindip <ip>", "Takes effect at the next restart; hub set shows the pending value until then.", "hub set bindip 0.0.0.0"),
+    ("hub set bindip6", "a second, IPv6-only address to listen on", "hub set bindip6 <v6 address|off>", "Beside an IPv4 bindip, for a host with several addresses (bindip :: already takes both families).  Takes effect at the next restart; off removes it.", "hub set bindip6 2001:db8::10"),
     ("hub set port", "the port this hub listens on", "hub set port <1-65535>", "Takes effect at the next restart; bots and hubs that dial this hub need the new port.", "hub set port 6697"),
     ("hub set pubkey", "store this hub's public key again", "hub set pubkey <key>", "The 88-character key its private key derives; refused if it does not match.  A new key is hub rekey.", "hub set pubkey O7Eu2jwpjbXeJVl/VNkk8uF+eKJq2JU+2CGO5oLwu76QIeLzAJ0VLJEb8fJexoOpAnFBZnZ6+9jlvQ+wEk7Lig=="),
     ("hub set autopurge", "purge tombstones older than <days>, daily", "hub set autopurge <days>", "0 = off.  Checked daily on every hub; hub purge clears them by hand.", "hub set autopurge 30\nhub set autopurge 0"),
@@ -2715,6 +2777,19 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 44] = &[
     ("channel ban sticky", "put the ban back at once if an op removes it", "channel ban <#chan|*> <mask> [<min>|perm] sticky [reason]", "The bots set it again as soon as they see it lifted.", "channel ban #ops *!*@203.0.113.7 60 sticky"),
     ("ban add perm", "the ban never expires (the default)", "ban add <#chan|*> <mask> perm [sticky] [reason]", "Without a duration a ban is perm.", "ban add #ops *!*@203.0.113.7 perm"),
     ("ban add sticky", "put the ban back at once if an op removes it", "ban add <#chan|*> <mask> [<min>|perm] sticky [reason]", "The bots set it again as soon as they see it lifted.", "ban add * *!*@*.badhost.example 1440 sticky open proxy"),
+    ("server add weight=", "this server's share of the bots (default 1)", "server add <host[:port]> weight=<1-100>", "1-100 (default 1).  Each bot's first server is picked with odds in proportion to its weight, and a server takes at most its share, bots x weight / total weight (rounded up): with weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  Every usable server stays in every bot's order as a fallback.  A new value applies at each bot's next connect; server rebalance force moves them now.", "server add irc.example.net weight=2"),
+    ("server add max=", "a soft cap on the bots that start on it (default 0, no cap)", "server add <host[:port]> max=<0-100>", "0-100 (default 0, no cap): at most this many bots take it as their first server; the rest start on another under its share.  It is soft: spreading one host's bots over different servers comes first, and when every server is full the bots still get one.  A bot can still fall back to it, so it is not a connection limit.  For a server that limits connections per network or per host.", "server add irc.example.net max=20"),
+    ("server set weight=", "this server's share of the bots", "server set <host[:port]|uuid> weight=<1-100>", "1-100 (default 1).  Each bot's first server is picked with odds in proportion to its weight, and a server takes at most its share, bots x weight / total weight (rounded up): with weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  Every usable server stays in every bot's order as a fallback.  A new value applies at each bot's next connect; server rebalance force moves them now.", "server set irc.example.net weight=3\nserver set irc.example.net weight 3"),
+    ("server set max=", "a soft cap on the bots that start on it", "server set <host[:port]|uuid> max=<0-100>", "0-100 (default 0, no cap): at most this many bots take it as their first server; the rest start on another under its share.  It is soft: spreading one host's bots over different servers comes first, and when every server is full the bots still get one.  A bot can still fall back to it, so it is not a connection limit.  For a server that limits connections per network or per host.", "server set irc.example.net max=20\nserver set irc.example.net max=0"),
+    ("server set enabled=", "whether bots dial this server", "server set <host[:port]|uuid> enabled=on|off [force]", "off: no bot dials it any more and it leaves every bot's server order; bots already on it stay until they disconnect.  on: back in the orders.  Turning off the last usable server needs force (no bot could reconnect).  server list shows it as disabled.", "server set irc.example.net enabled=off\nserver set irc.example.net enabled=on"),
+    ("server set port=", "move this server to another port", "server set <host[:port]|uuid> port=<1-65535>", "The entry is named by host and port, so the hub adds host:<new port> with this entry's weight, max and enabled, and removes host:<old port>.  A wrong-network flag does not carry over: the bots check the new port afresh.  Bots on the old port stay until they disconnect, then dial the new one.\n6697 is TLS: a bot dials 6697 with TLS and any other port in plain text.  Refused if host:<new port> is already in the pool.", "server set irc.example.net port=6697\nserver set irc.example.net port 6697"),
+    ("server set force", "turn off the last usable server", "server set <host[:port]|uuid> enabled=off force", "Only with enabled=off on the last server bots can use: no bot can reconnect until one is added or turned back on.", "server set irc.example.net enabled=off force"),
+    ("server del force", "remove the last usable server", "server del <host[:port]|uuid> force", "Without it the last server bots can use is not removed: no bot could reconnect.", "server del irc.old.example force"),
+    ("server rebalance force", "move the bots that are off their first server", "server rebalance force", "In waves: at most 5 bots and a quarter of those off their first server per wave, one bot per host, the next wave once they are back and the pace gap has passed.  Run on one hub; server rebalance alone shows how many are off.", "server rebalance force"),
+    ("server rebalance stop", "stop the waves this hub drives", "server rebalance stop", "Bots already moved stay where they are.", "server rebalance stop"),
+    ("network set name=", "the network name the bots check", "network set name=<NETWORK>", "The NETWORK= value a server sends in its 005 line, 1-64 characters (no | or ,), matched without case.  Learned from the first bot that connects, then kept: a bot leaves a server that names another network unless another bot proves it is linked to ours, and two bots reporting one server flag it wrong network (server list, server clear).", "network set name=EFnet"),
+    ("network set alias=", "other names accepted for the network", "network set alias=<a,b,...>|-", "Up to 8 names, comma separated; they replace the list (- for none).  For a network whose servers announce more than one name; the hub suggests one when a bot proves such a server is linked.", "network set alias=EFNet,efnet.org\nnetwork set alias=-"),
+    ("network set pace=", "seconds between two dials of one server from one host", "network set pace=<0-600>", "Default 15, 0 = off.  Bots on one host that share a first server take turns, so the server never sees two connects from that host closer than this; it avoids the connect bursts that get a host banned.  Applies to the next server orders.", "network set pace=30\nnetwork set pace=0"),
     ("upgrade start bot=", "the bot version to move to (required)", "upgrade start bot=<ver>", "As upgrade releases lists it.", "upgrade start bot=2.4.5"),
     ("upgrade start hub=", "also move the hubs to this version", "upgrade start bot=<ver> hub=<ver>", "- or left out = leave the hubs where they are.", "upgrade start bot=2.4.5 hub=2.4.4"),
     ("upgrade start nodes=", "only these nodes", "upgrade start bot=<ver> nodes=<a,b=c>", "Names or uuids, comma-separated; name=c or name=rs also switches that node's build (default: the whole network).", "upgrade start bot=2.4.5 nodes=alpha,beta=rs"),
@@ -2873,9 +2948,14 @@ fn topic_find(parent: &[u8], word: &[u8]) -> Option<Topic> {
         Some(b'+' | b'-') => &word[1..],
         _ => word,
     };
+    let bare = |w: &[u8]| -> Vec<u8> { w.strip_suffix(b"=").unwrap_or(w).to_ascii_lowercase() };
+    let want = bare(word);
+    if want.is_empty() {
+        return None;
+    }
     topic_children(parent)
         .into_iter()
-        .find(|t| topic_name(&t.path).as_bytes().eq_ignore_ascii_case(word))
+        .find(|t| bare(topic_name(&t.path).as_bytes()) == want)
 }
 
 /// The topics under `parent`: a table of name and brief, or (compact, where a
@@ -3188,11 +3268,35 @@ fn build_payload(
             return Ok(b);
         }
         B::PeerAdd => {
-            if (0..5).any(|i| a(i).contains(&b':')) {
+            // 2.5.5 H4: the address may be IPv6 (typed bare or as [v6]); it
+            // goes out bracketed, "[v6]:port:...", so its ':' never split the
+            // payload.  The hub checks it is a literal.  No other argument
+            // may hold a ':'.
+            let mut ip = a(0);
+            if ip.len() >= 2 && ip[0] == b'[' && ip[ip.len() - 1] == b']' {
+                ip = &ip[1..ip.len() - 1];
+            }
+            if ip.contains(&b'[') || ip.contains(&b']') {
+                return bad("the address is an IPv4 or IPv6 address", hint);
+            }
+            if (1..5).any(|i| a(i).contains(&b':')) {
                 return bad("':' is not allowed in an argument here", hint);
             }
+            let v6 = ip.contains(&b':');
             let name: &[u8] = if a(3) == b"-" { b"" } else { a(3) };
-            fmtb(&[a(0), b":", a(1), b":", a(2), b":", name, b":", a(4)])
+            fmtb(&[
+                if v6 { b"[" } else { b"" },
+                ip,
+                if v6 { b"]" } else { b"" },
+                b":",
+                a(1),
+                b":",
+                a(2),
+                b":",
+                name,
+                b":",
+                a(4),
+            ])
         }
         B::HubShow => {
             // alone: this hub; with an argument: that linked hub
@@ -3323,24 +3427,43 @@ fn build_payload(
             } else if c.sub == Some("clear") {
                 fmtb(&[b"clear|", a(0)])
             } else {
-                // add / set: host-or-uuid, then k=v words ("force" for set)
+                // add / set: host-or-uuid, then settings as key=value or
+                // key value ("force" alone for set)
                 let sub = c.sub.unwrap_or("");
-                let usage: &str = if sub == "add" {
-                    "server add <host[:port]> [weight=<1-100>] [max=<0-100>]"
+                let is_add = sub == "add";
+                let usage: &str = if is_add {
+                    POOL_ADD_USAGE
                 } else {
-                    "server set <host[:port]|uuid> weight=<1-100> max=<0-100> enabled=on|off"
+                    POOL_SET_USAGE
                 };
                 let mut o = fmtb(&[sub.as_bytes(), b"|", a(0), b"|"]);
                 if o.len() >= CAP {
                     return too_long();
                 }
                 let mut kvn = 0;
-                for i in 1..na {
-                    let force = sub == "set" && eq_ic(a(i), "force");
-                    if !force && (!a(i).contains(&b'=') || a(i).contains(&b',')) {
+                let mut i = 1;
+                while i < na {
+                    let force = !is_add && eq_ic(a(i), "force");
+                    let joined: Vec<u8>;
+                    let mut word: &[u8] = a(i);
+                    if !force
+                        && !a(i).contains(&b'=')
+                        && i + 1 < na
+                        && pool_set_key(a(i), is_add)
+                        && !a(i + 1).contains(&b'=')
+                    {
+                        // C snprintf into char[64]
+                        let mut j = fmtb(&[a(i), b"=", a(i + 1)]);
+                        j.truncate(63);
+                        joined = j;
+                        word = &joined;
+                        i += 1;
+                    }
+                    i += 1;
+                    if !force && (!word.contains(&b'=') || word.contains(&b',')) {
                         return bad(usage, hint);
                     }
-                    let item: &[u8] = if force { b"force=1" } else { a(i) };
+                    let item: &[u8] = if force { b"force=1" } else { word };
                     let k = item.len() + usize::from(kvn > 0);
                     if k >= CAP - o.len() {
                         return too_long();
@@ -3351,7 +3474,7 @@ fn build_payload(
                     o.extend_from_slice(item);
                     kvn += 1;
                 }
-                if sub == "set" && kvn == 0 {
+                if !is_add && kvn == 0 {
                     return bad(usage, hint);
                 }
                 b.payload = o;
@@ -3566,19 +3689,20 @@ fn build_payload(
                 if na > 2 {
                     return bad("hub set takes a setting and one value", hint);
                 }
-                const HS: [(&str, u8); 5] = [
+                const HS: [(&str, u8); 6] = [
                     ("name", CMD_ADMIN_SET_HUB_NAME),
                     ("bindip", CMD_ADMIN_SET_BIND_IP),
                     ("port", CMD_ADMIN_SET_BIND_PORT),
                     ("pubkey", CMD_ADMIN_SET_PUBKEY),
                     ("autopurge", CMD_ADMIN_SET_PURGE_DAYS),
+                    ("bindip6", CMD_ADMIN_SET_BIND_IP),
                 ];
                 let Some(k) = HS.iter().rposition(|h| eq_ic(a(0), h.0)) else {
                     let m = fmtb(&[b"unknown hub setting \"", &a(0)[..uprec(a(0), 40)], b"\""]);
                     return Err((
                         c_cut(&m, 96).to_vec(),
                         Some(
-                            "name, bindip, port, pubkey, autopurge, ssh, conn, or <hub> key <key>",
+                            "name, bindip, bindip6, port, pubkey, autopurge, ssh, conn, or <hub> key <key>",
                         ),
                     ));
                 };
@@ -3586,7 +3710,13 @@ fn build_payload(
                     return bad("say the new value", hint);
                 }
                 b.op = HS[k].1;
-                a(1).to_vec()
+                // bindip6 rides CMD_ADMIN_SET_BIND_IP as "6|<v6|off>" (an IP
+                // never starts "6|")
+                if k == 5 {
+                    fmtb(&[b"6|", a(1)])
+                } else {
+                    a(1).to_vec()
+                }
             }
         }
         B::Acl => {
@@ -4430,7 +4560,7 @@ impl Ui {
         let mut fail: Option<(&str, Vec<u8>, Vec<u8>)> = None;
         let arg = pc.arg.as_slice();
         match pc.pre {
-            Pre::BotDel | Pre::BotKick => {
+            Pre::BotDel => {
                 let b = rep.r.iter().find(|x| x.typ == b"bot");
                 let nick: &[u8] = match b.and_then(|b| b.rvs("nick")) {
                     Some(n) => n,
@@ -4448,53 +4578,33 @@ impl Ui {
                     self.confirm_payload = u.to_vec();
                 }
                 let hub_name: &[u8] = b.and_then(|b| b.rvs("hub_name")).unwrap_or(b"another hub");
-                if pc.pre == Pre::BotDel {
-                    q = if local {
-                        fmtb(&[
-                            b"Delete bot ",
-                            nick,
-                            b" (",
-                            &u8s,
-                            b") for good? It is online on this hub: it wipes its config and exits. (y/N)",
-                        ])
-                    } else if on {
-                        fmtb(&[
-                            b"Delete bot ",
-                            nick,
-                            b" (",
-                            &u8s,
-                            b") for good? It is online on ",
-                            hub_name,
-                            b": it wipes its config and exits. (y/N)",
-                        ])
-                    } else {
-                        fmtb(&[
-                            b"Delete bot ",
-                            nick,
-                            b" (",
-                            &u8s,
-                            b") for good? It is offline: it wipes its config if it ever connects. (y/N)",
-                        ])
-                    };
-                } else if !local {
-                    let msg = fmtb(&[nick, b" is not connected to this hub"]);
-                    let hint = if on {
-                        fmtb(&[b"it is on ", hub_name, b": kick it there"])
-                    } else {
-                        b"bot list".to_vec()
-                    };
-                    fail = Some((
-                        "bot.not_local",
-                        c_cut(&msg, 256).to_vec(),
-                        c_cut(&hint, 256).to_vec(),
-                    ));
-                } else {
-                    q = fmtb(&[
-                        b"Disconnect bot ",
+                q = if local {
+                    fmtb(&[
+                        b"Delete bot ",
                         nick,
-                        b" from this hub? It will reconnect on its own. (y/N)",
-                    ]);
-                }
+                        b" (",
+                        &u8s,
+                        b") for good? It is online on this hub: it wipes its config and exits. (y/N)",
+                    ])
+                } else if on {
+                    fmtb(&[
+                        b"Delete bot ",
+                        nick,
+                        b" (",
+                        &u8s,
+                        b") for good? It is online on ",
+                        hub_name,
+                        b": it wipes its config and exits. (y/N)",
+                    ])
+                } else {
+                    fmtb(&[
+                        b"Delete bot ",
+                        nick,
+                        b" (",
+                        &u8s,
+                        b") for good? It is offline: it wipes its config if it ever connects. (y/N)",
+                    ])
+                };
             }
             Pre::PeerDel => {
                 // hub del: the hub, who else still knows it, then the question
@@ -4519,15 +4629,11 @@ impl Ui {
                         let nm = t.rvs("name").or_else(|| t.rvs("ip")).unwrap_or(arg);
                         let id = match t.rvs("uuid") {
                             Some(u) => u[..u.len().min(8)].to_vec(),
-                            None => c_cut(
-                                &fmtb(&[
-                                    t.rv("ip").unwrap_or(b"?"),
-                                    b":",
-                                    &fmt::num(t.rvi("port", 0)),
-                                ]),
+                            // hub_hostport_format: "[v6]:port" (2.5.5 H4)
+                            None => fmt::snp(
                                 96,
-                            )
-                            .to_vec(),
+                                crate::addr::hostport_bytes(t.rv("ip"), t.rvi("port", 0)),
+                            ),
                         };
                         // a name was typed: the request names the hub by the
                         // uuid it resolved to
@@ -4952,7 +5058,7 @@ impl Ui {
         self.seq += 1;
         let seq = self.seq;
         self.ncmds += 1;
-        let ws = Words::split(&l);
+        let mut ws = Words::split(&l);
         if ws.n() == 0 {
             self.refuse(seq, "cmd.empty", b"empty command", None);
             return;
@@ -4993,14 +5099,32 @@ impl Ui {
             self.refuse(seq, "cmd.usage", c_cut(m.as_bytes(), 160), None);
             return;
         }
-        if c.build != B::Local && (argi..ws.n()).any(|i| ws.get(i).contains(&b'|')) {
-            self.refuse(
-                seq,
-                "cmd.bad_arg",
-                b"'|' is not allowed in an argument",
-                None,
-            );
-            return;
+        // A nick, channel or mask may hold '|' (plan H3): it goes out
+        // escaped (field_codec); anywhere else '|' would split the payload.
+        let mut esc_off = 0usize;
+        for i in argi..ws.n() {
+            if c.build == B::Local {
+                break;
+            }
+            if name_arg(c, &ws, argi, i - argi) && crate::field_codec::needs_escape_bytes(ws.get(i))
+            {
+                let e = crate::field_codec::escape_bytes(ws.get(i)).into_owned();
+                // the C hub's pool of CONSOLE_INPUT_MAX * 3 bytes
+                if e.len() + 1 > CONSOLE_INPUT_MAX * 3 - esc_off {
+                    self.refuse(seq, "cmd.bad_arg", b"argument too long", None);
+                    return;
+                }
+                esc_off += e.len() + 1;
+                ws.esc[i] = Some(e);
+            } else if ws.get(i).contains(&b'|') {
+                self.refuse(
+                    seq,
+                    "cmd.bad_arg",
+                    b"'|' is not allowed in an argument",
+                    None,
+                );
+                return;
+            }
         }
         if c.build == B::Local {
             self.local_command(c, &ws, argi, &l, seq, &words);
@@ -5066,7 +5190,7 @@ impl Ui {
                 rq: rq.clone(),
             };
             let (pop, pp): (u8, Vec<u8>) = match c.pre {
-                Pre::BotDel | Pre::BotKick => (CMD_ADMIN_LIST_FULL, c_cut(&a1, 600).to_vec()),
+                Pre::BotDel => (CMD_ADMIN_LIST_FULL, c_cut(&a1, 600).to_vec()),
                 Pre::PeerDel => (CMD_ADMIN_PEER_REFS, c_cut(&a1, 600).to_vec()),
                 Pre::Opt => {
                     pc.arg = c_cut(if a1 == b"-" { b"" } else { &a1 }, 256).to_vec();
@@ -7633,6 +7757,20 @@ mod tests {
     }
 
     #[test]
+    fn name_args_go_out_escaped() {
+        let mut ui = Ui::new(true, 80, 24, "admin", "127.0.0.1", "hub1");
+        ui.start(1);
+        let _ = ui.take_term();
+        let _ = ui.take_core();
+        // a reason is text, not a name: refused
+        let t = run(&mut ui, "channel kick #a|b n|ck go|away\r");
+        assert!(t.contains("'|' is not allowed in an argument"), "{t}");
+        run(&mut ui, "channel show #a|b%7C\r");
+        let core = ui.take_core();
+        assert!(core.ends_with(b"#a%7Cb%257C"), "{core:?}");
+    }
+
+    #[test]
     fn line_mode_markers_and_confirmations() {
         let mut ui = Ui::new(true, 80, 24, "admin", "127.0.0.1", "hub1");
         ui.start(1);
@@ -7645,7 +7783,7 @@ mod tests {
         );
         assert!(run(&mut ui, "foo\r").contains("[err #1] unknown command \"foo\"\r\n> "));
         assert!(
-            run(&mut ui, "bot del x|y\r").contains("[err #2] '|' is not allowed in an argument")
+            run(&mut ui, "user del x|y\r").contains("[err #2] '|' is not allowed in an argument")
         );
         // bot del reads the bot first (D2), then asks
         let _ = ui.take_core();

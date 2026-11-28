@@ -1,14 +1,12 @@
-//! Cross-hub request routing (hub_logic.c): op grants between bots, and the
-//! channel-access requests (unban / invite / key) a locked-out bot makes.
+//! Cross-hub request routing (hub_logic.c): the channel-access requests
+//! (op / unban / invite / key) a bot makes, answered by the election.
 //!
-//! Both flows work the same way: stamp a request id, act on it locally,
-//! forward it to the peers under that id, and drop the second sighting via
-//! the shared `seen_forwards` LRU ring — which is what keeps a mesh of hubs
-//! from turning one request into a broadcast storm.  Everything rides the
-//! URGENT lane so a bulk sync can never delay an op grant.
+//! A request carries an id; the second sighting of an id is dropped via the
+//! shared `seen_forwards` LRU ring — which is what keeps a mesh of hubs from
+//! turning one request into a broadcast storm.
 
 use crate::consts::*;
-use crate::cstr::{Conv, Fmt, now, sscanf, trunc_string};
+use crate::cstr::{Fmt, now, sscanf, trunc_string};
 use crate::state::{ClientType, HubState};
 use crate::{auth, client, crypto, mesh, queue};
 
@@ -44,176 +42,6 @@ pub fn forward_seen_check_and_add(state: &mut HubState, request_id: &str) -> boo
     false
 }
 
-// ---------------------------------------------------------------------------
-// Pending OP requests
-// ---------------------------------------------------------------------------
-
-fn add_pending_op_request(
-    state: &mut HubState,
-    request_id: &str,
-    requester_uuid: &str,
-    target_uuid: &str,
-    channel: &str,
-    origin_fd: i32,
-) -> bool {
-    let Some(i) = state.pending_op_requests.iter().position(|p| !p.active) else {
-        return false;
-    };
-    let origin_serial = state.fd_conn_serial(origin_fd);
-    let p = &mut state.pending_op_requests[i];
-    p.request_id = trunc_string(request_id, 64);
-    p.requester_uuid = trunc_string(requester_uuid, 64);
-    p.target_uuid = trunc_string(target_uuid, 64);
-    p.channel = trunc_string(channel, MAX_CHAN);
-    p.origin_fd = origin_fd;
-    p.origin_serial = origin_serial;
-    p.timestamp = now();
-    p.active = true;
-    true
-}
-
-fn find_pending_op_request(state: &HubState, request_id: &str) -> Option<usize> {
-    state
-        .pending_op_requests
-        .iter()
-        .position(|p| p.active && p.request_id == request_id)
-}
-
-fn remove_pending_op_request(state: &mut HubState, request_id: &str) {
-    if let Some(i) = find_pending_op_request(state, request_id) {
-        state.pending_op_requests[i].active = false;
-    }
-}
-
-/// forward_op_request_to_peers().
-///
-/// Payload (7 fields):
-///   `request_id|requester_uuid|target_uuid|channel|requester_hostmask|origin_ts|how`
-/// `how` is newest: "F" = flooded to every peer the sender is linked to (a
-/// receiver may apply the split horizon), "D" = sent to one peer only.  Old
-/// hubs read a fixed field count and ignore it; a frame without it is treated
-/// as "D" (no split horizon) — the old behaviour.
-// The argument list is the wire record, field for field; bundling it into a
-// struct would only rename the same values.
-#[allow(clippy::too_many_arguments)]
-pub fn forward_op_request_to_peers(
-    state: &mut HubState,
-    request_id: &str,
-    requester_uuid: &str,
-    target_uuid: &str,
-    channel: &str,
-    requester_hostmask: &str,
-    exclude_fd: i32,
-    origin_ts: i64,
-    split: bool,
-) {
-    let ts = if origin_ts > 0 { origin_ts } else { now() };
-    let route = if target_uuid == "ANY" {
-        None
-    } else {
-        op_route_peer(state, target_uuid, exclude_fd)
-    };
-    let how = if route.is_some() { "D" } else { "F" };
-    let payload = trunc_string(
-        &format!(
-            "{request_id}|{requester_uuid}|{target_uuid}|{channel}|{requester_hostmask}|{ts}|{how}"
-        ),
-        680,
-    );
-
-    if let Some(ri) = route {
-        // Directed: the roster says which hub holds the target and it is one
-        // of ours.  Flooding put ~hubs^2 copies on the mesh for one grant.  If
-        // the roster was stale, that hub routes it on the same way (it
-        // excludes us), so the request is still delivered, one hop later.
-        let fd = state.clients[ri].fd;
-        if !queue::send_urgent(&mut state.clients[ri], CMD_OP_FORWARD_REQUEST, &payload) {
-            crate::hlog_warning!(
-                "[HUB] URGENT queue full forwarding OP_REQUEST to peer fd={fd} — disconnecting\n"
-            );
-            auth::disconnect_client(state, ri);
-            return;
-        }
-        crate::hlog_debug!(
-            "[HUB] Routed OP_FORWARD_REQUEST (id:{request_id}) to peer fd={fd}, the hub of {target_uuid}\n",
-            target_uuid = state.who('b', target_uuid)
-        );
-        return;
-    }
-
-    // Flood, with the split horizon when the sender flooded too: a peer the
-    // sender is linked to got its copy straight from the sender.
-    let sender_links = if split {
-        crate::mesh::split_horizon_links(state, exclude_fd)
-    } else {
-        None
-    };
-    let mut queued = 0;
-    let mut skipped = 0;
-    let mut i = 0;
-    while i < state.clients.len() {
-        let c = &state.clients[i];
-        if c.typ == ClientType::Hub && c.authenticated && c.fd != exclude_fd {
-            if let Some(links) = &sender_links {
-                let cu = crate::upgrade::peer_uuid_of(state, i);
-                if !cu.is_empty() && links.contains(&cu) {
-                    skipped += 1;
-                    i += 1;
-                    continue;
-                }
-            }
-            let fd = state.clients[i].fd;
-            if !queue::send_urgent(&mut state.clients[i], CMD_OP_FORWARD_REQUEST, &payload) {
-                crate::hlog_warning!(
-                    "[HUB] URGENT queue full forwarding OP_REQUEST to peer fd={fd} — disconnecting\n"
-                );
-                auth::disconnect_client(state, i);
-                continue;
-            }
-            queued += 1;
-            crate::hlog_debug!(
-                "[HUB] Queued OP_FORWARD_REQUEST (id:{request_id}) URGENT to peer fd={fd}\n"
-            );
-        }
-        i += 1;
-    }
-    if queued > 0 || skipped > 0 {
-        crate::hlog_debug!(
-            "[HUB] Forwarded OP_FORWARD_REQUEST (id:{request_id}) to {queued} peer(s), {skipped} skipped (split horizon)\n"
-        );
-    }
-}
-
-/// op_route_peer(): the peer link to the hub the roster places bot
-/// `target_uuid` on, or None (flood) when it is on no direct peer, on more
-/// than one hub (mid-move), or unknown.  Never the peer on `exclude_fd`: that
-/// is where it came from.
-fn op_route_peer(state: &HubState, target_uuid: &str, exclude_fd: i32) -> Option<usize> {
-    let mut home: Option<&str> = None;
-    for r in state.roster.iter().filter(|r| r.bot_uuid == target_uuid) {
-        match home {
-            Some(h) if h != r.hub_uuid => return None,
-            _ => home = Some(&r.hub_uuid),
-        }
-    }
-    let home = home?;
-    state.peer_clients().into_iter().find(|&ci| {
-        state.clients[ci].fd != exclude_fd && crate::upgrade::peer_uuid_of(state, ci) == home
-    })
-}
-
-/// Send CMD_OP_GRANT to every authenticated local bot.  They ignore it when
-/// they are not in the channel.  Returns how many were told.
-fn broadcast_op_grant(state: &mut HubState, payload: &str) -> usize {
-    let mut sent = 0;
-    for ci in state.bot_clients() {
-        if client::send_cmd_to_bot(&mut state.clients[ci], CMD_OP_GRANT, payload) {
-            sent += 1;
-        }
-    }
-    sent
-}
-
 /// The requesting bot's stored hostmask ('h'), or empty.
 fn requester_hostmask(state: &HubState, uuid: &str) -> String {
     state
@@ -222,336 +50,11 @@ fn requester_hostmask(state: &HubState, uuid: &str) -> String {
         .unwrap_or_default()
 }
 
-/// CMD_OP_REQUEST from one of our own bots: `target_uuid|channel`.
-pub fn process_op_request(state: &mut HubState, ci: usize, payload: &str) {
-    let conv = sscanf(payload, &[Fmt::Set(63, b"|"), Fmt::Lit("|"), Fmt::Word(64)]);
-    if conv.len() != 2 {
-        crate::hlog_warning!(
-            "[HUB] Invalid OP_REQUEST payload from {}\n",
-            state.who_client(ci)
-        );
-        return;
-    }
-    let target_uuid = conv[0].s().to_string();
-    let channel = conv[1].s().to_string();
-    let id = state.clients[ci].id.clone();
-    let fd = state.clients[ci].fd;
-    crate::hlog_info!(
-        "[HUB] OP_REQUEST from {id} for target {target_uuid} in {channel}\n",
-        id = state.who_client(ci),
-        target_uuid = state.who('b', &target_uuid)
-    );
-
-    let target = state.bot_client(&target_uuid);
-
-    if target.is_none() {
-        // Target bot not connected locally — check for peer hubs.
-        crate::hlog_info!(
-            "[HUB] Target {target_uuid} not connected locally\n",
-            target_uuid = state.who('b', &target_uuid)
-        );
-        let mut peer_count = state.peer_clients().len();
-
-        if peer_count > 0 {
-            // Resolve the requester's hostmask here (the home hub always has
-            // it).
-            let req_hostmask = requester_hostmask(state, &id);
-            if req_hostmask.is_empty() {
-                crate::hlog_warning!(
-                    "[HUB] No hostmask for requester {id} — cannot forward OP_REQUEST\n",
-                    id = state.who_client(ci)
-                );
-                peer_count = 0; // fall through to OP_FAILED
-            } else {
-                let request_id = generate_request_id();
-                if add_pending_op_request(state, &request_id, &id, &target_uuid, &channel, fd) {
-                    // Stamp origin_ts and mark this id as seen on the
-                    // originating hub so any loop-back copy is dropped.
-                    let op_origin_ts = now();
-                    forward_seen_check_and_add(state, &request_id);
-                    forward_op_request_to_peers(
-                        state,
-                        &request_id,
-                        &id,
-                        &target_uuid,
-                        &channel,
-                        &req_hostmask,
-                        -1,
-                        op_origin_ts,
-                        false,
-                    );
-                    crate::hlog_info!(
-                        "[HUB] Forwarded OP_REQUEST (id:{request_id}) to {peer_count} peer hub(s)\n"
-                    );
-                    return;
-                }
-                crate::hlog_warning!("[HUB] Failed to add pending OP request - table full\n");
-                peer_count = 0;
-            }
-        }
-
-        if peer_count == 0 {
-            // No peers available, or the table is full — send OP_FAILED.
-            if let Some(i) = state.client_by_fd(fd) {
-                client::send_cmd_to_bot(
-                    &mut state.clients[i],
-                    CMD_OP_FAILED,
-                    "Target bot not connected",
-                );
-            }
-        }
-        return;
-    }
-
-    let hostmask = requester_hostmask(state, &id);
-    if hostmask.is_empty() {
-        crate::hlog_warning!(
-            "[HUB] No hostmask stored for requesting {id}\n",
-            id = state.who_client(ci)
-        );
-        if let Some(i) = state.client_by_fd(fd) {
-            client::send_cmd_to_bot(
-                &mut state.clients[i],
-                CMD_OP_FAILED,
-                "Hostmask not yet stored",
-            );
-        }
-        return;
-    }
-
-    // Forward CMD_OP_GRANT to the target bot: requester_hostmask|channel.
-    let grant_payload = trunc_string(&format!("{hostmask}|{channel}"), 512);
-    let ti = target.expect("checked above");
-    if client::send_cmd_to_bot(&mut state.clients[ti], CMD_OP_GRANT, &grant_payload) {
-        crate::hlog_info!(
-            "[HUB] Forwarded OP_GRANT to {target_uuid}: grant ops to {hostmask} in {channel}\n",
-            target_uuid = state.who('b', &target_uuid)
-        );
-    }
-}
-
-/// process_forward_op_request(): an op request relayed by a peer hub.
-pub fn process_forward_op_request(state: &mut HubState, ci: usize, payload: &str) {
-    let conv = sscanf(
-        payload,
-        &[
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(64, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(255, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Int,
-        ],
-    );
-    let fd = state.clients[ci].fd;
-    if conv.len() < 4 {
-        crate::hlog_warning!("[HUB] Invalid OP_FORWARD_REQUEST payload from peer fd={fd}\n");
-        return;
-    }
-    let request_id = conv[0].s().to_string();
-    let requester_uuid = conv[1].s().to_string();
-    let target_uuid = conv[2].s().to_string();
-    let channel = conv[3].s().to_string();
-    let carried_hostmask = conv.get(4).map_or("", |c| c.s()).to_string();
-    let origin_ts = conv.get(5).map_or(0, |c: &Conv| c.i());
-    // The trailing "F": the sender flooded it (see forward_op_request_to_peers).
-    // Read from the end: an empty hostmask field stops the sscanf above early.
-    let flooded = payload.rsplit('|').next() == Some("F");
-
-    // 1. TTL: drop requests too old to be worth servicing.
-    if origin_ts > 0 {
-        let age = now() - origin_ts;
-        if age > OP_FORWARD_TTL_SECONDS {
-            crate::hlog_debug!(
-                "[HUB] Dropping expired OP_FORWARD_REQUEST (id:{request_id}, age={age}s > {OP_FORWARD_TTL_SECONDS}s TTL)\n"
-            );
-            return;
-        }
-    }
-
-    // 2. Dedup: drop if we have already processed this exact request_id.
-    if forward_seen_check_and_add(state, &request_id) {
-        crate::hlog_debug!(
-            "[HUB] Dropping duplicate OP_FORWARD_REQUEST (id:{request_id}) -- already processed\n"
-        );
-        return;
-    }
-
-    crate::hlog_debug!(
-        "[HUB] Received OP_FORWARD_REQUEST (id:{request_id}) from peer fd={fd} target={target_uuid} channel={channel}\n",
-        target_uuid = state.who('b', &target_uuid)
-    );
-
-    // Admin requests are special: target_uuid "ANY", requester_uuid "ADMIN",
-    // and the channel field carries "nick:chan".
-    if target_uuid == "ANY" && requester_uuid == "ADMIN" {
-        let c = sscanf(
-            &channel,
-            &[Fmt::Set(63, b":"), Fmt::Lit(":"), Fmt::Word(64)],
-        );
-        if c.len() == 2 {
-            let (nick, chan) = (c[0].s().to_string(), c[1].s().to_string());
-            crate::hlog_info!(
-                "[HUB] Admin OP_REQUEST for {nick} in {chan} - broadcasting to local bots\n"
-            );
-            let sent = broadcast_op_grant(state, &trunc_string(&format!("{nick}|{chan}"), 256));
-            // Forward to the other peer hubs so they can deliver to their own
-            // local bots.  Their seen-set keeps them from processing it twice.
-            forward_op_request_to_peers(
-                state,
-                &request_id,
-                &requester_uuid,
-                &target_uuid,
-                &channel,
-                "",
-                fd,
-                origin_ts,
-                flooded,
-            );
-            crate::hlog_info!(
-                "[HUB] Admin OP_REQUEST delivered to {sent} local bot(s), forwarding to peers\n"
-            );
-        }
-        return;
-    }
-
-    let Some(ti) = state.bot_client(&target_uuid) else {
-        // Target not found locally — forward to the other peers.
-        crate::hlog_debug!(
-            "[HUB] Target {target_uuid} not found locally, forwarding to {} peer(s)\n",
-            state.clients.len(),
-            target_uuid = state.who('b', &target_uuid)
-        );
-        forward_op_request_to_peers(
-            state,
-            &request_id,
-            &requester_uuid,
-            &target_uuid,
-            &channel,
-            &carried_hostmask,
-            fd,
-            origin_ts,
-            flooded,
-        );
-        return;
-    };
-
-    // Use the hostmask carried in the forwarded payload; fall back to local
-    // storage.
-    let hostmask = if carried_hostmask.is_empty() {
-        requester_hostmask(state, &requester_uuid)
-    } else {
-        trunc_string(&carried_hostmask, MAX_MASK_LEN)
-    };
-
-    if hostmask.is_empty() {
-        crate::hlog_warning!(
-            "[HUB] No hostmask for requester {requester_uuid} (not in payload or storage)\n",
-            requester_uuid = state.who('b', &requester_uuid)
-        );
-        let fail_payload = trunc_string(&format!("{request_id}|No hostmask found"), 256);
-        if let Some(i) = state.client_by_fd(fd)
-            && !queue::send_urgent(&mut state.clients[i], CMD_OP_FORWARD_FAILED, &fail_payload)
-        {
-            auth::disconnect_client(state, i);
-        }
-        return;
-    }
-
-    let grant_payload = trunc_string(&format!("{hostmask}|{channel}"), 512);
-    if client::send_cmd_to_bot(&mut state.clients[ti], CMD_OP_GRANT, &grant_payload) {
-        crate::hlog_debug!(
-            "[HUB] Sent OP_GRANT to local {target_uuid} for request id:{request_id}\n",
-            target_uuid = state.who('b', &target_uuid)
-        );
-        // Forward the grant confirmation back to the origin peer.
-        if let Some(i) = state.client_by_fd(fd) {
-            if queue::send_urgent(&mut state.clients[i], CMD_OP_FORWARD_GRANT, &request_id) {
-                crate::hlog_debug!(
-                    "[HUB] Queued OP_FORWARD_GRANT URGENT back to peer for id:{request_id}\n"
-                );
-            } else {
-                auth::disconnect_client(state, i);
-            }
-        }
-    }
-}
-
-/// process_forward_op_grant(): a peer confirmed it delivered the grant.
-pub fn process_forward_op_grant(state: &mut HubState, payload: &str) {
-    if payload.len() >= 64 {
-        crate::hlog_warning!("[HUB] OP_FORWARD_GRANT: oversized request_id, ignoring\n");
-        return;
-    }
-    let request_id = payload.to_string();
-    crate::hlog_debug!("[HUB] Received OP_FORWARD_GRANT from peer for request id:{request_id}\n");
-
-    let Some(pi) = find_pending_op_request(state, &request_id) else {
-        crate::hlog_warning!("[HUB] No pending request found for id:{request_id}\n");
-        return;
-    };
-    let (origin_fd, origin_serial) = {
-        let p = &state.pending_op_requests[pi];
-        (p.origin_fd, p.origin_serial)
-    };
-    if state
-        .client_by_fd_serial(origin_fd, origin_serial)
-        .is_some_and(|i| state.clients[i].typ == ClientType::Bot)
-    {
-        crate::hlog_debug!(
-            "[HUB] OP_FORWARD_GRANT acknowledged for id:{request_id} — requester learns via IRC MODE\n"
-        );
-    }
-    remove_pending_op_request(state, &request_id);
-}
-
-/// process_forward_op_failed(): a peer could not service the request.
-pub fn process_forward_op_failed(state: &mut HubState, payload: &str) {
-    let conv = sscanf(
-        payload,
-        &[Fmt::Set(63, b"|"), Fmt::Lit("|"), Fmt::Set(255, b"\n")],
-    );
-    if conv.is_empty() {
-        crate::hlog_warning!("[HUB] Invalid OP_FORWARD_FAILED payload from peer\n");
-        return;
-    }
-    let request_id = conv[0].s().to_string();
-    let reason = conv.get(1).map_or("", |c| c.s()).to_string();
-    crate::hlog_debug!("[HUB] Received OP_FORWARD_FAILED from peer for request id:{request_id}\n");
-
-    let Some(pi) = find_pending_op_request(state, &request_id) else {
-        crate::hlog_warning!("[HUB] No pending request found for id:{request_id}\n");
-        return;
-    };
-    let (origin_fd, origin_serial) = {
-        let p = &state.pending_op_requests[pi];
-        (p.origin_fd, p.origin_serial)
-    };
-    if let Some(i) = state.client_by_fd_serial(origin_fd, origin_serial)
-        && state.clients[i].typ == ClientType::Bot
-    {
-        let fail_msg = if reason.is_empty() {
-            "Target bot not found on network"
-        } else {
-            &reason
-        };
-        if client::send_cmd_to_bot(&mut state.clients[i], CMD_OP_FAILED, fail_msg) {
-            crate::hlog_info!("[HUB] Notified requester bot of failure for id:{request_id}\n");
-        }
-    }
-    remove_pending_op_request(state, &request_id);
-}
-
 // ---------------------------------------------------------------------------
 // Channel-access requests (unban / invite / key)
 // ---------------------------------------------------------------------------
 
-/// A bot's own request: unban / invite / key, and (2.5.4, with a rid) op.
+/// A bot's own request: unban / invite / key / op.
 pub(crate) fn chan_kind_valid(kind: &str) -> bool {
     matches!(kind, "unban" | "invite" | "key" | "op")
 }
@@ -604,150 +107,22 @@ fn find_pending_chan_request(state: &HubState, request_id: &str) -> Option<usize
         .position(|p| p.active && p.request_id == request_id)
 }
 
-// As with forward_op_request_to_peers: these are the wire fields.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn forward_chan_request_to_peers(
-    state: &mut HubState,
-    request_id: &str,
-    requester_uuid: &str,
-    kind: &str,
-    channel: &str,
-    nick: &str,
-    hostmask: &str,
-    exclude_fd: i32,
-) {
-    // request_id|requester_uuid|kind|channel|nick|hostmask
-    let fwd = trunc_string(
-        &format!("{request_id}|{requester_uuid}|{kind}|{channel}|{nick}|{hostmask}"),
-        MAX_MASK_LEN + 256,
-    );
-    let mut queued = 0;
-    let mut i = 0;
-    while i < state.clients.len() {
-        let c = &state.clients[i];
-        if c.typ == ClientType::Hub && c.authenticated && c.fd != exclude_fd {
-            let fd = c.fd;
-            if !queue::send_urgent(&mut state.clients[i], CMD_CHAN_FWD_REQUEST, &fwd) {
-                crate::hlog_warning!(
-                    "[HUB] URGENT queue full forwarding CHAN_REQUEST to peer fd={fd} — disconnecting\n"
-                );
-                auth::disconnect_client(state, i);
-                continue;
-            }
-            queued += 1;
-        }
-        i += 1;
-    }
-    if queued > 0 {
-        crate::hlog_debug!(
-            "[HUB] Forwarded CHAN_FWD_REQUEST (id:{request_id} {kind} {channel}) to {queued} peer(s)\n"
-        );
-    }
-}
-
-/// Push the action to every authenticated local bot except the requester.
-/// Returns how many bots were told.
-pub(crate) fn broadcast_chan_action(
-    state: &mut HubState,
-    request_id: &str,
-    requester_uuid: &str,
-    kind: &str,
-    channel: &str,
-    nick: &str,
-    hostmask: &str,
-) -> usize {
-    let action = trunc_string(
-        &format!("{request_id}|{kind}|{channel}|{requester_uuid}|{nick}|{hostmask}"),
-        MAX_MASK_LEN + 256,
-    );
-    let mut sent = 0;
-    for ci in state.bot_clients() {
-        // Never ask the locked-out bot to help itself.
-        if state.clients[ci].id == requester_uuid {
-            continue;
-        }
-        if client::send_cmd_to_bot(&mut state.clients[ci], CMD_CHAN_ACTION, &action) {
-            sent += 1;
-        } else {
-            crate::hlog_warning!(
-                "[HUB] Failed to send CHAN_ACTION to {}\n",
-                state.who_client(ci)
-            );
-        }
-    }
-    sent
-}
-
-/// The entry point shared by a local bot's request and a peer-forwarded one.
-/// `origin_fd` is the peer fd to route a reply back to, or -1 when the
-/// requester is one of our own bots.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn chan_request_dispatch(
-    state: &mut HubState,
-    request_id: &str,
-    requester_uuid: &str,
-    kind: &str,
-    channel: &str,
-    nick: &str,
-    hostmask: &str,
-    origin_fd: i32,
-) {
-    // Only `key` sends anything back, so only `key` needs a pending slot.
-    if kind == "key"
-        && !add_pending_chan_request(state, request_id, requester_uuid, kind, channel, origin_fd)
-    {
-        crate::hlog_warning!(
-            "[HUB] Pending channel-request table full — dropping {kind} for {channel}\n"
-        );
-        return;
-    }
-
-    let told = broadcast_chan_action(
-        state,
-        request_id,
-        requester_uuid,
-        kind,
-        channel,
-        nick,
-        hostmask,
-    );
-    forward_chan_request_to_peers(
-        state,
-        request_id,
-        requester_uuid,
-        kind,
-        channel,
-        nick,
-        hostmask,
-        origin_fd,
-    );
-    crate::hlog_debug!(
-        "[HUB] CHAN_REQUEST {kind} for {channel} (id:{request_id}) delivered to {told} local bot(s)\n"
-    );
-}
-
 /// process_chan_request(): a local bot asking the mesh to let it back in.
 ///
-/// The payload is only `kind|channel`; everything that could be forged — the
+/// The payload is only `kind|channel|rid`; everything that could be forged — the
 /// requester's nick and hostmask — is resolved here from the authenticated
 /// bot's own records, so a bot can neither request an unban for a mask that
 /// is not its own nor have a third party invited.
 pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
-    // Payload from a bot: `kind|channel`, or (2.5.4) `kind|channel|rid`, the
-    // rid asking for an answer.  Everything that could be forged is resolved
+    // Payload from a bot: `kind|channel|rid`, the rid naming the answer
+    // (2.5.5: every request carries one; the 2-field form of older bots is
+    // gone with the floor).  Everything that could be forged is resolved
     // here from the authenticated bot's own records.
     let id = state.clients[ci].id.clone();
     let nf = crate::admin::mf_field_count(payload);
     let f = |i: usize, cap: usize| crate::admin::wire_field(payload, i, cap);
-    let parsed = match (nf, f(0, 8), f(1, MAX_CHAN)) {
-        (2 | 3, Some(k), Some(c)) if chan_kind_valid(&k) => {
-            let rid = if nf == 3 {
-                f(2, USER_CHAN_RID_MAX + 1)
-            } else {
-                Some(String::new())
-            };
-            rid.map(|r| (k, c, r))
-        }
+    let parsed = match (nf, f(0, 8), f(1, MAX_CHAN), f(2, USER_CHAN_RID_MAX + 1)) {
+        (3, Some(k), Some(c), Some(r)) if chan_kind_valid(&k) => Some((k, c, r)),
         _ => None,
     };
     let Some((kind, channel, rid)) = parsed else {
@@ -757,17 +132,16 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
         );
         return;
     };
-    if !rid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if rid.is_empty() {
         crate::hlog_warning!(
-            "[HUB] CHAN_REQUEST from {id}: bad request id\n",
+            "[HUB] CHAN_REQUEST {kind} from {id} without a request id\n",
             id = state.who_client(ci)
         );
         return;
     }
-    // op is the 2.5.4 election form only: a bot sends it with a rid
-    if kind == "op" && rid.is_empty() {
+    if !rid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         crate::hlog_warning!(
-            "[HUB] CHAN_REQUEST op from {id} without a request id\n",
+            "[HUB] CHAN_REQUEST from {id}: bad request id\n",
             id = state.who_client(ci)
         );
         return;
@@ -816,7 +190,7 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
     );
     // Own op, every hub new enough: one election serves every local bot that
     // asks within CHAN_ELECT_BATCH_WAIT s (a new channel: all of them).
-    if kind == "op" && !rid.is_empty() && crate::elect::batch_wanted(state) {
+    if kind == "op" && crate::elect::batch_wanted(state) {
         if !crate::elect::batch_join(state, ci, &channel, &nick, &hostmask, &rid) {
             chan_own_answer(
                 state,
@@ -840,14 +214,12 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
         );
         return;
     };
-    if !rid.is_empty() {
-        let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
-        let e = &mut state.chan_elections[ei];
-        e.reply_fd = fd;
-        e.reply_serial = serial;
-        e.reply_own = true;
-        e.reply_rid = rid;
-    }
+    let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
+    let e = &mut state.chan_elections[ei];
+    e.reply_fd = fd;
+    e.reply_serial = serial;
+    e.reply_own = true;
+    e.reply_rid = rid;
 }
 
 /// process_chan_reply(): a bot answering a request (today only `key`).  Route
@@ -963,56 +335,6 @@ pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
     }
 }
 
-/// process_forward_chan_request(): a peer relayed a channel-access request.
-pub fn process_forward_chan_request(state: &mut HubState, ci: usize, payload: &str) {
-    let conv = sscanf(
-        payload,
-        &[
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(7, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(64, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(31, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(255, b"|"),
-        ],
-    );
-    let fd = state.clients[ci].fd;
-    if conv.len() < 4 || !chan_kind_valid(conv[2].s()) {
-        crate::hlog_warning!("[HUB] Invalid CHAN_FWD_REQUEST from peer fd={fd}\n");
-        return;
-    }
-    let request_id = conv[0].s().to_string();
-    let requester_uuid = conv[1].s().to_string();
-    let kind = conv[2].s().to_string();
-    let channel = conv[3].s().to_string();
-    let nick = conv.get(4).map_or("", |c| c.s()).to_string();
-    let hostmask = conv.get(5).map_or("", |c| c.s()).to_string();
-
-    // Second sighting of this id: another path already delivered it.
-    if forward_seen_check_and_add(state, &request_id) {
-        return;
-    }
-
-    crate::hlog_debug!(
-        "[HUB] CHAN_FWD_REQUEST {kind} for {channel} (id:{request_id}) from peer fd={fd}\n"
-    );
-    chan_request_dispatch(
-        state,
-        &request_id,
-        &requester_uuid,
-        &kind,
-        &channel,
-        &nick,
-        &hostmask,
-        fd,
-    );
-}
-
 /// process_forward_chan_reply(): route a peer's reply on toward its origin.
 pub fn process_forward_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
     let conv = sscanf(payload, &[Fmt::Set(63, b"|")]);
@@ -1057,32 +379,6 @@ pub fn process_forward_chan_reply(state: &mut HubState, ci: usize, payload: &str
     }
 }
 
-/// CMD_ADMIN_OP_USER's fan-out half, shared with the admin handler.
-pub fn admin_op_user(state: &mut HubState, nick: &str, channel: &str) -> usize {
-    let request_id = generate_request_id();
-    let sent = broadcast_op_grant(state, &trunc_string(&format!("{nick}|{channel}"), 256));
-
-    // Also forward to the peer hubs to reach bots connected to them.  Admin
-    // requests encode nick:channel in the channel field.
-    let admin_payload = trunc_string(&format!("{nick}:{channel}"), 256);
-    // Stamp origin_ts now and mark it seen locally so any loop-back is
-    // dropped.
-    let admin_origin_ts = now();
-    forward_seen_check_and_add(state, &request_id);
-    forward_op_request_to_peers(
-        state,
-        &request_id,
-        "ADMIN",
-        "ANY",
-        &admin_payload,
-        "",
-        -1,
-        admin_origin_ts,
-        false,
-    );
-    sent
-}
-
 /// Re-export so the admin handler can stamp a purge without importing `mesh`.
 pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> bool {
     mesh::broadcast_purge(state, cutoff)
@@ -1103,29 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn op_route_floods_unless_one_direct_hub_holds_the_target() {
-        let mut s = HubState::new();
-        assert_eq!(op_route_peer(&s, "bot-1", -1), None, "unknown: flood");
-        let row = |hub: &str| crate::state::BotRoster {
-            hub_uuid: hub.into(),
-            bot_uuid: "bot-1".into(),
-            ..Default::default()
-        };
-        s.roster.push(row("hub-a"));
-        assert_eq!(
-            op_route_peer(&s, "bot-1", -1),
-            None,
-            "hub-a is no direct peer: flood"
-        );
-        s.roster.push(row("hub-b"));
-        assert_eq!(
-            op_route_peer(&s, "bot-1", -1),
-            None,
-            "two hubs (mid-move): flood"
-        );
-    }
-
-    #[test]
     fn seen_ring_drops_the_second_sighting_and_wraps() {
         let mut s = HubState::new();
         assert!(!forward_seen_check_and_add(&mut s, "id-1"));
@@ -1135,26 +408,6 @@ mod tests {
             forward_seen_check_and_add(&mut s, &format!("fill-{i}"));
         }
         assert!(!forward_seen_check_and_add(&mut s, "id-1"));
-    }
-
-    #[test]
-    fn pending_op_table_fills_and_frees() {
-        let mut s = HubState::new();
-        for i in 0..MAX_PENDING_OP_REQUESTS {
-            assert!(add_pending_op_request(
-                &mut s,
-                &format!("r{i}"),
-                "u",
-                "t",
-                "#c",
-                -1
-            ));
-        }
-        assert!(!add_pending_op_request(&mut s, "over", "u", "t", "#c", -1));
-        assert!(find_pending_op_request(&s, "r0").is_some());
-        remove_pending_op_request(&mut s, "r0");
-        assert!(find_pending_op_request(&s, "r0").is_none());
-        assert!(add_pending_op_request(&mut s, "again", "u", "t", "#c", -1));
     }
 
     #[test]

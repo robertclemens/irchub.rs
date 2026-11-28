@@ -195,7 +195,8 @@ fn strike_forward(
         return;
     }
     for ci in state.peer_clients() {
-        if state.clients[ci].fd == from_fd || !mesh::peer_takes_pool(state, ci) {
+        // review I3: only a peer whose version is known and current
+        if state.clients[ci].fd == from_fd || crate::mesh::peer_version_level(state, ci) != 2 {
             continue;
         }
         if let Some(m) = QueuedMsg::new(CMD_SERVER_REPORT, Lane::Delta, fw.as_bytes())
@@ -325,17 +326,25 @@ fn report_shape_ok(uuid: &str, network: &str, server: &str) -> bool {
 /// `<entry_uuid>|<kind>|<network>|<server>`.
 pub fn server_report(state: &mut HubState, ci: usize, payload: &str) {
     let c = &state.clients[ci];
-    if c.typ != ClientType::Bot || !c.authenticated || !mesh::bot_version_takes_pool(&c.bot_version)
-    {
+    if c.typ != ClientType::Bot || !c.authenticated {
         return;
     }
     let Some(f) = report_fields(payload, POOL_UUID_LEN + POOL_NET_NAME_MAX + 320, 4)
         .filter(|f| report_shape_ok(f[0], f[2], f[3]))
     else {
-        crate::hlog_warning!(
-            "[POOL] Ignored a malformed server report from {}\n",
-            state.who_client(ci)
-        );
+        // Once a link: a server name with a '|' in it (2.5.5 A3) would repeat.
+        if !state.clients[ci].pool_report_bad_noted {
+            crate::hlog_warning!(
+                "[POOL] Ignored a malformed server report from {}\n",
+                state.who_client(ci)
+            );
+        } else {
+            crate::hlog_debug!(
+                "[POOL] Ignored a malformed server report from {}\n",
+                state.who_client(ci)
+            );
+        }
+        state.clients[ci].pool_report_bad_noted = true;
         return;
     };
     crate::stats::pool_report();
@@ -376,8 +385,7 @@ pub fn link_word_ok(w: &str) -> bool {
 /// store the bot's link state; true when it changed.
 pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let c = &state.clients[ci];
-    if c.typ != ClientType::Bot || !c.authenticated || !mesh::bot_version_takes_pool(&c.bot_version)
-    {
+    if c.typ != ClientType::Bot || !c.authenticated {
         return false;
     }
     if payload.len() >= POOL_NET_ID_MAX + POOL_UUID_LEN + POOL_LINK_WORD_MAX + 1100 {
@@ -410,7 +418,38 @@ pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     c.bot_irc_entry = ent.to_string();
     c.bot_irc_link = f[2].to_string();
     c.bot_irc_network = net.to_string();
+    if changed && !ent.is_empty() && !net.is_empty() && f[2] == "up" {
+        learn_from_link(state, ci, ent, net);
+    }
     changed
+}
+
+/// A local bot up on pool entry `ent` whose server says NETWORK=`net`: the
+/// first one names a network not learned yet, as an `ok` report does (plan
+/// D6; 2.5.5 A2: a bot already on IRC when the pool arrives never sends one).
+fn learn_from_link(state: &mut HubState, ci: usize, ent: &str, net: &str) {
+    let Some(s) = srv_get(state, ent).filter(|s| !s.deleted) else {
+        return;
+    };
+    let (mut n, _) = net_get(state, &s.net_id);
+    if !n.name.is_empty() {
+        return;
+    }
+    n.name = trunc_string(net, POOL_NET_NAME_MAX + 1);
+    n.deleted = false;
+    if net_put(state, &n) {
+        let c = &state.clients[ci];
+        let server = if c.bot_server.is_empty() {
+            s.host.clone()
+        } else {
+            c.bot_server.clone()
+        };
+        crate::hlog_info!(
+            "[POOL] Network {} learned as {net} (from {} on {server})\n",
+            n.net_id,
+            state.who_client(ci)
+        );
+    }
 }
 
 /// One channel name as RFC 2812 has it: a # & + ! start, then no NUL, BEL,
@@ -1112,11 +1151,7 @@ pub struct Rebalance {
 fn bot_move_local(state: &mut HubState, uuid: &str) -> bool {
     for ci in state.bot_clients() {
         let c = &state.clients[ci];
-        if c.superseded
-            || c.retiring
-            || c.id != uuid
-            || !mesh::bot_version_takes_pool(&c.bot_version)
-        {
+        if c.superseded || c.retiring || c.id != uuid {
             continue;
         }
         // the bot's own uuid: a frame with an empty payload never reaches its
@@ -1132,7 +1167,7 @@ fn bot_move_local(state: &mut HubState, uuid: &str) -> bool {
 
 fn bot_move_flood(state: &mut HubState, skip: Option<usize>, payload: &str) {
     for pi in state.peer_clients() {
-        if Some(pi) != skip && mesh::peer_takes_pool(state, pi) {
+        if Some(pi) != skip && crate::mesh::peer_version_level(state, pi) == 2 {
             queue::send_urgent(&mut state.clients[pi], CMD_BOT_MOVE, payload);
         }
     }
@@ -1273,6 +1308,42 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
 /// hub_pool_view_text(): the view text (E| lines) for the console.
 pub fn view_text(state: &HubState) -> Option<String> {
     view_build(state)
+}
+
+/// hub_pool_link_counts(): bots up on IRC (local, then roster rows not
+/// already counted), and of those the ones whose link maps to a pool entry
+/// (network show: why no name was learned yet).  Returns (up, on_pool).
+pub fn link_counts(state: &HubState) -> (usize, usize) {
+    let cap = MAX_BOT_ROSTER + MAX_BOTS;
+    let mut seen: Vec<&str> = Vec::new();
+    let (mut up, mut on_pool) = (0, 0);
+    for c in &state.clients {
+        if c.typ != ClientType::Bot || !c.authenticated || c.retiring {
+            continue;
+        }
+        if seen.len() < cap {
+            seen.push(&c.id);
+        }
+        if c.bot_irc_link != "up" {
+            continue;
+        }
+        up += 1;
+        on_pool += usize::from(!c.bot_irc_entry.is_empty());
+    }
+    for r in &state.roster {
+        if seen.contains(&r.bot_uuid.as_str()) {
+            continue;
+        }
+        if seen.len() < cap {
+            seen.push(&r.bot_uuid);
+        }
+        if r.irc_link != "up" {
+            continue;
+        }
+        up += 1;
+        on_pool += usize::from(!r.irc_entry.is_empty());
+    }
+    (up, on_pool)
 }
 
 /// hub_pool_idle_bots(): bots idle for want of a server (local bots, then
@@ -1473,9 +1544,8 @@ mod tests {
         assert_eq!(got.iter().filter(|g| g.2 == 1).count(), 1);
         let firsts: i64 = su.iter().map(|u| order_first_count(&s, u)).sum();
         assert_eq!(firsts, 5);
-        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0, true);
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
         assert!(p.contains(&format!("R|{}|0\n", order_line(&s, VEC_BOTS[0].0).unwrap())));
-        assert!(!storage::generate_bot_payload(&s, VEC_BOTS[0].0, false).contains("R|"));
         // same input: no recompute counts as a change
         s.bot_config_pending = false;
         order_tick(&mut s, 1010);

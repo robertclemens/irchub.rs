@@ -13,12 +13,11 @@ use crate::consts::*;
 use crate::cstr::{now, split_fields, trunc_string};
 use crate::reply::Reply;
 use crate::state::{
-    BotConfig, BotRoster, ClientType, HubState, IpAcl, IpAclAdd, Lane, MaskRecord, ModesStatus,
-    PeerConfig, QueuedMsg, UserRecord, lww_next_ts, name_valid, parse_uint,
+    BotConfig, BotMoveWait, BotRoster, ClientType, HubState, IpAclAdd, Lane, MaskRecord,
+    ModesStatus, PeerConfig, QueuedMsg, UserRecord, lww_next_ts, name_valid, parse_uint,
 };
 use crate::{
-    access, auth, client, console, crypto, mesh, modes, opflow, presence, queue, ratelimit,
-    storage, upgrade,
+    access, auth, client, console, crypto, mesh, modes, opflow, presence, queue, storage, upgrade,
 };
 
 fn resp(state: &mut HubState, ci: usize, msg: &str) -> bool {
@@ -141,79 +140,66 @@ fn bot_hl_has(b: &BotConfig, ed_pub: &[u8]) -> bool {
         .any(|e| e.split_once('/').is_some_and(|(_, f)| f == fp))
 }
 
-/// bot move <bot> hub <hub> | server <server>: payload bot|kind|target.  Run
-/// on the bot's home hub, like bot kick (a console elsewhere is told where it
-/// is).  hub: the target must be in the bot's own hl| list (a pinned key) and
-/// linked; the bot is sent that hub's Ed25519 key (CMD_BOT_HUB_MOVE) and dials
-/// it next, its IRC link kept.  server: a usable pool entry; CMD_BOT_MOVE
-/// <bot>|<entry> moves its IRC link there now.  C `admin_bot_move`.
-fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    let f: Vec<&str> = payload.splitn(3, '|').collect();
-    if f.len() != 3 || f[0].is_empty() || !(f[1] == "hub" || f[1] == "server") || f[2].is_empty() {
-        return admin_err(
-            state,
-            ci,
-            "bot.usage",
-            "say which bot, hub or server, and where",
-            Some("bot move <bot> hub <hub>  |  bot move <bot> server <host[:port]>"),
-        );
-    }
-    let (sel, kind, to) = (trunc_string(f[0], 64), f[1], trunc_string(f[2], 272));
-    let bi = bot_by_uuid(state, &sel)
-        .filter(|&i| state.bots[i].is_active)
-        .or_else(|| {
-            state.bots.iter().position(|b| {
-                b.is_active
-                    && b.entry("n")
-                        .is_some_and(|n| n.value.eq_ignore_ascii_case(&sel))
-            })
-        });
-    let Some(bi) = bi else {
-        let msg = format!(
-            "no registered bot is called or has the uuid \"{}\"",
-            trunc_string(&sel, 65)
-        );
-        return admin_err(state, ci, "bot.not_found", &msg, Some("bot list"));
-    };
-    let uuid = state.bots[bi].uuid.clone();
-    let nick = presence::bot_nick_from_config(state, &uuid);
-    let who = if nick.is_empty() { uuid.clone() } else { nick };
-    let who = trunc_string(&who, 65);
-    let Some(bc) = local_bot_client(state, &uuid) else {
-        let msg = format!("{who} is not connected to this hub");
-        let mut r = Reply::new();
-        if let Some(e) = roster_best(state, &uuid) {
-            let hub_name = e.hub_name.clone();
-            let hint = format!("it is on {}: move it there", trunc_string(&hub_name, 65));
-            r.err("bot.not_local", Some(&msg), Some(&hint));
-            r.kv("hub_name", &hub_name);
-        } else {
-            r.err("bot.offline", Some(&msg), Some("bot show"));
+/// bot move <bot> hub [<hub>] | server <server>: payload bot|kind|to.  The
+/// action runs on the bot's home hub; a console elsewhere asks it over the
+/// mesh (CMD_BOT_MOVE_REQ, plan H2).  hub <hub>: the target must be in the
+/// bot's own hl| list (a pinned key) and linked to the home hub; the bot is
+/// sent that hub's Ed25519 key (CMD_BOT_HUB_MOVE) and dials it next, its IRC
+/// link kept.  hub with no target: its hub link is dropped and it dials a hub
+/// of its list (the old bot kick).  server: a usable pool entry; CMD_BOT_MOVE
+/// <bot>|<entry> moves its IRC link there now.  `by` names who asked (log).
+/// `bc` is the bot's client; a drop shifts the client list, so callers
+/// re-find any index they hold.  C `bot_move_act`.
+#[allow(clippy::too_many_arguments)]
+fn bot_move_act(
+    state: &mut HubState,
+    by: &str,
+    bi: usize,
+    who: &str,
+    bc: usize,
+    kind: &str,
+    to: &str,
+    r: &mut Reply,
+) {
+    let w64 = trunc_string(who, 65);
+    if kind == "hub" && to.is_empty() {
+        let uuid = state.bots[bi].uuid.clone();
+        let since = state.clients[bc].connected_at;
+        let ip = trunc_string(&state.clients[bc].ip, 64);
+        crate::hlog_warning!("[HUB] {by}: dropping bot {who}'s link (bot move hub)\n");
+        auth::disconnect_client(state, bc);
+        r.ok("bot.kicked");
+        r.kv("uuid", &uuid);
+        if who != uuid {
+            r.kv("nick", who);
         }
-        return send_reply(state, ci, &mut r);
-    };
-    let mut r = Reply::new();
+        r.kvi("since", since);
+        r.kv("ip", &ip);
+        r.kv("hub_name", hub_display_name(state));
+        return;
+    }
     if kind == "hub" {
         let me = hub_display_name(state).to_string();
         if to.eq_ignore_ascii_case(&me) || to == state.hub_uuid {
-            let msg = format!("{who} is already on this hub");
+            let msg = format!("{w64} is already on {}", trunc_string(&me, 65));
             r.err("bot.move_refused", Some(&msg), None);
-            return send_reply(state, ci, &mut r);
+            return;
         }
-        let Some(pi) = peer_find(state, &to) else {
+        let Some(pi) = peer_find(state, to) else {
             let msg = format!(
                 "no hub {}: none with that uuid or name",
-                trunc_string(&to, 65)
+                trunc_string(to, 65)
             );
-            return admin_err(state, ci, "peer.not_found", &msg, Some("hub list"));
+            r.err("peer.not_found", Some(&msg), Some("hub list"));
+            return;
         };
         let p = state.peers[pi].clone();
         let why = if !p.has_pubkey {
-            Some("this hub holds no key for it")
+            Some("its hub holds no key for it")
         } else if !bot_hl_has(&state.bots[bi], &p.ed_pub) {
             Some("it is not in the bot's hub list")
         } else if peer_client(state, &p).is_none() {
-            Some("it is not linked")
+            Some("it is not linked to the bot's hub")
         } else {
             None
         };
@@ -224,88 +210,417 @@ fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
         };
         if let Some(why) = why {
             let shown = if p.friendly_name.is_empty() {
-                to.clone()
+                to
             } else {
-                p.friendly_name.clone()
+                p.friendly_name.as_str()
             };
-            let msg = format!("{who} cannot move to {}: {why}", trunc_string(&shown, 65));
+            let msg = format!("{w64} cannot move to {}: {why}", trunc_string(shown, 65));
             r.err("bot.move_refused", Some(&msg), Some("hub list"));
-            return send_reply(state, ci, &mut r);
+            return;
         }
         let k = crypto::b64_encode(&p.ed_pub);
         let sent = QueuedMsg::new(CMD_BOT_HUB_MOVE, Lane::Urgent, k.as_bytes())
             .is_some_and(|m| crate::queue::enqueue(&mut state.clients[bc], m));
         if !sent {
-            return admin_err(
-                state,
-                ci,
-                "bot.move_refused",
-                "the bot's link is full",
-                None,
-            );
+            r.err("bot.move_refused", Some("the bot's link is full"), None);
+            return;
         }
-        crate::hlog_info!(
-            "[HUB] {}: moving bot {who} to hub {name}\n",
-            state.who_client(ci)
-        );
+        crate::hlog_info!("[HUB] {by}: moving bot {who} to hub {name}\n");
         r.ok("bot.moved");
-        r.kv("bot", &who);
+        r.kv("bot", who);
         r.kv("kind", "hub");
         r.kv("from", &me);
         r.kv("to", &name);
-        return send_reply(state, ci, &mut r);
+        return;
     }
-    let Some(s) = crate::pool::find(state, &to).filter(|s| !s.deleted) else {
-        let msg = format!("no server {} in the pool", trunc_string(&to, 65));
-        return admin_err(state, ci, "server.not_found", &msg, Some("server list"));
+    let Some(s) = crate::pool::find(state, to).filter(|s| !s.deleted) else {
+        let msg = format!("no server {} in the pool", trunc_string(to, 65));
+        r.err("server.not_found", Some(&msg), Some("server list"));
+        return;
     };
-    let c = &state.clients[bc];
-    let takes_pool = crate::mesh::bot_version_takes_pool(&c.bot_version);
-    if s.state != crate::pool_rec::PoolState::Ok || !takes_pool {
+    if s.state != crate::pool_rec::PoolState::Ok {
         let msg = format!(
-            "{who} cannot move to {}: {}",
-            trunc_string(&s.host, 65),
-            if s.state != crate::pool_rec::PoolState::Ok {
-                "that server is not usable"
-            } else {
-                "the bot takes no server pool"
-            }
+            "{w64} cannot move to {}: that server is not usable",
+            trunc_string(&s.host, 65)
         );
         r.err("bot.move_refused", Some(&msg), Some("server list"));
-        return send_reply(state, ci, &mut r);
+        return;
     }
+    let c = &state.clients[bc];
     if c.bot_irc_entry == s.uuid && c.bot_irc_link == "up" {
-        let msg = format!("{who} is already on {}", trunc_string(&s.host, 65));
+        let msg = format!("{w64} is already on {}", trunc_string(&s.host, 65));
         r.err("bot.move_refused", Some(&msg), None);
-        return send_reply(state, ci, &mut r);
+        return;
     }
     let pl = format!("{}|{}", c.id, s.uuid);
     let sent = QueuedMsg::new(CMD_BOT_MOVE, Lane::Urgent, pl.as_bytes())
         .is_some_and(|m| crate::queue::enqueue(&mut state.clients[bc], m));
     if !sent {
-        return admin_err(
-            state,
-            ci,
-            "bot.move_refused",
-            "the bot's link is full",
-            None,
-        );
+        r.err("bot.move_refused", Some("the bot's link is full"), None);
+        return;
     }
     crate::hlog_info!(
-        "[HUB] {}: moving bot {who} to server {}:{}\n",
-        state.who_client(ci),
+        "[HUB] {by}: moving bot {who} to server {}:{}\n",
         s.host,
         s.port
     );
     r.ok("bot.moved");
-    r.kv("bot", &who);
+    r.kv("bot", who);
     r.kv("kind", "server");
     r.kv("to", &format!("{}:{}", s.host, s.port));
     r.kv(
         "note",
         "moved now; the server order may move it back at a rebalance",
     );
-    send_reply(state, ci, &mut r)
+}
+
+/// True when peer link `ci` runs at least `min` (its version known).  C
+/// `peer_at_least`.
+fn peer_at_least(state: &HubState, ci: usize, min: &str) -> bool {
+    let ver = mesh::peer_version_str(state, ci);
+    !ver.is_empty() && crate::update::version_cmp(&ver, min) != std::cmp::Ordering::Less
+}
+
+/// CMD_BOT_MOVE_REQ / _ANS to every 2.5.5 hub linked here but `skip`.  C
+/// `bot_move_mesh_flood`.
+fn bot_move_mesh_flood(state: &mut HubState, skip: Option<usize>, cmd: u8, payload: &str) -> i64 {
+    let mut told = 0;
+    for pi in state.peer_clients() {
+        if Some(pi) != skip
+            && peer_at_least(state, pi, BOT_MOVE_MIN_HUB)
+            && queue::send_urgent(&mut state.clients[pi], cmd, payload)
+        {
+            told += 1;
+        }
+    }
+    told
+}
+
+/// C `bot_move_kind_ok`.
+fn bot_move_kind_ok(kind: &str, to: &str) -> bool {
+    if kind != "hub" && kind != "server" {
+        return false;
+    }
+    if kind == "server" && to.is_empty() {
+        return false;
+    }
+    !to.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// C `admin_bot_move`.
+fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    let nf = mf_field_count(payload);
+    let sel = wire_field(payload, 0, 64);
+    let kind = wire_field(payload, 1, 16);
+    let to = if nf > 2 {
+        wire_field(payload, 2, 272)
+    } else {
+        Some(String::new())
+    };
+    let (Some(sel), Some(kind), Some(to)) = (sel, kind, to) else {
+        return bot_move_usage(state, ci);
+    };
+    if sel.is_empty() || nf > 3 || !bot_move_kind_ok(&kind, &to) {
+        return bot_move_usage(state, ci);
+    }
+    let mut bi = bot_by_uuid(state, &sel).filter(|&i| state.bots[i].is_active);
+    let nick_is = |b: &BotConfig| {
+        b.is_active
+            && b.entry("n")
+                .is_some_and(|n| n.value.eq_ignore_ascii_case(&sel))
+    };
+    let mut matches = usize::from(bi.is_some());
+    if bi.is_none() {
+        let all: Vec<usize> = (0..state.bots.len())
+            .filter(|&i| nick_is(&state.bots[i]))
+            .collect();
+        bi = all.first().copied();
+        matches = all.len();
+    }
+    let Some(bi) = bi else {
+        let msg = format!(
+            "no registered bot is called or has the uuid \"{}\"",
+            trunc_string(&sel, 65)
+        );
+        return admin_err(state, ci, "bot.not_found", &msg, Some("bot list"));
+    };
+    if matches > 1 {
+        return admin_err(
+            state,
+            ci,
+            "bot.ambiguous",
+            "more than one bot has that nick",
+            Some("bot move <uuid> ..."),
+        );
+    }
+    let uuid = state.bots[bi].uuid.clone();
+    let nick = presence::bot_nick_from_config(state, &uuid);
+    let who = if nick.is_empty() { uuid.clone() } else { nick };
+    let w64 = trunc_string(&who, 65);
+    let mut r = Reply::new();
+    if let Some(bc) = local_bot_client(state, &uuid) {
+        let by = state.who_client(ci);
+        let admin_fd = state.clients[ci].fd;
+        bot_move_act(state, &by, bi, &who, bc, &kind, &to, &mut r);
+        // a dropped bot shifts the client list
+        let Some(ci) = refind(state, admin_fd) else {
+            return false;
+        };
+        return send_reply(state, ci, &mut r);
+    }
+    let Some(e) = roster_best(state, &uuid) else {
+        let msg = format!("{w64} is not connected to any hub");
+        r.err("bot.offline", Some(&msg), Some("bot show"));
+        return send_reply(state, ci, &mut r);
+    };
+    let hub_name = e.hub_name.clone();
+    // On another hub: ask it over the mesh, answer when it answers.
+    let me = admin_of_client(state, ci);
+    let slot = state.bot_move_wait.iter().position(|w| !w.active);
+    let (Some(me), Some(slot)) = (me, slot) else {
+        return admin_err(
+            state,
+            ci,
+            "bot.busy",
+            "too many bot moves in flight",
+            Some("try again in a few seconds"),
+        );
+    };
+    let id = opflow::generate_request_id();
+    opflow::forward_seen_check_and_add(state, &id);
+    let fwd = format!(
+        "{id}|{}|{}|{}|{uuid}|{kind}|{to}",
+        now(),
+        state.hub_uuid,
+        state.user_records[me].uuid
+    );
+    let told = bot_move_mesh_flood(state, None, CMD_BOT_MOVE_REQ, &fwd);
+    if told == 0 {
+        let h64 = trunc_string(&hub_name, 65);
+        let msg = format!("{w64} is on {h64} and no hub linked here takes a remote move");
+        let hint =
+            format!("run it on {h64} (hubs before {BOT_MOVE_MIN_HUB} move only their own bots)");
+        r.err("bot.not_local", Some(&msg), Some(&hint));
+        r.kv("hub_name", &hub_name);
+        return send_reply(state, ci, &mut r);
+    }
+    let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
+    state.bot_move_wait[slot] = BotMoveWait {
+        active: true,
+        id: trunc_string(&id, 64),
+        who: trunc_string(&who, MAX_NICK + 40),
+        admin_fd: fd,
+        admin_serial: serial,
+        deadline: now() + BOT_MOVE_WAIT,
+    };
+    crate::hlog_info!(
+        "[HUB] {}: bot move {who} {kind}{}{to} asked of {hub_name} (id:{id})\n",
+        state.who_client(ci),
+        if to.is_empty() { "" } else { " " }
+    );
+    true
+}
+
+fn bot_move_usage(state: &mut HubState, ci: usize) -> bool {
+    admin_err(
+        state,
+        ci,
+        "bot.usage",
+        "say which bot, hub or server, and where",
+        Some("bot move <bot> hub [<hub>]  |  bot move <bot> server <host[:port]>"),
+    )
+}
+
+/// CMD_BOT_MOVE_REQ from a peer: act if the bot is ours, else pass it on.  C
+/// `process_peer_bot_move_req`.
+pub(crate) fn peer_bot_move_req(state: &mut HubState, pi: usize, payload: &str) {
+    let caps = [64, 24, 40, 40, 40, 16, 272];
+    let f: Option<Vec<String>> = (mf_field_count(payload) == 7)
+        .then(|| {
+            caps.iter()
+                .enumerate()
+                .map(|(i, &cap)| wire_field(payload, i, cap))
+                .collect()
+        })
+        .flatten();
+    let ok = f.as_ref().is_some_and(|f| {
+        !f[0].is_empty()
+            && upgrade::plan_field_ok(&f[0])
+            && crate::cstr::is_uuid(&f[2])
+            && crate::cstr::is_uuid(&f[3])
+            && crate::cstr::is_uuid(&f[4])
+            && bot_move_kind_ok(&f[5], &f[6])
+    });
+    let (Some(f), true) = (f, ok) else {
+        let ip = state.clients[pi].ip.clone();
+        crate::hlog_warning!("[HUB] Malformed BOT_MOVE_REQ from peer {ip}\n");
+        return;
+    };
+    let (id, origin, admin, bu, kind, to) = (&f[0], &f[2], &f[3], &f[4], &f[5], &f[6]);
+    let t = crate::cstr::atoll(&f[1]);
+    let age = if t > 0 { now() - t } else { 0 };
+    if t <= 0 || !(-CFG_RESYNC_TTL..=CFG_RESYNC_TTL).contains(&age) {
+        return;
+    }
+    if opflow::forward_seen_check_and_add(state, id) {
+        return;
+    }
+    let bi = bot_by_uuid(state, bu).filter(|&i| state.bots[i].is_active);
+    let bc = bi.and_then(|_| local_bot_client(state, bu));
+    let (Some(bi), Some(bc)) = (bi, bc) else {
+        bot_move_mesh_flood(state, Some(pi), CMD_BOT_MOVE_REQ, payload);
+        return;
+    };
+    // Ours.  Never trust the forwarder: the admin's +b from our own record.
+    let u = state
+        .user_records
+        .iter()
+        .find(|u| u.uuid == *admin && u.is_active)
+        .map(|u| (u.uuid.clone(), u.name.clone(), u.typ));
+    let nick = presence::bot_nick_from_config(state, bu);
+    let who = if nick.is_empty() { bu.clone() } else { nick };
+    let by = format!(
+        "admin {} via {}",
+        trunc_string(u.as_ref().map_or(admin.as_str(), |u| u.1.as_str()), 64),
+        trunc_string(&state.who('h', origin), 64)
+    );
+    let mut r = Reply::new();
+    let flagged = u
+        .as_ref()
+        .is_some_and(|u| u.2 == 'a' && access::user_has_flag(state, &u.0, 'b'));
+    if !flagged {
+        crate::hlog_warning!("[HUB] {by}: bot move {who} refused: needs +b\n");
+        let msg = format!("this needs +b ({})", admin_flag_word('b'));
+        r.err(
+            "user.no_flag",
+            Some(&msg),
+            Some("ask a full admin (+a) for the flag"),
+        );
+    } else {
+        bot_move_act(state, &by, bi, &who, bc, kind, to, &mut r);
+    }
+    let text = r.text().to_string();
+    if !text.is_empty() && text.len() <= BOT_MOVE_ANS_MAX {
+        let ans = format!("{id}|{origin}|{text}");
+        opflow::forward_seen_check_and_add(state, &format!("{id}:a"));
+        bot_move_mesh_flood(state, None, CMD_BOT_MOVE_ANS, &ans);
+    }
+}
+
+/// A reply carried back: ok|bot.moved / ok|bot.kicked, or an err| the home
+/// hub's move can give.  Anything else is not shown to a console.  C
+/// `bot_move_ans_text_ok`.
+fn bot_move_ans_text_ok(t: &str) -> bool {
+    const OK: [&str; 6] = [
+        "ok|bot.moved",
+        "ok|bot.kicked",
+        "err|bot.move_refused",
+        "err|peer.not_found",
+        "err|server.not_found",
+        "err|user.no_flag",
+    ];
+    OK.iter().any(|k| {
+        t.strip_prefix(k)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['|', '\n']))
+    })
+}
+
+/// The console a wait slot answers, if it is still there.  C `bot_move_admin`.
+fn bot_move_admin(state: &HubState, fd: i32, serial: u64) -> Option<usize> {
+    if fd < 0 {
+        return None;
+    }
+    state
+        .clients
+        .iter()
+        .position(|c| c.internal && c.fd == fd && c.conn_serial == serial)
+}
+
+/// CMD_BOT_MOVE_ANS from a peer: ours to answer, or pass it on.  C
+/// `process_peer_bot_move_ans`.
+pub(crate) fn peer_bot_move_ans(state: &mut HubState, pi: usize, payload: &str) {
+    let text = payload.find('|').and_then(|a| {
+        payload[a + 1..]
+            .find('|')
+            .map(|b| &payload[a + 1 + b + 1..])
+    });
+    let id = wire_field(payload, 0, 64);
+    let origin = wire_field(payload, 1, 40);
+    let ok = matches!((text, &id, &origin), (Some(t), Some(id), Some(o))
+        if !id.is_empty()
+            && upgrade::plan_field_ok(id)
+            && crate::cstr::is_uuid(o)
+            && t.len() <= BOT_MOVE_ANS_MAX
+            && bot_move_ans_text_ok(t));
+    let (Some(text), Some(id), Some(origin), true) = (text, id, origin, ok) else {
+        let ip = state.clients[pi].ip.clone();
+        crate::hlog_warning!("[HUB] Malformed BOT_MOVE_ANS from peer {ip}\n");
+        return;
+    };
+    if opflow::forward_seen_check_and_add(state, &format!("{id}:a")) {
+        return;
+    }
+    if origin != state.hub_uuid {
+        bot_move_mesh_flood(state, Some(pi), CMD_BOT_MOVE_ANS, payload);
+        return;
+    }
+    let Some(i) = state
+        .bot_move_wait
+        .iter()
+        .position(|w| w.active && w.id == id)
+    else {
+        return;
+    };
+    let (fd, serial) = (
+        state.bot_move_wait[i].admin_fd,
+        state.bot_move_wait[i].admin_serial,
+    );
+    state.bot_move_wait[i].active = false;
+    if let Some(a) = bot_move_admin(state, fd, serial) {
+        let text = text.to_string();
+        client::send_response(state, a, &text);
+    }
+}
+
+/// A console went away: its remote moves answer nobody.  C
+/// `hub_bot_move_forget_admin`.
+pub fn bot_move_forget_admin(state: &mut HubState, fd: i32, serial: u64) {
+    for w in state
+        .bot_move_wait
+        .iter_mut()
+        .filter(|w| w.active && w.admin_fd == fd && w.admin_serial == serial)
+    {
+        w.active = false;
+    }
+}
+
+/// End the remote moves no hub answered in BOT_MOVE_WAIT s.  C
+/// `hub_bot_move_tick`.
+pub fn bot_move_tick(state: &mut HubState, t: i64) {
+    for i in 0..state.bot_move_wait.len() {
+        let w = &state.bot_move_wait[i];
+        if !w.active || t < w.deadline {
+            continue;
+        }
+        let (who, id, fd, serial) = (w.who.clone(), w.id.clone(), w.admin_fd, w.admin_serial);
+        state.bot_move_wait[i].active = false;
+        let a = bot_move_admin(state, fd, serial);
+        crate::hlog_info!("[HUB] bot move {who} (id:{id}): no hub answered in {BOT_MOVE_WAIT} s\n");
+        let Some(a) = a else {
+            continue;
+        };
+        let msg = format!(
+            "no hub answered for {} in {BOT_MOVE_WAIT} s",
+            trunc_string(&who, 65)
+        );
+        admin_err(
+            state,
+            a,
+            "bot.no_answer",
+            &msg,
+            Some("bot show (it may have just moved)"),
+        );
+    }
 }
 
 fn bot_by_uuid(state: &HubState, uuid: &str) -> Option<usize> {
@@ -1181,10 +1496,6 @@ fn list_users(
 // IP access lists
 // ---------------------------------------------------------------------------
 
-fn acl_size(e: &IpAcl) -> u64 {
-    u64::from(!e.mask) + 1
-}
-
 /// CMD_ADMIN_ADD/DEL_ALLOWLIST/DENYLIST (list 'w' or 'x').  The lists are
 /// local to this hub: nothing is sent to peers or bots.  A change after which
 /// the admin's own address could not connect is refused and rolled back; the
@@ -1204,7 +1515,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
     // first bytes say SSH).  Anything else after the pattern is refused.
     let (pat, console_scope) = match payload.find('|') {
         Some(bar) => {
-            if &payload[bar + 1..] != "console" || bar >= IP_ACL_PATTERN_MAX + 2 {
+            if &payload[bar + 1..] != "console" || bar >= IP_ACL_INPUT_MAX + 2 {
                 return admin_err(
                     state,
                     ci,
@@ -1217,14 +1528,14 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
         }
         None => (payload, false),
     };
-    let Some(mut e) = ratelimit::ip_acl_parse(pat) else {
-        let msg = format!("{} is not an IPv4 address or CIDR", trunc_string(pat, 41));
+    let Some(mut e) = crate::addr::ip_acl_parse(pat) else {
+        let msg = format!("{} is not an IP address or CIDR", trunc_string(pat, 51));
         return admin_err(
             state,
             ci,
             "acl.bad_pattern",
             &msg,
-            Some("1.2.3.4 or 1.2.3.0/24"),
+            Some("1.2.3.4, 1.2.3.0/24, 2001:db8::1 or 2001:db8::/32"),
         );
     };
     e.console = console_scope;
@@ -1234,7 +1545,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
 
     if add {
         e.added = now();
-        match ratelimit::ip_acl_add(state, list, &e) {
+        match crate::addr::ip_acl_add(state, list, &e) {
             IpAclAdd::Added => {}
             IpAclAdd::Duplicate => {
                 let msg = format!(
@@ -1253,7 +1564,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
                 return admin_err(state, ci, "acl.full", &msg, Some("acl del to make room"));
             }
         }
-    } else if !ratelimit::ip_acl_remove(state, list, &e) {
+    } else if !crate::addr::ip_acl_remove(state, list, &e) {
         let msg = format!(
             "{} is not on the {name} list{}",
             e.pattern(),
@@ -1268,8 +1579,8 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
 
     let admin_ip = state.clients[ci].ip.clone();
     // The admin is on an SSH console: both scopes must let this address in.
-    if !ratelimit::ip_acl_permits(state, &admin_ip)
-        || !ratelimit::ip_acl_permits_console(state, &admin_ip)
+    if !crate::addr::ip_acl_permits(state, &admin_ip)
+        || !crate::addr::ip_acl_permits_console(state, &admin_ip)
     {
         state.ip_allow = saved_allow;
         state.ip_deny = saved_deny;
@@ -1287,7 +1598,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
     let closing = state
         .clients
         .iter()
-        .filter(|c| c.fd != admin_fd && c.inbound && !ratelimit::ip_acl_permits(state, &c.ip))
+        .filter(|c| c.fd != admin_fd && c.inbound && !crate::addr::ip_acl_permits(state, &c.ip))
         .count();
     state.ip_acl_changed = true;
     state.config_dirty = true;
@@ -1297,7 +1608,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
         if add { "added to" } else { "removed from" },
         state.who_client(ci)
     );
-    let in_scope = ratelimit::ip_acl_scope_count(
+    let in_scope = crate::addr::ip_acl_scope_count(
         if list == 'w' {
             &state.ip_allow
         } else {
@@ -1309,7 +1620,7 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
     r.ok(if add { "acl.added" } else { "acl.removed" });
     r.kv("list", name);
     r.kv("pattern", e.pattern());
-    r.kvu("size", acl_size(&e));
+    r.kv("size", &crate::addr::acl_size_text(&e));
     if console_scope {
         r.kv("scope", "console");
     }
@@ -1334,8 +1645,8 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
         "self",
         if state.ip_allow.is_empty() && state.ip_deny.is_empty() {
             "open"
-        } else if ratelimit::ip_acl_permits(state, &ip)
-            && ratelimit::ip_acl_permits_console(state, &ip)
+        } else if crate::addr::ip_acl_permits(state, &ip)
+            && crate::addr::ip_acl_permits_console(state, &ip)
         {
             "allowed"
         } else {
@@ -1348,7 +1659,7 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
             r.kv("list", lname);
             r.kvi("n", i as i64 + 1);
             r.kv("pattern", e.pattern());
-            r.kvu("size", acl_size(e));
+            r.kv("size", &crate::addr::acl_size_text(e));
             if e.console {
                 r.kv("scope", "console");
             }
@@ -1416,6 +1727,19 @@ fn hub_show(state: &mut HubState, ci: usize) -> bool {
     }
     if state.listen_port != 0 && state.listen_port != state.port {
         r.kvi("pending_port", i64::from(state.port));
+    }
+    if !state.listen_ip6.is_empty() {
+        r.kv("bind_ip6", &state.listen_ip6);
+    }
+    if state.listen_ip6 != state.bind_ip6 {
+        r.kv(
+            "pending_bind_ip6",
+            if state.bind_ip6.is_empty() {
+                "off"
+            } else {
+                &state.bind_ip6
+            },
+        );
     }
     if !state.public_ip.is_empty() {
         r.kv("public", &state.public_ip);
@@ -1804,15 +2128,55 @@ fn create_bot(state: &mut HubState, ci: usize, payload: &str) -> bool {
 fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
     // Parse IP:PORT:UUID:NAME:PUBKEY_B64.  UUID and NAME may be empty;
     // PUBKEY_B64 is required — the peer is authenticated by its HUBv3
-    // signature (there is no shared secret).
-    let f: Vec<&str> = payload.splitn(5, ':').collect();
-    let port_ok = f.get(1).is_some_and(|p| {
-        let p = p.trim_start();
-        let p = p.strip_prefix(['+', '-']).unwrap_or(p);
-        p.as_bytes().first().is_some_and(u8::is_ascii_digit)
-    });
-    // sscanf("%255[^:]:%d:…") reads no port past a 255-byte address
-    if f.len() < 2 || !scan_ok(f[0], 255) || !port_ok {
+    // signature (there is no shared secret).  2.5.5 H4: an IPv6 address
+    // comes bracketed, "[v6]:PORT:UUID:NAME:KEY" (the console wraps it).
+    let mut ip = String::new();
+    let mut rest: Option<&str> = None; // PORT:UUID:NAME:KEY
+    if let Some(inner) = payload.strip_prefix('[') {
+        if let Some(rb) = inner.find(']')
+            && inner[rb + 1..].starts_with(':')
+            && rb > 0
+            && rb < 256
+        {
+            ip = inner[..rb].to_string();
+            rest = Some(&inner[rb + 2..]);
+        }
+    } else if let Some(c) = payload.find(':')
+        && c > 0
+        && c < 256
+    {
+        ip = payload[..c].to_string();
+        rest = Some(&payload[c + 1..]);
+    }
+    let (mut port, mut uuid, mut name, mut pubkey_b64) =
+        (0i32, String::new(), String::new(), String::new());
+    let mut args = 0;
+    if let Some(rest) = rest {
+        use crate::cstr::{Fmt, sscanf};
+        // sscanf(rest, "%d:%63[^:]:%63[^:]:%127s")
+        let cv = sscanf(
+            rest,
+            &[
+                Fmt::Int,
+                Fmt::Lit(":"),
+                Fmt::Set(63, b":"),
+                Fmt::Lit(":"),
+                Fmt::Set(63, b":"),
+                Fmt::Lit(":"),
+                Fmt::Word(127),
+            ],
+        );
+        args = 1 + cv.len();
+        if let Some(c) = cv.first() {
+            port = c.i() as i32;
+        }
+        if cv.len() == 4 {
+            uuid = cv[1].s().to_string();
+            name = cv[2].s().to_string();
+            pubkey_b64 = cv[3].s().to_string();
+        }
+    }
+    if args < 2 {
         return admin_err(
             state,
             ci,
@@ -1821,13 +2185,32 @@ fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
             Some("hub add <ip> <port> <uuid> <name|-> <key>"),
         );
     }
-    let ip = trunc_string(f[0], 256);
-    let port = crate::cstr::atoi(f[1]);
-    let uuid = f.get(2).map_or(String::new(), |s| trunc_string(s, 64));
-    let name = f.get(3).map_or(String::new(), |s| trunc_string(s, 64));
-    let pubkey_b64 = f.get(4).map_or(String::new(), |s| {
-        trunc_string(s.split_whitespace().next().unwrap_or(""), 128)
-    });
+    // sscanf stops at an empty field: "ip:port::name:key" leaves the uuid
+    // unread, so a missing one is read again field by field
+    if args < 5 {
+        let f: Vec<&str> = rest.unwrap_or("").splitn(4, ':').collect();
+        let fld = |k: usize, cap: usize| {
+            f.get(k).map_or(String::new(), |s| {
+                trunc_string(crate::cstr::trunc(s, 256), cap)
+            })
+        };
+        uuid = fld(1, 64);
+        name = fld(2, 64);
+        pubkey_b64 = fld(3, 128);
+    }
+    // An IP literal, v4 or v6, kept in canonical text: the dial never
+    // resolves names (it runs on the event loop).
+    let Some((_, canon)) = crate::addr::ip_canon(&ip) else {
+        let m = format!("{} is not an IPv4 or IPv6 address", trunc_string(&ip, 65));
+        return admin_err(
+            state,
+            ci,
+            "peer.bad_address",
+            &m,
+            Some("hub add <ip> <port> <uuid> <name|-> <key>"),
+        );
+    };
+    let ip = canon;
     if !(1..=65535).contains(&port) {
         return admin_err(state, ci, "peer.bad_port", "port must be 1-65535", None);
     }
@@ -3715,8 +4098,9 @@ fn admin_set_ssh(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
         } else if !lo && conn && name == "churn" {
             win = next.churn_s;
+            let k = crate::addr::limit_key(&ip);
             for e in &state.ip_limits {
-                if e.ip == ip
+                if e.ip == *k
                     && t - e.churn_window_start < i64::from(win)
                     && e.churn_count > next.churn_n
                 {
@@ -3896,6 +4280,9 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             storage::pool_eligible_count(state, POOL_DEFAULT_NET) as i64,
         );
         r.kvi("idle", crate::pool::idle_bots(state) as i64);
+        let (up, on_pool) = crate::pool::link_counts(state);
+        r.kvi("ircup", up as i64);
+        r.kvi("onpool", on_pool as i64);
         r.kvi("ts", net_ts);
         return send_reply(state, ci, &mut r);
     }
@@ -4185,14 +4572,21 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
     };
 
     if sub == "set" {
-        if kv.is_empty() || !pool_kv_known(&kv, "weight max enabled") {
+        if kv.is_empty() || !pool_kv_known(&kv, "weight max enabled port force") {
             return admin_err(
                 state,
                 ci,
                 "pool.usage",
-                "server set <host[:port]|uuid> weight=<1-100> max=<0-100> enabled=on|off",
+                "server set <host[:port]|uuid> [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]",
                 Some("help server set"),
             );
+        }
+        let mut port = s.port;
+        if let Some(v) = pool_kv(&kv, "port", 16) {
+            match pool_num(&v, 1, 65535) {
+                Some(n) => port = n,
+                None => return admin_err(state, ci, "pool.bad_value", "port is 1 to 65535", None),
+            }
         }
         if let Some(v) = pool_kv(&kv, "weight", 16) {
             match pool_num(&v, 1, POOL_WEIGHT_MAX) {
@@ -4239,6 +4633,77 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             } else if s.state == PoolState::Disabled {
                 s.state = PoolState::Ok;
             }
+        }
+        if port != s.port {
+            // The uuid is derived from host:port, so a new port is a new
+            // entry: add it with this one's settings, then remove this one.
+            // A wrong-network flag does not carry; disabled does.
+            let mut n = s.clone();
+            n.port = port;
+            n.seen.clear();
+            if n.state == PoolState::WrongNet {
+                n.state = PoolState::Ok;
+            }
+            let Some(nu) = crate::pool_rec::srv_uuid(&n.net_id, &n.host, n.port) else {
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.bad_value",
+                    "not a valid server record",
+                    None,
+                );
+            };
+            n.uuid = nu;
+            if crate::pool::srv_get(state, &n.uuid).is_some_and(|c| !c.deleted) {
+                let msg = trunc_string(
+                    &format!(
+                        "{}:{} is already in the pool",
+                        crate::cstr::trunc(&n.host, 181),
+                        n.port
+                    ),
+                    320,
+                );
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.exists",
+                    &msg,
+                    Some("server del one of them first"),
+                );
+            }
+            if !crate::pool::srv_put(state, &n) {
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.full",
+                    "the pool is full (64 servers)",
+                    Some("server del one first"),
+                );
+            }
+            let mut old = s.clone();
+            old.deleted = true;
+            if !crate::pool::srv_put(state, &old) {
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.bad_value",
+                    "not a valid server record",
+                    None,
+                );
+            }
+            crate::pool::strikes_clear(state, &old.uuid);
+            crate::pool::strikes_clear(state, &n.uuid);
+            crate::hlog_info!(
+                "[POOL] Server {}:{} moved to port {} by {}\n",
+                s.host,
+                s.port,
+                n.port,
+                state.who_client(ci)
+            );
+            r.ok("pool.set");
+            pool_rec_kv(&mut r, &n);
+            r.kvi("was_port", i64::from(s.port));
+            return pool_effects(state, ci, &mut r);
         }
         if !crate::pool::srv_put(state, &s) {
             return admin_err(
@@ -4535,11 +5000,7 @@ fn user_target_flag(state: &HubState, payload: &str) -> Option<char> {
 /// admin may run.  C `admin_flag_needed`.
 fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str) -> Option<char> {
     match cmd {
-        CMD_ADMIN_CREATE_BOT
-        | CMD_ADMIN_DEL
-        | CMD_ADMIN_DISCONNECT_BOT
-        | CMD_ADMIN_REKEY_BOT
-        | CMD_ADMIN_BOT_RESYNC
+        CMD_ADMIN_CREATE_BOT | CMD_ADMIN_DEL | CMD_ADMIN_REKEY_BOT | CMD_ADMIN_BOT_RESYNC
         | CMD_ADMIN_BOT_MOVE => Some('b'),
         CMD_ADMIN_NET_SET if payload.starts_with("hubcron|") => Some('h'),
         CMD_ADMIN_NET_SET => mf_payload_mutates(cmd, payload).then_some('b'),
@@ -4825,7 +5286,6 @@ pub fn console_admin_op(cmd: u8) -> bool {
             | CMD_ADMIN_CREATE_BOT
             | CMD_ADMIN_DEL
             | CMD_ADMIN_BOT_MOVE
-            | CMD_ADMIN_DISCONNECT_BOT
             | CMD_ADMIN_REKEY_BOT
             | CMD_ADMIN_BOT_RESYNC
             | CMD_CHAN_WHO
@@ -5556,49 +6016,6 @@ pub fn handle_admin_command(
 
         CMD_ADMIN_BOT_MOVE => admin_bot_move(state, ci, payload),
 
-        CMD_ADMIN_DISCONNECT_BOT => {
-            if payload.is_empty() {
-                return admin_err(
-                    state,
-                    ci,
-                    "bot.usage",
-                    "say which bot",
-                    Some("bot kick <uuid>"),
-                );
-            }
-            let nick = presence::bot_nick_from_config(state, payload);
-            let Some(bi) = local_bot_client(state, payload) else {
-                let msg = format!(
-                    "{} is not connected to this hub",
-                    trunc_string(if nick.is_empty() { payload } else { &nick }, 65)
-                );
-                if let Some(e) = roster_best(state, payload) {
-                    let hub_name = e.hub_name.clone();
-                    let hint = format!("it is on {}: kick it there", trunc_string(&hub_name, 65));
-                    let mut r = Reply::new();
-                    r.err("bot.not_local", Some(&msg), Some(&hint));
-                    r.kv("hub_name", &hub_name);
-                    return send_reply(state, ci, &mut r);
-                }
-                return admin_err(state, ci, "bot.not_local", &msg, Some("bot list"));
-            };
-            let since = state.clients[bi].connected_at;
-            let ip = state.clients[bi].ip.clone();
-            let admin_fd = state.clients[ci].fd;
-            crate::hlog_warning!("[ADMIN] Disconnecting bot {payload}\n");
-            auth::disconnect_client(state, bi);
-            let Some(ci) = refind(state, admin_fd) else {
-                return false;
-            };
-            let mut r = Reply::new();
-            r.ok("bot.kicked");
-            r.kv("uuid", payload);
-            opt(&mut r, "nick", &nick);
-            r.kvi("since", since);
-            r.kv("ip", &ip);
-            send_reply(state, ci, &mut r)
-        }
-
         CMD_ADMIN_DEL => {
             if payload.is_empty() {
                 return admin_err(
@@ -5954,23 +6371,62 @@ pub fn handle_admin_command(
         }
 
         CMD_ADMIN_SET_BIND_IP => {
-            if payload.is_empty() || payload.parse::<std::net::Ipv4Addr>().is_err() {
+            if let Some(v) = payload.strip_prefix("6|") {
+                // hub set bindip6 <v6|off>: this hub's second, IPv6-only
+                // listener, next restart; never synced (2.5.5 H4).
+                let canon6 = if v.eq_ignore_ascii_case("off") {
+                    String::new()
+                } else {
+                    match crate::addr::ip_parse(v) {
+                        Some((crate::addr::IpFam::V6, a)) if !crate::addr::ip6_mapped(&a) => {
+                            crate::addr::ip_format(crate::addr::IpFam::V6, &a)
+                        }
+                        _ => {
+                            return admin_err(
+                                state,
+                                ci,
+                                "hub.bad_ip",
+                                "not an IPv6 address",
+                                Some("hub set bindip6 <v6 address|off>"),
+                            );
+                        }
+                    }
+                };
+                let old6 = if state.bind_ip6.is_empty() {
+                    "off".to_string()
+                } else {
+                    state.bind_ip6.clone()
+                };
+                state.bind_ip6 = canon6;
+                state.config_dirty = true;
+                let new6 = if state.bind_ip6.is_empty() {
+                    "off".to_string()
+                } else {
+                    state.bind_ip6.clone()
+                };
+                return hub_set_reply(state, ci, "bindip6", Some(&old6), &new6, true, -1);
+            }
+            // 2.5.5 H4: an IPv4 or IPv6 literal ("::" = dual-stack), stored
+            // in canonical text (a mapped ::ffff:a.b.c.d as a.b.c.d) so it
+            // compares equal to listen_ip once the hub listens on it.
+            let Some((_, canon)) = crate::addr::ip_canon(payload).filter(|_| !payload.is_empty())
+            else {
                 return admin_err(
                     state,
                     ci,
                     "hub.bad_ip",
-                    "not an IPv4 address",
-                    Some("hub set bindip <a.b.c.d>"),
+                    "not an IPv4 or IPv6 address",
+                    Some("hub set bindip <a.b.c.d|v6 address|::>"),
                 );
-            }
+            };
             let old = if state.bind_ip.is_empty() {
                 "0.0.0.0".to_string()
             } else {
                 state.bind_ip.clone()
             };
-            state.bind_ip = trunc_string(payload, 64);
+            state.bind_ip = trunc_string(&canon, 64);
             state.config_dirty = true;
-            let sync_msg = format!("bind_ip|{payload}|{}\n", now());
+            let sync_msg = format!("bind_ip|{canon}|{}\n", now());
             mesh::broadcast_sync_to_peers(state, &sync_msg, -1);
             let v = state.bind_ip.clone();
             let peers = linked_peer_count(state);

@@ -1622,11 +1622,15 @@ fn render_bot_revoked(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
 // ===========================================================================
 // Peers and the mesh
 // ===========================================================================
+/// hub_hostport_format() into a `char[cap]`: "[v6]:port" when the host
+/// holds a ':', else "host:port"; no host prints "?" (2.5.5 H4).
+fn hostport(cap: usize, host: Option<&[u8]>, port: i64) -> Vec<u8> {
+    snp(cap, crate::addr::hostport_bytes(host, port))
+}
+
+/// ip:port of a peer record, "[v6]:port" for IPv6 (2.5.5 H4).
 fn addr_of(r: &Crec, cap: usize) -> Vec<u8> {
-    snp(
-        cap,
-        cat(&[r.rv("ip").unwrap_or(b"?"), b":", &num(r.rvi("port", 0))]),
-    )
+    hostport(cap, r.rv("ip"), r.rvi("port", 0))
 }
 
 fn peer_name(r: &Crec) -> &[u8] {
@@ -2111,7 +2115,7 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if let Some(r) = rep.r.iter().find(|r| r.is("self")) {
         // the address others dial: the looked-up public one before a bind
         let ip = r.rvs("public").or_else(|| r.rv("bind_ip"));
-        let addr = snp(96, cat(&[ip.unwrap_or(b"?"), b":", &num(r.rvi("port", 0))]));
+        let addr = hostport(96, ip, r.rvi("port", 0));
         let bots = snp(16, num(r.rvi("bots", 0)));
         let link = snp(64, cat(&[glyph(ctx, G_DOT), b" this hub"]));
         let upt = snp(32, span_since(ctx, r.rvi("started", 0)));
@@ -2600,7 +2604,7 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         r.rvs("uuid").unwrap_or(glyph(ctx, G_DASH)),
         RL_NORMAL,
     );
-    let a = addr_of(r, 48);
+    let a = addr_of(r, crate::consts::HUB_HOSTPORT_MAX);
     let v = match r.rvs("remote_ip") {
         Some(ri) => cat(&[&a, b" (configured) ", dot, b" seen from ", ri]),
         None => cat(&[&a, b" (configured)"]),
@@ -2725,38 +2729,36 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         &a,
     ]);
     card(out, L, "version", &snp(512, v), RL_NORMAL);
+    // host:port as "[v6]:port" for IPv6 (2.5.5 H4)
+    let hp = hostport(
+        crate::consts::HUB_HOSTPORT_MAX,
+        h.rv("bind_ip"),
+        h.rvi("port", 0),
+    );
     let v = if h.rvs("pending_bind_ip").is_some() || h.rvs("pending_port").is_some() {
-        cat(&[
-            nul(h.rv("bind_ip")),
-            b":",
-            &num(h.rvi("port", 0)),
-            b" ",
-            arrow,
-            b" ",
-            nul(h.rvs("pending_bind_ip").or_else(|| h.rv("bind_ip"))),
-            b":",
-            &num(h.rvi("pending_port", h.rvi("port", 0))),
-            b" after restart",
-        ])
+        let hp2 = hostport(
+            crate::consts::HUB_HOSTPORT_MAX,
+            h.rvs("pending_bind_ip").or_else(|| h.rv("bind_ip")),
+            h.rvi("pending_port", h.rvi("port", 0)),
+        );
+        cat(&[&hp, b" ", arrow, b" ", &hp2, b" after restart"])
     } else {
-        cat(&[
-            h.rv("bind_ip").unwrap_or(b"?"),
-            b":",
-            &num(h.rvi("port", 0)),
-        ])
+        hp
     };
-    card(out, L, "listening", &snp(512, v), RL_NORMAL);
+    let mut v = snp(512, v);
+    if let Some(b6) = h.rvs("bind_ip6") {
+        // the second, IPv6-only listener (2.5.5 H4)
+        let hp2 = hostport(crate::consts::HUB_HOSTPORT_MAX, Some(b6), h.rvi("port", 0));
+        v = snp(512, cat(&[&v, b" ", dot, b" ", &hp2]));
+    }
+    if let Some(p6) = h.rvs("pending_bind_ip6") {
+        v = snp(512, cat(&[&v, b" (bindip6 ", p6, b" after restart)"]));
+    }
+    card(out, L, "listening", &v, RL_NORMAL);
     if let Some(p) = h.rvs("public") {
         let a2 = when(h.rvi("public_at", 0), ctx.now);
-        let v = cat(&[
-            p,
-            b":",
-            &num(h.rvi("port", 0)),
-            b" ",
-            dot,
-            b" looked up ",
-            &a2,
-        ]);
+        let hp = hostport(crate::consts::HUB_HOSTPORT_MAX, Some(p), h.rvi("port", 0));
+        let v = cat(&[&hp, b" ", dot, b" looked up ", &a2]);
         card(out, L, "public", &snp(512, v), RL_NORMAL);
     }
     // the 88-character key on one unbroken line (D10)
@@ -2840,6 +2842,8 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         "base",
         "started",
         "bind_ip",
+        "bind_ip6",
+        "pending_bind_ip6",
         "port",
         "pending_bind_ip",
         "pending_port",
@@ -2884,7 +2888,11 @@ fn render_hub_settings(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         b"off".to_vec()
     };
     let bindip = h.rvs("pending_bind_ip").or_else(|| h.rv("bind_ip"));
-    let rows: [[Option<&[u8]>; 3]; 5] = [
+    let b6: &[u8] = h
+        .rvs("pending_bind_ip6")
+        .or_else(|| h.rvs("bind_ip6"))
+        .unwrap_or(b"off");
+    let rows: [[Option<&[u8]>; 3]; 6] = [
         [
             Some(b"name"),
             h.rv("name"),
@@ -2894,6 +2902,11 @@ fn render_hub_settings(ctx: &Ctx, h: &Crec, out: &mut Flines) {
             Some(b"bindip"),
             bindip,
             Some(b"address to listen on (restart)"),
+        ],
+        [
+            Some(b"bindip6"),
+            Some(b6),
+            Some(b"a second, IPv6-only address beside an IPv4 bindip (restart)"),
         ],
         [
             Some(b"port"),
@@ -3171,11 +3184,22 @@ fn render_hub_set(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         );
     }
     if r.rvb("restart") {
+        // "[v6]:port" for IPv6 (2.5.5 H4)
+        let lhp = if r.rv("listen_port").is_some() {
+            hostport(
+                crate::consts::HUB_HOSTPORT_MAX,
+                r.rv("listen_ip"),
+                r.rvi("listen_port", 0),
+            )
+        } else {
+            snp(
+                crate::consts::HUB_HOSTPORT_MAX,
+                cat(&[r.rv("listen_ip").unwrap_or(b"?"), b":?"]),
+            )
+        };
         let ph = cat(&[
             b"takes effect when the hub restarts; it listens on ",
-            r.rv("listen_ip").unwrap_or(b"?"),
-            b":",
-            r.rv("listen_port").unwrap_or(b"?"),
+            &lhp,
             b" until then",
         ]);
         effect(ctx, out, &snp(160, ph));
@@ -3479,6 +3503,8 @@ fn opname(op: u64) -> Option<&'static str> {
         0x9A => "CMD_BOT_CHAN_STATE",
         0x9B => "CMD_BOT_HUB_MOVE",
         0x9C => "CMD_ADMIN_BOT_MOVE",
+        0x9D => "CMD_BOT_MOVE_REQ",
+        0x9E => "CMD_BOT_MOVE_ANS",
         _ => return None,
     })
 }
@@ -4227,62 +4253,85 @@ fn render_log_set(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
 // ===========================================================================
 // Access lists
 // ===========================================================================
-fn ip4(s: &[u8]) -> Option<(u64, usize)> {
-    let mut v: u64 = 0;
-    let mut parts = 0;
-    let mut i = 0;
-    while i < s.len() && parts < 4 {
-        if !s[i].is_ascii_digit() {
-            return None;
-        }
-        let mut p: u64 = 0;
-        let mut digits = 0;
-        while i < s.len() && s[i].is_ascii_digit() && digits < 4 {
-            p = p * 10 + u64::from(s[i] - b'0');
-            i += 1;
-            digits += 1;
-        }
-        if p > 255 {
-            return None;
-        }
-        v = (v << 8) | p;
-        parts += 1;
-        if i < s.len() && s[i] == b'.' && parts < 4 {
-            i += 1;
-        } else {
-            break;
-        }
+/// An IPv4 or IPv6 literal (inet_pton's rules: `addr::ip_parse_bytes`):
+/// family and bytes.  A mapped ::ffff:a.b.c.d is IPv4, as the hub matches it.
+fn acl_ip(s: &[u8]) -> Option<(crate::addr::IpFam, [u8; 16])> {
+    use crate::addr::IpFam;
+    let (fam, a) = crate::addr::ip_parse_bytes(s)?;
+    if fam == IpFam::V6 && crate::addr::ip6_mapped(&a) {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&a[12..16]);
+        return Some((IpFam::V4, b));
     }
-    if parts != 4 {
-        return None;
-    }
-    if i == s.len() || s[i] == b'/' {
-        Some((v, i))
-    } else {
-        None
-    }
+    Some((fam, a))
 }
 
+/// Does the (canonical) pattern cover ip?  The "<- you" mark of acl list;
+/// only same-family entries can, as in the hub's matcher.
 fn acl_covers(pattern: Option<&[u8]>, ip: Option<&[u8]>) -> bool {
     let (Some(pattern), Some(ip)) = (pattern, ip) else {
         return false;
     };
-    let (Some((net, _)), Some((a, _))) = (ip4(pattern), ip4(ip)) else {
-        return false;
+    // the C copies the address part into char p[64] and reads both with
+    // inet_pton (no valid literal is longer than 45 bytes, so the parser's
+    // 64-byte input bound changes nothing)
+    let pattern = match pattern.iter().position(|&b| b == 0) {
+        Some(i) => &pattern[..i],
+        None => pattern,
     };
-    let bits = match pattern.iter().position(|&b| b == b'/') {
-        Some(sl) => strtoll(&pattern[sl + 1..]).0,
-        None => 32,
-    };
-    if !(0..=32).contains(&bits) {
+    let sl = pattern.iter().position(|&b| b == b'/');
+    let pl = sl.unwrap_or(pattern.len());
+    if pl == 0 || pl >= 64 {
         return false;
     }
-    let mask: u64 = if bits == 0 {
-        0
-    } else {
-        (0xFFFF_FFFFu64 << (32 - bits)) & 0xFFFF_FFFF
+    let Some((fam, net)) = acl_ip(&pattern[..pl]) else {
+        return false;
     };
-    (a & mask) == (net & mask)
+    let a = acl_ip(ip);
+    let Some((afam, a)) = a else {
+        return false;
+    };
+    if afam != fam {
+        return false;
+    }
+    let max: i64 = if fam == crate::addr::IpFam::V4 {
+        32
+    } else {
+        128
+    };
+    let bits = match sl {
+        Some(sl) => strtoll(&pattern[sl + 1..]).0,
+        None => max,
+    };
+    if !(0..=max).contains(&bits) {
+        return false;
+    }
+    let whole = (bits / 8) as usize;
+    let rem = bits % 8;
+    if a[..whole] != net[..whole] {
+        return false;
+    }
+    if rem == 0 {
+        return true;
+    }
+    let m = ((0xFFu32 << (8 - rem)) & 0xFF) as u8;
+    (a[whole] & m) == (net[whole] & m)
+}
+
+/// COVERS: "N address(es)" from size=, or "2^N addresses" when the hub sent
+/// the power (an IPv6 network wider than 63 host bits, 2.5.5 H4).
+fn acl_covers_text(size: Option<&[u8]>) -> Vec<u8> {
+    if let Some(sz) = size
+        && sz.starts_with(b"2^")
+    {
+        return snp(48, cat(&[&sz[..sz.len().min(8)], b" addresses"]));
+    }
+    let sz = strtoull(size.unwrap_or(b"0"), 10);
+    let c = count(sz);
+    snp(
+        48,
+        cat(&[&c, b" address", if sz == 1 { b"" } else { b"es" }]),
+    )
 }
 
 fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
@@ -4332,12 +4381,7 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 continue;
             }
             let nn = snp(16, num(x.rvi("n", 0)));
-            let sz = strtoull(x.rv("size").unwrap_or(b"0"), 10);
-            let c = count(sz);
-            let cov = snp(
-                48,
-                cat(&[&c, b" address", if sz == 1 { b"" } else { b"es" }]),
-            );
+            let cov = acl_covers_text(x.rv("size"));
             let added = when_ago(ctx, x.rvi("ts", 0), 64);
             let you: &[u8] = if ctx.ascii {
                 b"<- you"
@@ -4387,16 +4431,13 @@ fn render_acl_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b" list",
         if cscope { b" (console)" } else { b"" },
     ]);
-    let sz = strtoull(r.rv("size").unwrap_or(b"0"), 10);
-    let c = count(sz);
+    let cov = acl_covers_text(r.rv("size"));
     let subj = cat(&[
         if add { b"added" } else { b"removed" },
         b"   ",
         r.rv("pattern").unwrap_or(b"?"),
         b"  (",
-        &c,
-        b" address",
-        if sz == 1 { b"" } else { b"es" },
+        &cov,
         b")",
     ]);
     ok(ctx, &what, Some(&snp(160, subj)), out);
@@ -6141,16 +6182,29 @@ fn render_pool_net(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
     title(ctx, out, b"Network", Some(r.rv("net").unwrap_or(b"main")));
     const L: i32 = 9;
+    let ircup = r.rvi("ircup", 0);
+    let onpool = r.rvi("onpool", 0);
+    let nm: Vec<u8> = if r.rvs("name").is_some() {
+        r.rv("name").unwrap_or(b"").to_vec()
+    } else if ircup > 0 && onpool == 0 {
+        format!(
+            "(not learned yet: {ircup} bot{} on IRC, none on a pool server)",
+            if ircup == 1 { "" } else { "s" }
+        )
+        .into_bytes()
+    } else {
+        b"(not learned yet: the first bot names it)".to_vec()
+    };
     card_line(
         out,
         L,
         b"name",
-        Some(if r.rvs("name").is_some() {
-            r.rv("name").unwrap_or(b"")
+        Some(&nm),
+        if r.rvs("name").is_some() || ircup == 0 || onpool != 0 {
+            RL_NORMAL
         } else {
-            b"(not learned yet: the first bot names it)"
-        }),
-        RL_NORMAL,
+            RL_WARN
+        },
     );
     card_line(
         out,
@@ -6372,6 +6426,7 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         300,
         cat(&[r.rv("host").unwrap_or(b"?"), b":", &num(r.rvi("port", 0))]),
     );
+    let moved = r.rvs("was_port").is_some();
     let what: &[u8] = if code == b"pool.added" {
         if r.rvb("revived") {
             b"Server back"
@@ -6382,10 +6437,33 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b"Server removed"
     } else if code == b"pool.cleared" {
         b"Wrong-network flag cleared"
+    } else if moved {
+        b"Server moved"
     } else {
         b"Server set"
     };
     ok(ctx, what, Some(&subj), out);
+    if moved {
+        let np = r.rvi("port", 0);
+        let op = r.rvi("was_port", 0);
+        let tls: &[u8] = if np == 6697 {
+            b" (TLS)"
+        } else if op == 6697 {
+            b" (no TLS)"
+        } else {
+            b""
+        };
+        let mv = cat(&[
+            b"was port ",
+            &num(op),
+            b" ",
+            glyph(ctx, G_DOT),
+            b" bots on it stay until they disconnect, then dial ",
+            &num(np),
+            tls,
+        ]);
+        effect(ctx, out, &mv);
+    }
     if code == b"pool.removed" {
         effect(
             ctx,
@@ -7918,10 +7996,13 @@ fn render_bot_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             b")",
         ]);
         ok(ctx, b"Bot disconnected", Some(&snp(256, subj)), out);
+        if let Some(h) = r.rvs("hub_name") {
+            effect(ctx, out, &snp(160, cat(&[b"its link to ", h, b" dropped"])));
+        }
         effect(
             ctx,
             out,
-            b"it reconnects by itself; use bot del to remove it for good",
+            b"it dials a hub of its list again (maybe the same one); use bot del to remove it for good",
         );
     } else if code == b"bot.resync" {
         let (here, hubs) = (r.rvi("here", 0), r.rvi("hubs", 0));

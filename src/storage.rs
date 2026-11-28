@@ -540,11 +540,19 @@ fn update_entry_inner(
     // Global keys were already intercepted above.  A bot's per-bot state is
     // exactly {t, n, h, pub, seen, d}; reject any other key so a hostile bot
     // or peer cannot create arbitrarily-named entries and unbound the sync
-    // payload.  pm (2.5.4) is the first migration offer's time, for the opt
-    // 'h' window.  This is what makes BOT_SYNC_FIELDS a hard bound (see
+    // payload.  This is what makes BOT_SYNC_FIELDS a hard bound (see
     // `consts`).  Value length is capped per key so a per-bot line can never
-    // approach value[1024].
-    if !matches!(key, "t" | "n" | "h" | "pub" | "seen" | "d" | "hl" | "pm") {
+    // approach value[1024].  pm (2.5.4's migration-window mark) is gone in
+    // 2.5.5: a 2.5.4 peer's b|<uuid>|pm| line and an old .cnf's pm| are
+    // dropped quietly, so the next save forgets it.
+    if key == "pm" {
+        crate::hlog_debug!(
+            "[STORAGE] Dropped retired per-bot key 'pm' for {uuid}\n",
+            uuid = state.who('b', uuid)
+        );
+        return false;
+    }
+    if !matches!(key, "t" | "n" | "h" | "pub" | "seen" | "d" | "hl") {
         crate::hlog_warning!(
             "[STORAGE] REJECTED per-bot key '{key}' for {uuid} (not in whitelist)\n",
             uuid = state.who('b', uuid)
@@ -557,7 +565,7 @@ fn update_entry_inner(
             "n" => MAX_NICK - 1,
             "pub" => COMBINED_KEY_B64,
             "hl" => HL_VALUE_MAX,
-            _ => 31, // seen/d/t/pm: short numerics
+            _ => 31, // seen/d/t: short numerics
         };
         let vlen = value.len();
         if vlen > cap {
@@ -617,10 +625,7 @@ fn update_entry_inner(
     // deleted bot's nick, or a config reload that read 'n' after 'd|1',
     // re-registered the bot.  A deleted bot cannot check in (auth needs
     // is_active), so nothing legitimate depended on it.
-    let is_singleton = matches!(
-        key,
-        "n" | "a" | "p" | "h" | "d" | "pub" | "seen" | "hl" | "pm"
-    );
+    let is_singleton = matches!(key, "n" | "a" | "p" | "h" | "d" | "pub" | "seen" | "hl");
 
     let found = state.bots[bi].entries.iter().position(|e| {
         if is_singleton {
@@ -710,10 +715,10 @@ pub fn delete(state: &mut HubState, uuid: &str) -> Option<i64> {
 /// Global items carry no "b|uuid|" prefix, preserving protocol
 /// compatibility.
 ///
-/// pool: the bot takes N|/S| (POOL_MIN_BOT); it then always gets an N| line
-/// for POOL_DEFAULT_NET, the stored one or the default, which is how it knows
-/// this hub keeps the pool.
-pub fn generate_bot_payload(state: &HubState, uuid: &str, pool: bool) -> String {
+/// A bot's config always carries an N| line for POOL_DEFAULT_NET, the stored
+/// one or the default, which is how the bot knows this hub keeps the pool
+/// (every bot takes it: floor 2.5.4).
+pub fn generate_bot_payload(state: &HubState, uuid: &str) -> String {
     let mut out = String::with_capacity(4096);
 
     // 1. Global entries (channels; skip h/n/a/m/o — now in typed arrays — and
@@ -723,31 +728,27 @@ pub fn generate_bot_payload(state: &HubState, uuid: &str, pool: bool) -> String 
         if matches!(e.key.as_str(), "h" | "n" | "a" | "m" | "o" | "p") {
             continue;
         }
-        if key_is_pool(&e.key) {
-            if !pool {
-                continue; // an older bot would keep them as unknown lines
-            }
-            if e.key == "N"
-                && e.value.starts_with(crate::pool_rec::POOL_DEFAULT_NET)
-                && e.value
-                    .as_bytes()
-                    .get(crate::pool_rec::POOL_DEFAULT_NET.len())
-                    == Some(&b'|')
-            {
-                have_default_net = true;
-            }
+        if key_is_pool(&e.key)
+            && e.key == "N"
+            && e.value.starts_with(crate::pool_rec::POOL_DEFAULT_NET)
+            && e.value
+                .as_bytes()
+                .get(crate::pool_rec::POOL_DEFAULT_NET.len())
+                == Some(&b'|')
+        {
+            have_default_net = true;
         }
         out.push_str(&format!("{}|{}|{}\n", e.key, e.value, e.timestamp));
     }
     // No N| stored yet: the default (name not learned, split_wait 0, the
     // default pace gap), stamp 0 so any real record beats it.
-    if pool && !have_default_net {
+    if !have_default_net {
         let d = crate::pool_rec::POOL_DEFAULT_NET;
         let pace = crate::pool::default_pace();
         out.push_str(&format!("N|{d}|{d}|||0|{pace}|add|0\n"));
     }
     // R|: this bot's server order (pool.rs), stamp 0: computed, not stored.
-    if pool && let Some(ord) = crate::pool::order_line(state, uuid) {
+    if let Some(ord) = crate::pool::order_line(state, uuid) {
         out.push_str(&format!("R|{ord}|0\n"));
     }
     // K|: what the bots saw on IRC, after the c| lines it hangs off.
@@ -771,7 +772,7 @@ pub fn generate_bot_payload(state: &HubState, uuid: &str, pool: bool) -> String 
     }
 
     // 1b. Admin flags and oper channel bindings, after the users they name.
-    crate::access::append_bot(state, &mut out, pool);
+    crate::access::append(state, &mut out, None);
 
     // 1b. purge_days setting, so bots can validate purge policies.
     out.push_str(&format!(
@@ -789,15 +790,11 @@ pub fn generate_bot_payload(state: &HubState, uuid: &str, pool: bool) -> String 
         out.push_str(&format!("O|{}|{}\n", state.opt_flags, state.opt_flags_ts));
     }
 
-    // 2. This bot's own entries.  Skip h, n, pm (hub-only metadata) and the
+    // 2. This bot's own entries.  Skip h, n (hub-only metadata) and the
     //    global keys c, m, o, a, p.
     if let Some(b) = state.bots.iter().find(|b| b.uuid == uuid) {
         for e in &b.entries {
-            // pm: the hub's migration mark, never the bot's
-            if matches!(
-                e.key.as_str(),
-                "h" | "n" | "c" | "m" | "o" | "a" | "p" | "pm"
-            ) {
+            if matches!(e.key.as_str(), "h" | "n" | "c" | "m" | "o" | "a" | "p") {
                 continue;
             }
             out.push_str(&format!("{}|{}|{}\n", e.key, e.value, e.timestamp));
@@ -1233,7 +1230,6 @@ pub fn pool_bot_write(
     who: &str,
     data: &str,
     hub_only: bool,
-    migrate_ok: bool,
 ) -> Option<(String, i64)> {
     use crate::pool_rec::{PoolState, srv_format, srv_parse};
     let bar = data.rfind('|')?;
@@ -1253,20 +1249,22 @@ pub fn pool_bot_write(
             return None;
         }
     };
-    // Opt 'h': the pool is the console's, except a bot's one-time migration
-    // of its 2.5.3 s| lines (stamp 0, inside its POOL_MIGRATE_WINDOW; the
-    // caller decides migrate_ok).  Stamp 0 never beats anything held, so a
-    // migration only adds servers nobody knew of.  Removed with the
-    // migration in 2.5.5.
-    if hub_only && (ts != 0 || !migrate_ok) {
-        crate::hlog_warning!(
-            "[POOL] opt 'h' active: REJECTED bot-pushed S| record from {who} ({})\n",
-            if ts == 0 {
-                "its migration window is over"
-            } else {
-                "the pool is managed on the hub console"
-            }
-        );
+    // Opt 'h': the pool is the console's (plan 2.5.5 A1, D6).  A stamp-0 line
+    // is a bot's offer of its own s| list (a standalone bot that joined a
+    // hub); it adds nothing here: the hosts are logged with the command an
+    // admin holding 's' runs to take them.
+    if hub_only {
+        if ts == 0 && !inp.deleted {
+            crate::hlog_warning!(
+                "[POOL] opt 'h' active: dropped server offer {host}:{port} from {who}; to take it: server add {host}:{port}\n",
+                host = inp.host,
+                port = inp.port
+            );
+        } else {
+            crate::hlog_warning!(
+                "[POOL] opt 'h' active: REJECTED bot-pushed S| record from {who} (the pool is managed on the hub console)\n"
+            );
+        }
         return None;
     }
     let i = global_find(state, "S", value);
@@ -1631,7 +1629,7 @@ mod tests {
     fn per_bot_whitelist_and_caps() {
         let mut s = st();
         assert!(update_entry(&mut s, "bot-1", "n", "nick", "", "", 100));
-        // Not in {t,n,h,pub,seen,d,hl,pm}: the entry is refused, and (2.5.4,
+        // Not in {t,n,h,pub,seen,d,hl}: the entry is refused, and (2.5.4,
         // as in the C hub) no bot record is created for it either.
         assert!(!update_entry(&mut s, "bot-2", "zz", "x", "", "", 100));
         assert!(!s.bots.iter().any(|b| b.uuid == "bot-2"));
@@ -1768,7 +1766,7 @@ mod tests {
 
         // Before flags: the admin is a full admin (access::migrate).
         crate::access::migrate(&mut s);
-        let v2 = generate_bot_payload(&s, "me", false);
+        let v2 = generate_bot_payload(&s, "me");
         assert!(v2.contains("c|#chan|key|0|add|100\n"));
         assert!(v2.contains(&format!(
             "a|11111111-2222-3333-4444-555555555555|rob|{k}|add|10|20|\n"
@@ -1790,12 +1788,12 @@ mod tests {
     fn bot_payload_never_trusts_the_bot_itself() {
         let mut s = st();
         update_entry(&mut s, "me", "h", "mybot!u@h", "", "", 100);
-        let p = generate_bot_payload(&s, "me", false);
+        let p = generate_bot_payload(&s, "me");
         assert!(!p.contains("b|mybot!u@h|me"));
         assert!(p.ends_with("T|0\n"));
     }
 
-    /// Server pool (2.5.4): N|/S| only for a pool bot, with the default N|
+    /// Server pool (2.5.4): N|/S| for every bot, with the default N|
     /// when none is stored; pm| never; an unknown per-bot key makes no bot.
     #[test]
     fn pool_payload_and_per_bot_whitelist() {
@@ -1805,10 +1803,10 @@ mod tests {
         assert!(!update_entry(&mut s, "S", "zz", "1", "", "", 100));
         assert!(!update_entry(&mut s, uuid, "zz", "1", "", "", 100));
         assert!(s.bots.is_empty());
-        assert!(update_entry(&mut s, uuid, "pm", "1000", "", "", 100));
-        let old = generate_bot_payload(&s, uuid, false);
-        assert!(!old.contains("N|") && !old.contains("pm|"));
-        let p = generate_bot_payload(&s, uuid, true);
+        // pm (2.5.4's migration mark) is retired: dropped, never stored.
+        assert!(!update_entry(&mut s, uuid, "pm", "1000", "", "", 100));
+        assert!(s.bots.is_empty());
+        let p = generate_bot_payload(&s, uuid);
         assert!(
             p.starts_with("N|main|main|||0|15|add|0\n")
                 || p.contains("\nN|main|main|||0|15|add|0\n")
@@ -1817,12 +1815,11 @@ mod tests {
         let su = crate::pool_rec::srv_uuid("main", "irc.x.net", 6667).unwrap();
         let v = format!("{su}|main|irc.x.net|6667|1|0|ok||add");
         assert!(put_record(&mut s, "S", &v, 200));
-        assert!(generate_bot_payload(&s, uuid, true).contains(&format!("S|{v}|200\n")));
-        assert!(!generate_bot_payload(&s, uuid, false).contains("S|"));
+        assert!(generate_bot_payload(&s, uuid).contains(&format!("S|{v}|200\n")));
     }
 
     /// hub_pool_bot_write: stamp 0 never over a held record, opt h refuses
-    /// all but an open migration, a bot keeps the admin fields, and the last
+    /// every bot write, a bot keeps the admin fields, and the last
     /// usable server is never deleted by a bot.
     #[test]
     fn pool_bot_write_rules() {
@@ -1830,26 +1827,27 @@ mod tests {
         let su = crate::pool_rec::srv_uuid("main", "irc.x.net", 6667).unwrap();
         let add = format!("{su}|main|irc.x.net|6667|5|3|ok||add");
         let del = format!("{su}|main|irc.x.net|6667|5|3|ok||del");
-        assert!(pool_bot_write(&mut s, "b", &format!("{add}|5"), true, false).is_none());
-        assert!(pool_bot_write(&mut s, "b", &format!("{add}|0"), true, false).is_none());
-        let (v, ts) = pool_bot_write(&mut s, "b", &format!("{add}|0"), true, true).unwrap();
+        // opt h: refused, an offer (stamp 0) included
+        assert!(pool_bot_write(&mut s, "b", &format!("{add}|5"), true).is_none());
+        assert!(pool_bot_write(&mut s, "b", &format!("{add}|0"), true).is_none());
+        // without opt h a stamp-0 offer adds the server
+        let (v, ts) = pool_bot_write(&mut s, "b", &format!("{add}|0"), false).unwrap();
         assert!(ts > 0 && v == add);
-        // a second migration add loses to what is held
-        assert!(pool_bot_write(&mut s, "b", &format!("{add}|0"), false, true).is_none());
+        // a second stamp-0 add loses to what is held
+        assert!(pool_bot_write(&mut s, "b", &format!("{add}|0"), false).is_none());
         // the last usable entry: a bot cannot delete it
-        assert!(pool_bot_write(&mut s, "b", &format!("{del}|{}", ts + 1), false, false).is_none());
+        assert!(pool_bot_write(&mut s, "b", &format!("{del}|{}", ts + 1), false).is_none());
         // with a second one it can, and the admin's weight/max stay
         let su2 = crate::pool_rec::srv_uuid("main", "irc.y.net", 6667).unwrap();
         let add2 = format!("{su2}|main|irc.y.net|6667|1|0|ok||add");
-        assert!(pool_bot_write(&mut s, "b", &format!("{add2}|{}", ts), false, false).is_some());
+        assert!(pool_bot_write(&mut s, "b", &format!("{add2}|{}", ts), false).is_some());
         let mine = format!("{su}|main|irc.x.net|6667|1|0|ok||del");
-        let (v, _) =
-            pool_bot_write(&mut s, "b", &format!("{mine}|{}", ts + 1), false, false).unwrap();
+        let (v, _) = pool_bot_write(&mut s, "b", &format!("{mine}|{}", ts + 1), false).unwrap();
         assert_eq!(v, del);
         // a bot cannot flag an entry it adds
         let su3 = crate::pool_rec::srv_uuid("main", "irc.z.net", 6667).unwrap();
         let flag = format!("{su3}|main|irc.z.net|6667|1|0|wrongnet|X|add");
-        let (v, _) = pool_bot_write(&mut s, "b", &format!("{flag}|{}", ts), false, false).unwrap();
+        let (v, _) = pool_bot_write(&mut s, "b", &format!("{flag}|{}", ts), false).unwrap();
         assert!(v.contains("|ok||add"));
         assert_eq!(pool_eligible_count(&s, "main"), 2);
     }

@@ -430,18 +430,8 @@ pub fn process_bot_presence(state: &mut HubState, ci: usize, payload: &str) {
     }
 
     let c = &mut state.clients[ci];
-    // The bot's first config may have gone out before its version was known:
-    // once it shows it takes the pool (or stops), it is owed one with
-    // (without) the N|/S| lines — a delta, since it already holds a base.  A
-    // held first config (CFG_FIRST_HOLD) has not gone out: it is sent below.
+    // A held first config (CFG_FIRST_HOLD) has not gone out: it is sent below.
     let held = c.cfg_hold_at != 0 && !c.cfg_hold_done;
-    if !held
-        && crate::mesh::bot_version_takes_pool(&c.bot_version)
-            != crate::mesh::bot_version_takes_pool(&version)
-    {
-        c.cfg_owed = true;
-        queue::cfg_owed_set();
-    }
     let changed = c.bot_version != version
         || c.bot_server != server
         || c.bot_variant != variant
@@ -599,9 +589,6 @@ fn roster_frame_begin(state: &HubState, round: i64, chunk: u32, last: bool) -> S
     if !cron.is_empty() {
         f.push_str(&format!("c|{cron}\n"));
     }
-    // This hub answers CMD_HUB_ROLLCALL.  Every hub the mesh admits does
-    // (MESH_MIN_VERSION 2.5.3); a 2.5.3 hub still asks only hubs that say so.
-    f.push_str("k|rollcall\n");
     if chunk != 0 {
         return f;
     }
@@ -1680,11 +1667,7 @@ pub fn bot_ping_payload(state: &HubState, ci: usize) -> String {
     {
         out = format!("t|{:016x}", state.tree_last_fnv);
     }
-    if crate::client::bot_takes_cfg_deltas(c)
-        && c.cfg_base.is_some()
-        && !c.cfg_queued
-        && !c.cfg_owed
-    {
+    if c.cfg_base.is_some() && !c.cfg_queued && !c.cfg_owed {
         if !out.is_empty() {
             out.push('\n');
         }

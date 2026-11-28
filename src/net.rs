@@ -20,40 +20,93 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::consts::*;
 
-/// SO_REUSEADDR listener on `bind_ip:port`, backlog 10.  An unparseable
-/// bind_ip falls back to 0.0.0.0, as the C hub does (with the same warning
-/// left to the caller).
-pub fn listen_on(addr: SocketAddr) -> io::Result<TcpListener> {
-    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_reuse_address(true)?;
-    sock.bind(&SockAddr::from(addr))?;
-    sock.listen(10)?;
+/// Why [`listen_on`] gave up: the socket could not be opened, or bound.
+pub enum ListenError {
+    Socket(io::Error),
+    Bind(io::Error),
+}
+
+/// One stream socket of `addr`'s family with SO_REUSEADDR, and for IPv6 an
+/// explicit IPV6_V6ONLY (2.5.5 H4, hub_listen_v6only): off on a wildcard
+/// "::" (dual-stack: IPv4 clients arrive as ::ffff:a.b.c.d), on for a
+/// specific IPv6 address; the default would be the host's
+/// net.ipv6.bindv6only.  The second value is the V6ONLY error, if any.
+fn listen_socket(addr: SocketAddr) -> io::Result<(Socket, Option<io::Error>)> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    let mut v6err = None;
+    if let SocketAddr::V6(a) = addr {
+        v6err = sock.set_only_v6(!a.ip().is_unspecified()).err();
+    }
+    Ok((sock, v6err))
+}
+
+/// The listener on `addr` (from [`bind_addr`]), backlog 10.  Ok carries
+/// the IPV6_V6ONLY error to log as a warning, as the C hub does.
+pub fn listen_on(addr: SocketAddr) -> Result<(TcpListener, Option<io::Error>), ListenError> {
+    let (sock, v6err) = listen_socket(addr).map_err(ListenError::Socket)?;
+    sock.bind(&SockAddr::from(addr))
+        .map_err(ListenError::Bind)?;
+    sock.listen(10).map_err(ListenError::Bind)?;
+    Ok((TcpListener::from(sock), v6err))
+}
+
+/// strerror(errno) text for an I/O error, as the C hub logs it.
+pub fn strerror(e: &io::Error) -> &'static str {
+    nix::errno::Errno::from_raw(e.raw_os_error().unwrap_or(0)).desc()
+}
+
+/// The errno of a [`listen_on`] failure.
+pub fn listen_errno(e: &ListenError) -> Option<i32> {
+    match e {
+        ListenError::Socket(e) | ListenError::Bind(e) => e.raw_os_error(),
+    }
+}
+
+/// 2.5.5 H4: the bind_ip6 listener -- IPv6 only (IPV6_V6ONLY on), with
+/// SO_REUSEADDR, backlog 10.  Err(None): no AF_INET6 socket at all (the C
+/// hub's "not an IPv6 address of this host"); Err(Some(e)): a setsockopt,
+/// bind or listen that failed.
+pub fn listen_on6(addr: SocketAddr) -> Result<TcpListener, Option<io::Error>> {
+    if !addr.is_ipv6() {
+        return Err(None);
+    }
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).map_err(|_| None)?;
+    sock.set_reuse_address(true).map_err(Some)?;
+    sock.set_only_v6(true).map_err(Some)?;
+    sock.bind(&SockAddr::from(addr)).map_err(Some)?;
+    sock.listen(10).map_err(Some)?;
     Ok(TcpListener::from(sock))
 }
 
-/// The bind address: `bind_ip` when it parses as an IPv4 literal other than
-/// 0.0.0.0, else INADDR_ANY.  `Err(())` reports an unparseable non-empty
-/// bind_ip so the caller can log it before falling back.
+/// -setup's test bind: a throwaway socket bound and listened (backlog 1)
+/// like the real listener, then closed.
+pub fn test_bind(addr: SocketAddr) -> io::Result<()> {
+    let (sock, _) = listen_socket(addr)?;
+    sock.bind(&SockAddr::from(addr))?;
+    sock.listen(1)
+}
+
+/// The bind address.  2.5.5 H4: bind_ip picks the family -- an IPv4 literal
+/// (0.0.0.0 = every IPv4 address) listens AF_INET, an IPv6 literal AF_INET6
+/// ("::" dual-stack).  Empty or "0.0.0.0" is INADDR_ANY; `Err(any)` reports
+/// a bind_ip that is not a literal, so the caller can log it before falling
+/// back to 0.0.0.0.
 pub fn bind_addr(bind_ip: &str, port: i32) -> Result<SocketAddr, SocketAddr> {
     let any = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port as u16);
     if bind_ip.is_empty() || bind_ip == "0.0.0.0" {
         return Ok(any);
     }
-    match bind_ip.parse::<Ipv4Addr>() {
-        Ok(ip) => Ok(SocketAddr::new(IpAddr::V4(ip), port as u16)),
-        Err(_) => Err(any),
-    }
+    crate::addr::sockaddr_from_ip(bind_ip, i64::from(port)).ok_or(any)
 }
 
 /// Review 16: start an outbound peer connect without waiting for it (the
 /// blocking one froze the hub for up to CONNECT_TIMEOUT per dead peer).  The
-/// socket is non-blocking until [`finish_connect`].
-pub fn start_connect(ip: &str, port: i32) -> io::Result<TcpStream> {
-    let ip: Ipv4Addr = ip
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad peer address"))?;
-    let addr = SocketAddr::new(IpAddr::V4(ip), port as u16);
-    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+/// socket is non-blocking until [`finish_connect`].  `addr` comes from
+/// `addr::sockaddr_from_ip` (a literal, either family; names are never
+/// resolved).
+pub fn start_connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     match sock.connect(&SockAddr::from(addr)) {
         Ok(()) => {}
@@ -76,12 +129,11 @@ pub fn finish_connect(s: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// The dotted-quad of a peer address, as `inet_ntoa` rendered it.
+/// The canonical text of an accepted peer address (hub_sockaddr_ip): a
+/// v4-mapped client is plain IPv4 from here on (ACLs, rate limits, logs,
+/// roster ip).
 pub fn peer_ip(addr: &SocketAddr) -> String {
-    match addr.ip() {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => v6.to_string(),
-    }
+    crate::addr::sockaddr_ip(addr)
 }
 
 /// `write(fd, buf, n) == n` on a blocking socket: true only on a full write.

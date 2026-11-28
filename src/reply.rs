@@ -20,6 +20,15 @@ pub const CONSOLE_REPLY_MAX: usize = 256 * 1024;
 /// Room kept for the `more|` record once the reply is full.
 const REPLY_MORE_RESERVE: usize = 32;
 
+/// Keys whose values are nicks, channels or masks (C `name_key`).  Text
+/// keys (reason, topic, msg, ...) are never decoded.
+fn name_key(key: &str) -> bool {
+    const K: [&str; 11] = [
+        "nick", "mask", "chan", "chans", "setter", "by", "topic_by", "bot", "who", "pattern", "n",
+    ];
+    K.contains(&key)
+}
+
 #[derive(Default)]
 pub struct Reply {
     /// Committed records, '\n'-separated.
@@ -80,11 +89,23 @@ impl Reply {
         self.start(ty);
     }
 
-    /// key=value on the current record (escaped).
+    /// key=value on the current record (escaped).  A nick, channel or mask
+    /// key's value is stored and sent field-escaped (field_codec, plan H3)
+    /// and shown raw: decoded first.
     pub fn kv(&mut self, key: &str, val: &str) {
         if !self.in_line {
             return;
         }
+        if name_key(key) && val.contains('%') {
+            let raw = crate::field_codec::unescape(val).into_owned();
+            self.kv_raw(key, &raw);
+        } else {
+            self.kv_raw(key, val);
+        }
+    }
+
+    /// reply_kvn_raw(): key=value with the reply escaping only.
+    fn kv_raw(&mut self, key: &str, val: &str) {
         self.line.push('|');
         self.line.push_str(key);
         self.line.push('=');
@@ -146,6 +167,13 @@ mod tests {
         r.rec("t");
         r.kvi("n", -3);
         assert_eq!(r.text(), "ok|x.y|a=1%7C2%25%0A%0D=\nt|n=-3");
+        // name keys come stored escaped: decoded, then reply-escaped
+        let mut r = Reply::new();
+        r.rec("b");
+        r.kv("nick", "tn%7Cbot");
+        r.kv("chan", "#100%");
+        r.kv("reason", "a%7Cb");
+        assert_eq!(r.text(), "b|nick=tn%7Cbot|chan=#100%25|reason=a%257Cb");
         let mut r = Reply::new();
         r.ok("big");
         for _ in 0..30000 {

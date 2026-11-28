@@ -359,10 +359,22 @@ fn check_peers(state: &mut HubState) {
             continue;
         }
         let (ip, port) = (state.peers[pi].ip.clone(), state.peers[pi].port);
-        hlog_debug!("[PEER] Attempting to connect to {ip}:{port}...\n");
+        let hp = irchub::addr::hostport(&ip, i64::from(port));
+        hlog_debug!("[PEER] Attempting to connect to {hp}...\n");
+        // 2.5.5 H4: the peer address is an IPv4 or IPv6 literal.  A DNS name
+        // is refused, never resolved: a lookup blocks, and this runs on the
+        // event loop.
+        let Some(peer_addr) = irchub::addr::sockaddr_from_ip(&ip, i64::from(port)) else {
+            hlog_warning!(
+                "[PEER] Bad address {ip} for peer {}: not an IPv4 or IPv6 address (host names \
+                 are not resolved)\n",
+                state.who('h', &uuid)
+            );
+            continue;
+        };
         // Review 16: non-blocking, finished by finish_dials from the main loop.
-        let Ok(sock) = net::start_connect(&ip, port) else {
-            hlog_warning!("[PEER] Failed to connect to {ip}:{port}\n");
+        let Ok(sock) = net::start_connect(peer_addr) else {
+            hlog_warning!("[PEER] Failed to connect to {hp}\n");
             continue;
         };
         if state.clients.len() >= MAX_CLIENTS {
@@ -433,11 +445,11 @@ fn finish_dials(state: &mut HubState, ready: &[(i32, bool, bool)]) {
             Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
         };
         if let Err(e) = res {
-            let (ip, port) = (state.peers[pi].ip.clone(), state.peers[pi].port);
+            let hp = irchub::addr::hostport(&state.peers[pi].ip, i64::from(state.peers[pi].port));
             if is_ready {
-                hlog_warning!("[PEER] Failed to connect to {ip}:{port}: {e}\n");
+                hlog_warning!("[PEER] Failed to connect to {hp}: {e}\n");
             } else {
-                hlog_warning!("[PEER] Failed to connect to {ip}:{port} (timed out)\n");
+                hlog_warning!("[PEER] Failed to connect to {hp} (timed out)\n");
             }
             auth::disconnect_client(state, i);
             continue;
@@ -481,6 +493,9 @@ fn maintenance(state: &mut HubState) {
 
     // Channel-request elections: probe windows and hand-off timeouts.
     irchub::elect::tick(state, t);
+
+    // Remote bot moves (CMD_BOT_MOVE_REQ): answer the consoles still waiting.
+    irchub::admin::bot_move_tick(state, t);
 
     // Hub roll calls (the upgrade gates): end the ones whose wait ran out.
     irchub::rollcall::tick(state, t);
@@ -535,7 +550,7 @@ fn maintenance(state: &mut HubState) {
         let mut i = 0;
         while i < state.clients.len() {
             let c = &state.clients[i];
-            if c.inbound && !ratelimit::ip_acl_permits(state, &c.ip) {
+            if c.inbound && !irchub::addr::ip_acl_permits(state, &c.ip) {
                 hlog_warning!(
                     "[ACCESS_CONTROL] Closing {}: no longer permitted by the allow/deny lists\n",
                     c.ip
@@ -760,7 +775,9 @@ fn print_paste_lines(state: &HubState, pub_b64: &str) {
          this line, and this hub needs a hub add for each of them.",
     );
     cli::skv("bots", "paste on IRC (or give to ircbot -setup):");
-    print!("\n   +hub {ip}:{} {pub_b64}\n\n", state.port);
+    // "[v6]:port": what the bot's +hub reads
+    let hp = irchub::addr::hostport(ip, i64::from(state.port));
+    print!("\n   +hub {hp} {pub_b64}\n\n");
     if !state.public_ip.is_empty() {
         cli::note(&format!(
             "{} is this host's public address; hubs and bots on the same LAN can dial its \
@@ -773,10 +790,11 @@ fn print_paste_lines(state: &HubState, pub_b64: &str) {
 /// -setup: can this hub listen on ip:port?  A throwaway listener, bound
 /// like the real one, then closed.  Err gets the reason.
 fn setup_test_bind(ip: &str, port: i32) -> Result<(), String> {
-    let Ok(a) = ip.parse::<std::net::Ipv4Addr>() else {
-        return Err("not an IPv4 address".to_string());
+    let Some(a) = irchub::addr::sockaddr_from_ip(ip, i64::from(port)) else {
+        return Err("not an IPv4 or IPv6 address".to_string());
     };
-    match std::net::TcpListener::bind(std::net::SocketAddrV4::new(a, port as u16)) {
+    // as the real listener: "::" is dual-stack
+    match net::test_bind(a) {
         Ok(_) => Ok(()),
         Err(e) => Err(match e.kind() {
             std::io::ErrorKind::AddrInUse => format!("port {port} is already in use"),
@@ -809,8 +827,9 @@ fn run_setup(state: &mut HubState) -> i32 {
         step += 1;
         cli::step(step, "Listening");
         cli::note(
-            "bind ip: one IPv4 address of this host to listen on, or empty for 0.0.0.0 (every \
-             address).  Both are test-bound before going on.",
+            "bind ip: one IPv4 or IPv6 address of this host to listen on, :: for every IPv4 \
+             and IPv6 address, or empty for 0.0.0.0 (every IPv4 address).  Both are \
+             test-bound before going on.",
         );
         loop {
             let pb = cli::ask("port", 16);
@@ -828,28 +847,27 @@ fn run_setup(state: &mut HubState) -> i32 {
             if cli::eof() {
                 return 1;
             }
-            if !bind.is_empty() && bind.parse::<std::net::Ipv4Addr>().is_err() {
-                cli::err("not an IPv4 address (a.b.c.d), or leave it empty for 0.0.0.0");
+            // stored canonical (a mapped ::ffff:a.b.c.d as a.b.c.d)
+            let canon = irchub::addr::ip_canon(&bind);
+            if !bind.is_empty() && canon.is_none() {
+                cli::err("not an IPv4 (a.b.c.d) or IPv6 address, or leave it empty for 0.0.0.0");
                 continue;
             }
-            state.bind_ip = if bind.is_empty() {
-                "0.0.0.0".to_string()
-            } else {
-                trunc_string(&bind, 64)
+            state.bind_ip = match canon {
+                Some((_, c)) if !bind.is_empty() => trunc_string(&c, 64),
+                _ => "0.0.0.0".to_string(),
             };
+            let hp = irchub::addr::hostport(&state.bind_ip, i64::from(state.port));
             if let Err(why) = setup_test_bind(&state.bind_ip, state.port) {
-                cli::err(&format!(
-                    "cannot listen on {}:{}: {why}",
-                    state.bind_ip, state.port
-                ));
+                cli::err(&format!("cannot listen on {hp}: {why}"));
                 continue;
             }
             cli::ok(&format!(
-                "{}:{} is free{}",
-                state.bind_ip,
-                state.port,
+                "{hp} is free{}",
                 if bind.is_empty() {
                     " (0.0.0.0: every address of this host)"
+                } else if state.bind_ip == "::" {
+                    " (every IPv4 and IPv6 address of this host)"
                 } else {
                     ""
                 }
@@ -1042,10 +1060,9 @@ fn run_setup(state: &mut HubState) -> i32 {
         cli::skv(
             "listening",
             &format!(
-                "{}:{}{}",
-                state.bind_ip,
-                state.port,
-                if state.bind_ip == "0.0.0.0" {
+                "{}{}",
+                irchub::addr::hostport(&state.bind_ip, i64::from(state.port)),
+                if irchub::addr::ip_is_wild(&state.bind_ip) {
                     " (every address)"
                 } else {
                     ""
@@ -1114,8 +1131,13 @@ fn run_setup(state: &mut HubState) -> i32 {
 // Main loop
 // ---------------------------------------------------------------------------
 
-fn accept_one(state: &mut HubState) {
-    let Some(listener) = &state.listener else {
+fn accept_one(state: &mut HubState, six: bool) {
+    let l = if six {
+        &state.listener6
+    } else {
+        &state.listener
+    };
+    let Some(listener) = l else {
         return;
     };
     let Ok((sock, addr)) = listener.accept() else {
@@ -1298,7 +1320,6 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
     }
     irchub::uhist::boot(&mut state);
     irchub::upgrade::plan_boot(&mut state);
-    irchub::access::sgrant_once(&mut state); // 2.5.4: +b admins get +s, once per mesh
     irchub::presence2::init(&mut state); // bumps the boot counter: after the config gave us our uuid
     drop(password);
     logging::set_levels(state.log_level, state.console_log_level);
@@ -1336,29 +1357,100 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
         std::process::id()
     );
 
+    // 2.5.5 H4: bind_ip picks the family (net::bind_addr); an empty or
+    // invalid bind_ip falls back to 0.0.0.0 as before.
     let addr: SocketAddr = match net::bind_addr(&state.bind_ip, state.port) {
         Ok(a) => {
-            if a.ip().is_unspecified() {
+            let hp = irchub::addr::hostport(&state.bind_ip, i64::from(state.port));
+            if state.bind_ip.is_empty() || state.bind_ip == "0.0.0.0" {
                 hlog_info!("[HUB] Binding to 0.0.0.0:{} (all interfaces)\n", state.port);
+            } else if irchub::addr::ip_is_wild(&state.bind_ip) {
+                hlog_info!("[HUB] Binding to {hp} (all interfaces, IPv4 and IPv6)\n");
             } else {
-                hlog_info!("[HUB] Binding to {}:{}\n", state.bind_ip, state.port);
+                hlog_info!("[HUB] Binding to {hp}\n");
             }
             a
         }
         Err(fallback) => {
-            hlog_error!("Invalid bind_ip: {}, using 0.0.0.0\n", state.bind_ip);
+            hlog_warning!("[HUB] Invalid bind_ip: {}, using 0.0.0.0\n", state.bind_ip);
             fallback
         }
     };
-    match net::listen_on(addr) {
-        Ok(l) => {
+    let mut addr = addr;
+    let mut res = net::listen_on(addr);
+    // 2.5.5 H4: "::" on a host with IPv6 turned off (no AF_INET6, or no IPv6
+    // address at all) listens on every IPv4 address instead, as 0.0.0.0.
+    if let Err(e) = &res
+        && addr.is_ipv6()
+        && irchub::addr::ip_is_wild(&state.bind_ip)
+        && matches!(
+            net::listen_errno(e),
+            Some(nix::libc::EAFNOSUPPORT | nix::libc::EADDRNOTAVAIL)
+        )
+    {
+        let (net::ListenError::Socket(io) | net::ListenError::Bind(io)) = e;
+        hlog_warning!(
+            "[HUB] IPv6 is off on this host ({}): listening on 0.0.0.0:{}, IPv4 only\n",
+            net::strerror(io),
+            state.port
+        );
+        addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            state.port as u16,
+        );
+        res = net::listen_on(addr);
+    }
+    match res {
+        Ok((l, v6err)) => {
+            if let Some(e) = v6err {
+                hlog_warning!("[HUB] Cannot set IPV6_V6ONLY on the listener: {e}\n");
+            }
             state.listener = Some(l);
-            state.listen_ip = addr.ip().to_string();
+            // the address actually bound, in canonical text
+            state.listen_ip = irchub::addr::ip_text(&addr.ip());
             state.listen_port = state.port;
         }
-        Err(_) => {
-            hlog_error!("Bind failed\n");
+        Err(net::ListenError::Socket(e)) => {
+            hlog_error!(
+                "[HUB] Cannot open the listening socket: {}\n",
+                net::strerror(&e)
+            );
             return 1;
+        }
+        Err(net::ListenError::Bind(_)) => {
+            hlog_error!("[HUB] Bind failed\n");
+            return 1;
+        }
+    }
+
+    // 2.5.5 H4: bind_ip6 = a second listener, IPv6 only, beside an IPv4
+    // bind_ip (one IPv4 and one IPv6 address of a host with several).  It is
+    // an extra: a failure is logged and the hub runs on bind_ip alone.
+    state.listener6 = None;
+    state.listen_ip6.clear();
+    if !state.bind_ip6.is_empty() && addr.is_ipv6() {
+        hlog_warning!(
+            "[HUB] bind_ip6 {} ignored: bind_ip is IPv6 already\n",
+            state.bind_ip6
+        );
+    } else if !state.bind_ip6.is_empty() {
+        let hp6 = irchub::addr::hostport(&state.bind_ip6, i64::from(state.port));
+        let a6 = irchub::addr::sockaddr_from_ip(&state.bind_ip6, i64::from(state.port));
+        match a6.map(net::listen_on6) {
+            Some(Ok(l)) => {
+                state.listener6 = Some(l);
+                if let Some(a6) = a6 {
+                    state.listen_ip6 = irchub::addr::ip_text(&a6.ip());
+                }
+                hlog_info!("[HUB] Also listening on {hp6} (IPv6)\n");
+            }
+            Some(Err(Some(e))) => hlog_warning!(
+                "[HUB] Cannot listen on {hp6} too: {} (IPv4 only)\n",
+                net::strerror(&e)
+            ),
+            _ => hlog_warning!(
+                "[HUB] Cannot listen on {hp6} too: not an IPv6 address of this host (IPv4 only)\n"
+            ),
         }
     }
 
@@ -1389,11 +1481,15 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
             250
         };
 
-        let (listener_ready, wake_ready, ready) = {
+        let (listener_ready, listener6_ready, wake_ready, ready) = {
             let Some(listener) = &state.listener else {
                 break;
             };
             let mut watches = vec![net::watch_listener(listener)];
+            if let Some(l6) = &state.listener6 {
+                watches.push(net::watch_listener(l6));
+            }
+            let l6_slot = state.listener6.is_some();
             if let Some(core) = &state.console {
                 watches.push(net::Watch {
                     fd: std::os::fd::AsFd::as_fd(&core.wake),
@@ -1429,14 +1525,16 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
             }
             let r = net::poll_fds(&watches, timeout_ms);
             let lr = r[0].0;
-            let wr = wake_slot && r[1].0;
-            let skip = if wake_slot { 2 } else { 1 };
+            let l6 = usize::from(l6_slot);
+            let lr6 = l6_slot && r[1].0;
+            let wr = wake_slot && r[1 + l6].0;
+            let skip = 1 + l6 + usize::from(wake_slot);
             let ready: Vec<(i32, bool, bool)> = fds
                 .into_iter()
                 .zip(r.into_iter().skip(skip))
                 .map(|(f, (rd, wr))| (f, rd, wr))
                 .collect();
-            (lr, wr, ready)
+            (lr, lr6, wr, ready)
         };
 
         // Dials whose connect finished (or timed out) first: a finished one
@@ -1462,7 +1560,10 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
         }
 
         if listener_ready {
-            accept_one(&mut state);
+            accept_one(&mut state, false);
+        }
+        if listener6_ready {
+            accept_one(&mut state, true);
         }
         if wake_ready {
             irchub::console::on_wake(&mut state);
@@ -1501,6 +1602,7 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
     hlog_info!("[HUB] Shutting down (signal {sig}).\n");
     irchub::update::stage_kill_build(); // a stage's build does not outlive the hub
     state.listener = None;
+    state.listener6 = None;
     while !state.clients.is_empty() {
         let last = state.clients.len() - 1;
         auth::disconnect_client(&mut state, last);
@@ -1608,7 +1710,6 @@ fn identity(password: Zeroizing<String>) -> i32 {
     let pub_b64 = crypto::b64_encode(&pub64);
     let mut ed = [0u8; 32];
     ed.copy_from_slice(&pub64[..32]);
-    let wild = state.bind_ip.is_empty() || state.bind_ip == "0.0.0.0";
     let name = if state.hub_friendly_name.is_empty() {
         "-"
     } else {
@@ -1620,14 +1721,13 @@ fn identity(password: Zeroizing<String>) -> i32 {
     cli::skv("uuid", &state.hub_uuid);
     cli::skv(
         "listening",
-        &format!(
-            "{}:{}",
-            if wild {
+        &irchub::addr::hostport(
+            if state.bind_ip.is_empty() {
                 "0.0.0.0"
             } else {
                 state.bind_ip.as_str()
             },
-            state.port
+            i64::from(state.port),
         ),
     );
     // -id is offline and read-only: the address the running hub last looked up

@@ -991,7 +991,7 @@ pub fn init(state: &mut HubState) {
     }
     let mut p = Box::<P2State>::default();
     p.me.origin = state.hub_uuid.clone();
-    p.me.caps = "rollcall".to_string();
+    p.me.caps = String::new(); // "-" on the wire: no capability is announced (2.5.5)
     p.me.epoch = epoch_read() + 1;
     epoch_write(p.me.epoch);
     let now = now_ms();

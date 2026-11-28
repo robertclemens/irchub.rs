@@ -401,6 +401,8 @@ pub struct SshIp {
 }
 
 fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
+    let key = crate::addr::limit_key(ip); // IPv6: per /64 (H4)
+    let ip: &str = &key;
     if let Some(i) = tab.iter().position(|e| e.ip == ip) {
         tab[i].last_seen = now;
         return i;
@@ -503,7 +505,8 @@ pub fn ssh_table_success(tab: &mut Vec<SshIp>, ip: &str, now: i64) {
 
 /// hub_ssh_table_peek(): the address's row, or None (never creates one).
 pub fn ssh_table_peek<'a>(tab: &'a [SshIp], ip: &str) -> Option<&'a SshIp> {
-    tab.iter().find(|e| e.ip == ip)
+    let key = crate::addr::limit_key(ip);
+    tab.iter().find(|e| e.ip == *key)
 }
 
 /// hub_ssh_table_recent_ok(): `ip` authenticated a console within
@@ -547,11 +550,17 @@ pub fn ssh_table_failed(tab: &mut Vec<SshIp>, cfg: &ConnCfg, ip: &str, now: i64)
 /// addresses cannot keep anyone else out.  Ties go to the older session.
 /// None when there are no logins.
 pub fn evict_pick(logins: &[(&str, i64)], new_ip: &str) -> Option<usize> {
+    // addresses compared as limit keys: IPv6 per /64 (H4)
+    let key: Vec<_> = logins
+        .iter()
+        .map(|(ip, _)| crate::addr::limit_key(ip))
+        .collect();
+    let nk = crate::addr::limit_key(new_ip);
     let mut best: Option<usize> = None;
     let mut best_cnt = 0usize;
-    for (i, (ip, start)) in logins.iter().enumerate() {
-        let mut cnt = usize::from(*ip == new_ip);
-        cnt += logins.iter().filter(|(o, _)| o == ip).count();
+    for (i, (_, start)) in logins.iter().enumerate() {
+        let mut cnt = usize::from(key[i] == nk);
+        cnt += key.iter().filter(|o| **o == key[i]).count();
         let better = match best {
             None => true,
             Some(b) => cnt > best_cnt || (cnt == best_cnt && *start < logins[b].1),
@@ -579,6 +588,16 @@ mod tests {
         // The newcomer's address "c" makes it 2, a tie with "a": c is oldest.
         assert_eq!(evict_pick(&l, "c"), Some(3));
         assert_eq!(evict_pick(&[], "a"), None);
+        // IPv6 per /64: three from one /64 beat two IPv4
+        let l = [
+            ("2001:db8::1", 10),
+            ("1.2.3.4", 1),
+            ("2001:db8::2", 20),
+            ("1.2.3.4", 2),
+            ("2001:db8:0:1::1", 5),
+        ];
+        assert_eq!(evict_pick(&l, "2001:db8::ffff"), Some(0));
+        assert_eq!(evict_pick(&l, "1.2.3.4"), Some(1));
     }
 
     #[test]

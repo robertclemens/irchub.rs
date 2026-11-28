@@ -365,7 +365,8 @@ pub fn tick(state: &mut HubState, now: i64) {
 pub fn dial_address(state: &HubState) -> Option<&str> {
     if !state.public_ip.is_empty() {
         Some(&state.public_ip)
-    } else if !state.bind_ip.is_empty() && state.bind_ip != "0.0.0.0" {
+    } else if !crate::addr::ip_is_wild(&state.bind_ip) {
+        // not "", 0.0.0.0, ::
         Some(&state.bind_ip)
     } else {
         None
@@ -533,6 +534,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(dial_address(&s), None);
+        s.bind_ip = "::".into();
+        assert_eq!(dial_address(&s), None, ":: is a wildcard too");
+        s.bind_ip = "2001:db8::5".into();
+        assert_eq!(dial_address(&s), Some("2001:db8::5"));
         s.bind_ip = "192.0.2.5".into();
         assert_eq!(dial_address(&s), Some("192.0.2.5"));
         s.public_ip = "203.0.113.10".into();

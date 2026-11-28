@@ -10,13 +10,11 @@
 //! burned its allowance.  The limits are `HubState::conn_cfg` (`hub set conn`,
 //! built-ins in `consts`); the SSH-only table is in `connlimits`.
 
-use std::net::Ipv4Addr;
-
 use crate::connlimits;
 use crate::consts::*;
 use crate::cstr::now;
 
-use crate::state::{HubState, IpAcl, IpAclAdd, IpRateLimit};
+use crate::state::{HubState, IpRateLimit};
 
 /// The slot an address would take in the rate-limit table: its own entry
 /// (`Some((i, false))`), a free one or the entry idle longest (no
@@ -49,6 +47,8 @@ fn ip_limit_slot(state: &HubState, ip: &str, t: i64) -> Option<(usize, bool)> {
 /// find_or_create_ip_limit(): the index of this IP's entry, or None when the
 /// table is full of open or blocked entries.
 fn find_or_create(state: &mut HubState, ip: &str) -> Option<usize> {
+    let key = crate::addr::limit_key(ip); // IPv6: per /64 (H4)
+    let ip: &str = &key;
     let t = now();
     let (i, fresh) = ip_limit_slot(state, ip, t)?;
     if !fresh {
@@ -131,7 +131,7 @@ pub fn startup_admit(state: &mut HubState, ip: &str) -> bool {
     if ip_known(state, ip, t) {
         return true;
     }
-    if ip_limit_slot(state, ip, t).is_none() {
+    if ip_limit_slot(state, &crate::addr::limit_key(ip), t).is_none() {
         startup_refused(state, t, ip, "unknown address, rate-limit table full");
         return false;
     }
@@ -236,6 +236,8 @@ pub fn increment_active_connections(state: &mut HubState, ip: &str) {
 }
 
 pub fn decrement_active_connections(state: &mut HubState, ip: &str) {
+    let key = crate::addr::limit_key(ip);
+    let ip: &str = &key;
     if let Some(e) = state.ip_limits.iter_mut().find(|e| e.ip == ip)
         && e.active_connections > 0
     {
@@ -295,7 +297,7 @@ pub fn ssh_failed(state: &mut HubState, ip: &str) {
 /// console scope of the ACL (D27), then the SSH block and connect window.
 /// False = close it.
 pub fn ssh_admit(state: &mut HubState, ip: &str) -> bool {
-    if !ip_acl_permits_console(state, ip) {
+    if !crate::addr::ip_acl_permits_console(state, ip) {
         crate::hlog_warning!(
             "[ACCESS_CONTROL] SSH from {ip} refused (console scope of the allow/deny lists)\n"
         );
@@ -330,110 +332,12 @@ pub fn cleanup_old_ip_limits(state: &mut HubState) {
 // IP access control
 // ---------------------------------------------------------------------------
 
-/// hub_ip_acl_parse(): "a.b.c.d" or "a.b.c.d/N" (N = 0..32, no sign or
-/// leading zero) into a canonical entry (added = 0).  None on anything else.
-pub fn ip_acl_parse(input: &str) -> Option<IpAcl> {
-    if input.is_empty() || input.len() >= IP_ACL_PATTERN_MAX {
-        return None;
-    }
-    let (addr, prefix) = match input.find('/') {
-        None => (input, 32u32),
-        Some(i) => {
-            // 1-2 decimal digits, no sign/space/leading zero: atoi() used to
-            // turn "10.0.0.0/" or "/x" into prefix 0, which matches every
-            // address.
-            let p = &input[i + 1..];
-            let b = p.as_bytes();
-            let ok = match b.len() {
-                1 => b[0].is_ascii_digit(),
-                2 => b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[0] != b'0',
-                _ => false,
-            };
-            if !ok {
-                return None;
-            }
-            let prefix: u32 = p.parse().ok()?;
-            if prefix > 32 {
-                return None;
-            }
-            (&input[..i], prefix)
-        }
-    };
-
-    // Strict dotted quad: no short forms, octal or spaces.
-    let a: Ipv4Addr = addr.parse().ok()?;
-    let mask: u32 = if prefix == 0 {
-        0
-    } else {
-        0xFFFF_FFFFu32 << (32 - prefix)
-    };
-    let net = u32::from(a) & mask;
-
-    let mut out = IpAcl {
-        net,
-        mask,
-        added: 0,
-        ..Default::default()
-    };
-    let canon = Ipv4Addr::from(net);
-    let text = if prefix == 32 {
-        canon.to_string()
-    } else {
-        format!("{canon}/{prefix}")
-    };
-    if !out.set_pattern(&text) {
-        return None;
-    }
-    Some(out)
-}
-
-/// Entries of one scope: console (D27, applies once the first bytes say SSH)
-/// or not (every inbound connection).  The two scopes never mix: an allowlist
-/// with only console entries leaves bots and peers unrestricted.
-fn ip_acl_match(list: &[IpAcl], addr: u32, console: bool) -> bool {
-    list.iter()
-        .any(|e| e.console == console && addr & e.mask == e.net)
-}
-
-pub fn ip_acl_scope_count(list: &[IpAcl], console: bool) -> usize {
-    list.iter().filter(|e| e.console == console).count()
-}
-
-/// 0 = permitted, 1 = on the denylist, 2 = not on a non-empty allowlist.
-fn ip_acl_verdict(state: &HubState, ip: &str, console: bool) -> i32 {
-    let parsed = ip.parse::<Ipv4Addr>().ok();
-    let addr = parsed.map_or(0u32, u32::from);
-
-    // An address that does not parse is refused whenever either list has
-    // entries: policy that cannot be evaluated is policy that failed.
-    if ip_acl_scope_count(&state.ip_deny, console) > 0
-        && (parsed.is_none() || ip_acl_match(&state.ip_deny, addr, console))
-    {
-        return 1;
-    }
-    if ip_acl_scope_count(&state.ip_allow, console) > 0
-        && (parsed.is_none() || !ip_acl_match(&state.ip_allow, addr, console))
-    {
-        return 2;
-    }
-    0
-}
-
-/// hub_ip_acl_permits(): the silent decision.  Deny wins; a non-empty
-/// allowlist must match.
-pub fn ip_acl_permits(state: &HubState, ip: &str) -> bool {
-    ip_acl_verdict(state, ip, false) == 0
-}
-
-/// hub_ip_acl_permits_console(): the same decision over the entries written
-/// with the `console` word (D27).
-pub fn ip_acl_permits_console(state: &HubState, ip: &str) -> bool {
-    ip_acl_verdict(state, ip, true) == 0
-}
+// hub_ip_acl_parse, the matcher and the list add/remove: `addr` (hub_addr.c,
+// 2.5.5 H4).
 
 /// check_ip_access_lists(): the accept-time decision, which logs a refusal.
 pub fn check_ip_access_lists(state: &HubState, ip: &str) -> bool {
-    let verdict = ip_acl_verdict(state, ip, false);
+    let verdict = crate::addr::ip_acl_verdict(state, ip, false);
     if verdict == 0 {
         return true;
     }
@@ -448,95 +352,9 @@ pub fn check_ip_access_lists(state: &HubState, ip: &str) -> bool {
     false
 }
 
-fn ip_acl_list(state: &mut HubState, list: char) -> Option<&mut Vec<IpAcl>> {
-    match list {
-        'w' => Some(&mut state.ip_allow),
-        'x' => Some(&mut state.ip_deny),
-        _ => None,
-    }
-}
-
-/// hub_ip_acl_add(): refuses a duplicate (same network and prefix) or a full
-/// list.
-pub fn ip_acl_add(state: &mut HubState, list: char, e: &IpAcl) -> IpAclAdd {
-    let Some(l) = ip_acl_list(state, list) else {
-        return IpAclAdd::BadList;
-    };
-    if l.iter().any(|x| x.same_net(e)) {
-        return IpAclAdd::Duplicate;
-    }
-    if l.len() >= MAX_IP_ACL_ENTRIES {
-        return IpAclAdd::Full;
-    }
-    l.push(*e);
-    IpAclAdd::Added
-}
-
-/// hub_ip_acl_remove(): matches the same way add refuses a duplicate.
-pub fn ip_acl_remove(state: &mut HubState, list: char, e: &IpAcl) -> bool {
-    let Some(l) = ip_acl_list(state, list) else {
-        return false;
-    };
-    match l.iter().position(|x| x.same_net(e)) {
-        Some(i) => {
-            l.remove(i);
-            true
-        }
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn acl_parse_is_canonical_and_strict() {
-        let e = ip_acl_parse("10.1.2.3").unwrap();
-        assert_eq!(e.pattern(), "10.1.2.3");
-        assert_eq!(e.mask, 0xFFFF_FFFF);
-        // Host bits are cleared and the prefix kept.
-        let e = ip_acl_parse("10.1.2.3/8").unwrap();
-        assert_eq!(e.pattern(), "10.0.0.0/8");
-        let e = ip_acl_parse("0.0.0.0/0").unwrap();
-        assert_eq!(e.pattern(), "0.0.0.0/0");
-        assert_eq!(e.mask, 0);
-        // The shapes that used to read as /0 (i.e. everything).
-        assert!(ip_acl_parse("10.0.0.0/").is_none());
-        assert!(ip_acl_parse("/8").is_none());
-        assert!(ip_acl_parse("10.0.0.0/08").is_none());
-        assert!(ip_acl_parse("10.0.0.0/33").is_none());
-        assert!(ip_acl_parse("10.0.0.0/2x").is_none());
-        assert!(ip_acl_parse("10.0.0").is_none());
-        assert!(ip_acl_parse("010.0.0.1").is_none());
-        assert!(ip_acl_parse("").is_none());
-    }
-
-    #[test]
-    fn deny_wins_and_allowlist_is_a_whitelist() {
-        let mut s = HubState::new();
-        assert!(ip_acl_permits(&s, "203.0.113.5"));
-        // An unparseable address is fine while both lists are empty.
-        assert!(ip_acl_permits(&s, "not-an-ip"));
-
-        let allow = ip_acl_parse("10.0.0.0/8").unwrap();
-        assert_eq!(ip_acl_add(&mut s, 'w', &allow), IpAclAdd::Added);
-        assert_eq!(ip_acl_add(&mut s, 'w', &allow), IpAclAdd::Duplicate);
-        assert_eq!(ip_acl_add(&mut s, 'q', &allow), IpAclAdd::BadList);
-        assert!(ip_acl_permits(&s, "10.2.3.4"));
-        assert!(!ip_acl_permits(&s, "203.0.113.5"));
-        // Policy that cannot be evaluated is policy that failed.
-        assert!(!ip_acl_permits(&s, "not-an-ip"));
-
-        let deny = ip_acl_parse("10.2.0.0/16").unwrap();
-        assert_eq!(ip_acl_add(&mut s, 'x', &deny), IpAclAdd::Added);
-        assert!(!ip_acl_permits(&s, "10.2.3.4"));
-        assert!(ip_acl_permits(&s, "10.3.3.4"));
-
-        assert!(ip_acl_remove(&mut s, 'x', &deny));
-        assert!(!ip_acl_remove(&mut s, 'x', &deny));
-        assert!(ip_acl_permits(&s, "10.2.3.4"));
-    }
 
     #[test]
     fn churn_window_blocks_a_connect_flood() {
