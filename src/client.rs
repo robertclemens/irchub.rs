@@ -1536,7 +1536,7 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
             "[HUB] v3 peer auth: no pubkey on file for {peer_uuid} (from {ip}) — add the peer with its 88-char pubkey.\n",
             peer_uuid = state.who('h', &peer_uuid)
         );
-        ratelimit::record_failed_auth(state, &ip);
+        ratelimit::record_failed_auth(state, &ip, "unknown hub");
         auth::disconnect_client(state, ci);
         return false;
     };
@@ -1555,7 +1555,7 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
     let sig_len = sig.as_ref().map_or(0, |s| s.len());
     if sig_len != ED25519_SIG_LEN {
         crate::hlog_warning!("[HUB] v3 peer auth: bad signature length {sig_len}\n");
-        ratelimit::record_failed_auth(state, &ip);
+        ratelimit::record_failed_auth(state, &ip, "bad hub signature");
         auth::disconnect_client(state, ci);
         return false;
     }
@@ -1569,7 +1569,7 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
             "[HUB] v3 peer auth: signature verify FAILED for {peer_uuid} (from {ip})\n",
             peer_uuid = state.who('h', &peer_uuid)
         );
-        ratelimit::record_failed_auth(state, &ip);
+        ratelimit::record_failed_auth(state, &ip, "bad hub signature");
         auth::disconnect_client(state, ci);
         return false;
     }
@@ -1588,7 +1588,7 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
             "[HUB] v3 peer auth: timestamp skew {skew}s (max 60) for {peer_uuid}\n",
             peer_uuid = state.who('h', &peer_uuid)
         );
-        ratelimit::record_failed_auth(state, &ip);
+        ratelimit::record_failed_auth(state, &ip, "hub clock skew");
         auth::disconnect_client(state, ci);
         return false;
     }
@@ -1867,9 +1867,15 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
         // fills and trips the overflow path.
         if packet_len < 0 || packet_len > (c.recv_cap as i64 - 4) {
             let (ip, cap) = (c.ip.clone(), c.recv_cap);
+            let strike = c.inbound && !c.authenticated;
             crate::hlog_warning!(
                 "[HUB] Invalid packet length {packet_len} from {ip} (cap {cap})\n"
             );
+            // 2.5.5: garbage before the handshake (a port scanner's probe) is
+            // a strike, like a failed login.
+            if strike {
+                crate::ratelimit::record_failed_auth(state, &ip, "bad frame before login");
+            }
             auth::disconnect_client(state, ci);
             return false;
         }

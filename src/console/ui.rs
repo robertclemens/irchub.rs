@@ -819,9 +819,10 @@ const CMDS: &[CmdDef] = &[
     cmd!("log", Some("on"), 0, B::Local, 0, 1, Cf::None, Pre::None, "", "log on [level]", "line mode: stream hub log lines", None),
     cmd!("log", Some("off"), 0, B::Local, 0, 0, Cf::None, Pre::None, "", "log off", "line mode: stop the log lines", None),
     cmd!("log", Some("filter"), 0, B::Local, 1, 64, Cf::None, Pre::None, "", "log filter <text|clear>", "full screen: log view lines containing <text>", None),
-    cmd!("acl", Some("list"), CMD_ADMIN_LIST_ALLOWLIST, B::None, 0, 0, Cf::None, Pre::None, "", "acl list", "the allow and deny lists", None),
+    cmd!("acl", Some("list"), CMD_ADMIN_LIST_ALLOWLIST, B::None, 0, 0, Cf::None, Pre::None, "", "acl list", "the allow and deny lists, and the temporary blocks in force", None),
     cmd!("acl", Some("add"), 0, B::Acl, 2, 1, Cf::None, Pre::None, "", "acl add allow|deny <ip[/n]> [console]", "add an address or network (console: applies only to SSH logins)", None),
     cmd!("acl", Some("del"), 0, B::Acl, 2, 1, Cf::Yn, Pre::None, "", "acl del allow|deny <ip[/n]> [console]", "remove an address or network (asks y/N)", None),
+    cmd!("acl", Some("unblock"), CMD_ADMIN_ACL_UNBLOCK, B::Arg, 1, 0, Cf::None, Pre::None, "", "acl unblock <ip>", "lift a temporary block now and forget its repeats", Some("acl list shows the blocks")),
     cmd!("option", Some("list"), CMD_ADMIN_GET_OPT_FLAGS, B::None, 0, 0, Cf::None, Pre::None, "", "option list", "the network option flags", None),
     cmd!("option", Some("set"), CMD_ADMIN_SET_OPT_FLAGS, B::OptSet, 1, 0, Cf::Yn, Pre::Opt, "", "option set <flags|->", "set the network option flags (- clears)", None),
     cmd!("user", Some("list"), 0, B::UserList, 0, 1, Cf::None, Pre::None, "", "user list [admin|oper]", "every user (or one role): key, last seen, masks", None),
@@ -901,6 +902,7 @@ const CMD_FLAGS: &[(&str, &str, &str)] = &[
     ("hub", "add", "h"), ("hub", "del", "h"), ("hub", "set", "h"),
     ("hub", "sync", "h"), ("hub", "rekey", "h"), ("hub", "purge", "h"),
     ("log", "set", "h"), ("acl", "add", "h"), ("acl", "del", "h"),
+    ("acl", "unblock", "h"),
     ("option", "set", "a"),
     ("user", "add", "a/o"), ("user", "del", "a/o"), ("user", "set", "a/o"),
     ("user", "mask", "a/o"), ("user", "chan", "o"),
@@ -1125,6 +1127,11 @@ const CMD_HELP: &[CmdHelp] = &[
            ip[/n]\tthe entry exactly as acl list shows it\n\
            console\tgive it for an entry that was added with it (asks y/N)"),
      "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console"),
+    ("acl", Some("unblock"),
+     Some("ip\tthe address as acl list shows it under Blocked (IPv6: any address of the /64, or \
+           the /64 itself); lifts its block on everything and on the console, and its next block \
+           starts from the base length again"),
+     "acl unblock 198.51.100.9\nacl unblock 2001:db8:1:2::/64"),
     ("option", Some("list"), None, "option list"),
     ("option", Some("set"), Some("flags|-\tthe whole new set of flag letters (it replaces the old \
                                   set; option list explains each); - clears them all (asks y/N)"),

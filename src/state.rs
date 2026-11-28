@@ -441,6 +441,18 @@ pub struct IpRateLimit {
     pub churn_window_start: i64,
     /// D1: new connections counted in the current window.
     pub churn_count: i32,
+    /// 2.5.5: start of the current (or latest) block.
+    pub block_start: i64,
+    /// Start of the latest strike block (escalation memory).
+    pub last_block: i64,
+    /// Strike blocks in a row within SSH_BLOCK_MEMORY.
+    pub level: i32,
+    /// Strikes that started the current block.
+    pub strikes: i32,
+    /// Connects refused during the current block.
+    pub dropped: i32,
+    /// Why the current block started (at most 47 bytes).
+    pub reason: String,
 }
 
 /// IP allow/deny list entry (admin opcodes 0x38-0x3D).  The lists are local to
@@ -1742,6 +1754,8 @@ pub struct HubState {
     /// Last refusal warning, and refusals since not yet logged.
     pub startup_logged: i64,
     pub startup_unlogged: i32,
+    /// hub_ip_blocks_tick's 2-second throttle (C function-static `last`).
+    pub last_block_tick: i64,
 
     /// Days threshold for the tombstone purge (0 = disabled).
     pub purge_days_setting: i32,
@@ -1951,6 +1965,7 @@ impl HubState {
             known_ips: Vec::new(),
             startup_logged: 0,
             startup_unlogged: 0,
+            last_block_tick: 0,
             purge_days_setting: 0,
             purge_days_ts: 0,
             uhist: Vec::new(),

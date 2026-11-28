@@ -194,7 +194,7 @@ pub fn handle_bot_authentication(state: &mut HubState, ci: usize, data: &[u8]) -
                 data,
                 &format!(" from {ip}\n"),
             );
-            ratelimit::record_failed_auth(state, &ip);
+            ratelimit::record_failed_auth(state, &ip, "unknown bot");
             return false;
         }
         if quarantine {
@@ -292,7 +292,7 @@ pub fn handle_bot_authentication(state: &mut HubState, ci: usize, data: &[u8]) -
                 "[HUB] Invalid signature from {id}\n",
                 id = state.who_client(ci)
             );
-            ratelimit::record_failed_auth(state, &ip);
+            ratelimit::record_failed_auth(state, &ip, "bad bot signature");
             return false;
         }
 

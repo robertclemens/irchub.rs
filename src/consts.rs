@@ -549,6 +549,8 @@ pub const CMD_ADMIN_BOT_MOVE: u8 = 0x9C;
 pub const CMD_BOT_MOVE_REQ: u8 = 0x9D;
 /// Hub <-> Hub flood back to the origin.
 pub const CMD_BOT_MOVE_ANS: u8 = 0x9E;
+/// console: acl unblock <ip> (2.5.5)
+pub const CMD_ADMIN_ACL_UNBLOCK: u8 = 0x9F;
 pub const BOT_MOVE_MIN_HUB: &str = "2.5.5";
 /// s the console waits for the home hub.
 pub const BOT_MOVE_WAIT: i64 = 15;

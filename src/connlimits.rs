@@ -398,6 +398,11 @@ pub struct SshIp {
     pub last_seen: i64,
     /// Latest successful console auth (0 = never).
     pub last_success: i64,
+    /// 2.5.5: SSH connects refused during the current block.
+    pub dropped: i32,
+    /// What started the current block (logins or connects).
+    pub strikes: i32,
+    pub reason: String,
 }
 
 fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
@@ -443,7 +448,7 @@ fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
 
 /// Block length for the next block of this address: the base, doubled for
 /// each block already served within SSH_BLOCK_MEMORY, capped at SSH_BLOCK_MAX.
-fn start_block(e: &mut SshIp, cfg: &ConnCfg, now: i64) -> i32 {
+fn start_block(e: &mut SshIp, cfg: &ConnCfg, now: i64, why: &str, strikes: i32) -> i32 {
     if e.last_block > 0 && now - e.last_block < SSH_BLOCK_MEMORY {
         if e.level < 30 {
             e.level += 1;
@@ -462,6 +467,9 @@ fn start_block(e: &mut SshIp, cfg: &ConnCfg, now: i64) -> i32 {
     e.last_block = now;
     e.conn_n = 0;
     e.fail_n = 0;
+    e.dropped = 0;
+    e.strikes = strikes;
+    e.reason = crate::cstr::trunc_string(why, 48);
     secs as i32
 }
 
@@ -472,6 +480,7 @@ pub fn ssh_table_connect(tab: &mut Vec<SshIp>, cfg: &ConnCfg, ip: &str, now: i64
     let i = ssh_find(tab, ip, now);
     let e = &mut tab[i];
     if e.blocked_until > now {
+        e.dropped = e.dropped.saturating_add(1);
         return (false, 0);
     }
     if e.blocked_until > 0 {
@@ -492,7 +501,8 @@ pub fn ssh_table_connect(tab: &mut Vec<SshIp>, cfg: &ConnCfg, ip: &str, now: i64
     }
     e.conn_n += 1;
     if e.conn_n > cfg.connect_n {
-        return (false, start_block(e, cfg, now));
+        let n = e.conn_n;
+        return (false, start_block(e, cfg, now, "SSH connects too fast", n));
     }
     (true, 0)
 }
@@ -535,7 +545,8 @@ pub fn ssh_table_failed(tab: &mut Vec<SshIp>, cfg: &ConnCfg, ip: &str, now: i64)
     e.fail_n += 1;
     e.fail_last = now;
     if e.fail_n >= cfg.authfail_n {
-        return start_block(e, cfg, now);
+        let n = e.fail_n;
+        return start_block(e, cfg, now, "refused SSH logins", n);
     }
     0
 }

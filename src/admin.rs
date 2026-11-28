@@ -1634,12 +1634,120 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
     send_reply(state, ci, &mut r)
 }
 
+/// acl unblock <ip>: lift the temporary blocks on an address now (both the
+/// hub-wide one and the console's), and forget its repeats, so a next block
+/// starts from the base length again.  IPv6: any address of the /64, or the
+/// /64 as acl list shows it.  C admin_acl_unblock.
+fn acl_unblock(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    if payload.is_empty() || payload.len() >= IP_ACL_INPUT_MAX {
+        return admin_err(
+            state,
+            ci,
+            "acl.usage",
+            "say which address",
+            Some("acl unblock <ip>"),
+        );
+    }
+    let input = crate::cstr::until_nul(payload);
+    let (text, slash) = match input.find('/') {
+        None => (input, None),
+        Some(i) => (&input[..i], Some(&input[i..])),
+    };
+    let parsed = match slash {
+        None => crate::addr::ip_parse(text),
+        Some("/64") => crate::addr::ip_parse(text).filter(|(f, _)| *f == crate::addr::IpFam::V6),
+        Some(_) => None,
+    };
+    let Some((fam, a)) = parsed else {
+        let shown = if slash == Some("/64") { text } else { input };
+        let msg = format!("{shown} is not an address");
+        return admin_err(
+            state,
+            ci,
+            "acl.bad_ip",
+            &msg,
+            Some("acl unblock <ip> (acl list shows the blocks)"),
+        );
+    };
+    let canon = crate::addr::ip_format(fam, &a);
+    let key = crate::addr::limit_key(&canon).into_owned();
+    let now = crate::cstr::now();
+    let (mut on_hub, mut on_ssh) = (false, false);
+    let mut refused: i64 = 0;
+    let mut reason = String::new();
+    for e in state
+        .ip_limits
+        .iter_mut()
+        .filter(|e| e.ip == key && e.blocked_until > now)
+    {
+        on_hub = true;
+        refused += i64::from(e.dropped);
+        reason = e.reason.clone();
+        e.blocked_until = 0;
+        e.failed_auth_count = 0;
+        e.churn_count = 0;
+        e.dropped = 0;
+        e.level = 0;
+        e.last_block = 0;
+    }
+    for e in state
+        .ssh_ips
+        .iter_mut()
+        .filter(|e| e.ip == key && e.blocked_until > now)
+    {
+        on_ssh = true;
+        refused += i64::from(e.dropped);
+        if reason.is_empty() {
+            reason = e.reason.clone();
+        }
+        e.blocked_until = 0;
+        e.conn_n = 0;
+        e.fail_n = 0;
+        e.dropped = 0;
+        e.level = 0;
+        e.last_block = 0;
+    }
+    if !on_hub && !on_ssh {
+        let msg = format!("{key} is not blocked");
+        return admin_err(state, ci, "acl.not_blocked", &msg, Some("acl list"));
+    }
+    let scope = match (on_hub, on_ssh) {
+        (true, true) => "all+console",
+        (true, false) => "all",
+        _ => "console",
+    };
+    crate::hlog_info!(
+        "[ACCESS_CONTROL] block on {key} ({reason}) lifted by {}: {refused} connect{} refused during it\n",
+        state.who_client(ci),
+        if refused == 1 { "" } else { "s" }
+    );
+    let mut r = Reply::new();
+    r.ok("acl.unblocked");
+    r.kv("ip", &key);
+    r.kv("scope", scope);
+    r.kv("reason", if reason.is_empty() { "-" } else { &reason });
+    r.kvi("dropped", refused);
+    send_reply(state, ci, &mut r)
+}
+
 fn list_acl(state: &mut HubState, ci: usize) -> bool {
     let ip = state.clients[ci].ip.clone();
     let mut r = Reply::new();
     r.ok("acl.list");
     r.kvi("allow", state.ip_allow.len() as i64);
     r.kvi("deny", state.ip_deny.len() as i64);
+    let now = crate::cstr::now();
+    let nb = state
+        .ip_limits
+        .iter()
+        .filter(|e| e.blocked_until > now)
+        .count()
+        + state
+            .ssh_ips
+            .iter()
+            .filter(|e| e.blocked_until > now)
+            .count();
+    r.kvi("blocked", nb as i64);
     r.kv("self_ip", &ip);
     r.kv(
         "self",
@@ -1666,6 +1774,41 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
             if e.added > 0 {
                 r.kvi("ts", e.added);
             }
+        }
+    }
+    // 2.5.5: the temporary blocks in force (rate limits and strikes; never
+    // written to the lists above, lifted when they expire)
+    let reason = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    for e in state.ip_limits.iter().filter(|e| e.blocked_until > now) {
+        r.rec("blk");
+        r.kv("ip", &e.ip);
+        r.kv("on", "hub");
+        r.kv("reason", &reason(&e.reason));
+        r.kvi("strikes", i64::from(e.strikes));
+        r.kvi("start", e.block_start);
+        r.kvi("until", e.blocked_until);
+        r.kvi("dropped", i64::from(e.dropped));
+        if e.level > 0 {
+            r.kvi("repeat", i64::from(e.level) + 1);
+        }
+    }
+    for e in state.ssh_ips.iter().filter(|e| e.blocked_until > now) {
+        r.rec("blk");
+        r.kv("ip", &e.ip);
+        r.kv("on", "ssh");
+        r.kv("reason", &reason(&e.reason));
+        r.kvi("strikes", i64::from(e.strikes));
+        r.kvi("start", e.last_block);
+        r.kvi("until", e.blocked_until);
+        r.kvi("dropped", i64::from(e.dropped));
+        if e.level > 0 {
+            r.kvi("repeat", i64::from(e.level) + 1);
         }
     }
     send_reply(state, ci, &mut r)
@@ -5020,7 +5163,8 @@ fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str
         | CMD_ADMIN_ADD_ALLOWLIST
         | CMD_ADMIN_DEL_ALLOWLIST
         | CMD_ADMIN_ADD_DENYLIST
-        | CMD_ADMIN_DEL_DENYLIST => Some('h'),
+        | CMD_ADMIN_DEL_DENYLIST
+        | CMD_ADMIN_ACL_UNBLOCK => Some('h'),
         // "" and "conn" show the tables; a name and a value change one
         CMD_ADMIN_SET_SSH => (!payload.is_empty() && mf_field_count(payload) > 1).then_some('h'),
         // R5: opt h / F decide the security model
@@ -5312,6 +5456,7 @@ pub fn console_admin_op(cmd: u8) -> bool {
             | CMD_ADMIN_LIST_DENYLIST
             | CMD_ADMIN_ADD_DENYLIST
             | CMD_ADMIN_DEL_DENYLIST
+            | CMD_ADMIN_ACL_UNBLOCK
             | CMD_ADMIN_GET_OPT_FLAGS
             | CMD_ADMIN_SET_OPT_FLAGS
             | CMD_ADMIN_LIST_ADMINS
@@ -6485,6 +6630,7 @@ pub fn handle_admin_command(
         CMD_ADMIN_DEL_ALLOWLIST => ip_acl_change(state, ci, 'w', false, payload),
         CMD_ADMIN_ADD_DENYLIST => ip_acl_change(state, ci, 'x', true, payload),
         CMD_ADMIN_DEL_DENYLIST => ip_acl_change(state, ci, 'x', false, payload),
+        CMD_ADMIN_ACL_UNBLOCK => acl_unblock(state, ci, payload),
 
         CMD_ADMIN_SET_LOG_LEVEL => {
             // 1 byte: the file level.  2 bytes: <target><level>, target 0 =

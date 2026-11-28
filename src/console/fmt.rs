@@ -3505,6 +3505,7 @@ fn opname(op: u64) -> Option<&'static str> {
         0x9C => "CMD_ADMIN_BOT_MOVE",
         0x9D => "CMD_BOT_MOVE_REQ",
         0x9E => "CMD_BOT_MOVE_ANS",
+        0x9F => "CMD_ADMIN_ACL_UNBLOCK",
         _ => return None,
     })
 }
@@ -4347,6 +4348,10 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         &num(r.rvi("deny", 0)),
         b" ",
         dot,
+        b" blocked ",
+        &num(r.rvi("blocked", 0)),
+        b" ",
+        dot,
         b" you: ",
         r.rv("self_ip").unwrap_or(b"?"),
         b" ",
@@ -4419,6 +4424,102 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             line(out, RL_DIM, &[b"  (empty)"]);
         }
     }
+    // 2.5.5: temporary blocks (rate limits and strikes), never in the lists
+    title(
+        ctx,
+        out,
+        b"Blocked",
+        Some(b"temporary: lifted when the time is up"),
+    );
+    const BCOLS: [Col; 7] = [
+        col("ADDRESS", b'L', 1),
+        col("SCOPE", b'L', 1),
+        col("REASON", b'L', 1),
+        col("STRIKES", b'R', 1),
+        col("SINCE", b'L', 1),
+        col("ENDS", b'L', 1),
+        col("REFUSED", b'R', 1),
+    ];
+    let mut b = Tbl::new(&BCOLS, -1, 1, 1);
+    for x in &rep.r {
+        if !x.is("blk") {
+            continue;
+        }
+        let reason = x.rv("reason").unwrap_or(b"?");
+        let reason = &reason[..reason.len().min(48)];
+        let repeat = x.rvi("repeat", 0);
+        let why = if repeat > 1 {
+            snp(96, cat(&[reason, b" (block ", &num(repeat), b" in 24 h)"]))
+        } else {
+            reason.to_vec()
+        };
+        let strikes = snp(16, num(x.rvi("strikes", 0)));
+        let since = span_since(ctx, x.rvi("start", 0));
+        let until = x.rvi("until", 0);
+        let w = when(until, ctx.now);
+        let s = span(if until > ctx.now { until - ctx.now } else { 0 });
+        let ends = snp(64, cat(&[&w, b" ", glyph(ctx, G_DOT), b" in ", &s]));
+        let refused = snp(16, num(x.rvi("dropped", 0)));
+        let scope: &[u8] = if x.rv("on") == Some(b"ssh") {
+            b"console"
+        } else {
+            b"all"
+        };
+        let cells = [
+            x.rv("ip"),
+            Some(scope),
+            Some(why.as_slice()),
+            Some(strikes.as_slice()),
+            Some(since.as_slice()),
+            Some(ends.as_slice()),
+            Some(refused.as_slice()),
+        ];
+        b.row(ctx, RL_NORMAL, None, &cells);
+    }
+    if b.nr() > 0 {
+        b.render(ctx, out);
+    } else {
+        line(out, RL_DIM, &[b"  (none)"]);
+    }
+}
+
+fn render_acl_unblock(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let r = &rep.res;
+    let scope = r.rv("scope").unwrap_or(b"all");
+    let subj = cat(&[
+        b"lifted   ",
+        r.rv("ip").unwrap_or(b"?"),
+        b"  (",
+        r.rv("reason").unwrap_or(b"?"),
+        b")",
+    ]);
+    ok(ctx, b"Block", Some(&snp(160, subj)), out);
+    let n = r.rvi("dropped", 0);
+    let p = cat(&[
+        &num(n),
+        if n == 1 {
+            b" connect was refused during it".as_slice()
+        } else {
+            b" connects were refused during it"
+        },
+    ]);
+    effect(ctx, out, &snp(128, p));
+    effect(
+        ctx,
+        out,
+        if scope == b"console" {
+            b"the console accepts it again".as_slice()
+        } else if scope == b"all" {
+            b"it may connect again"
+        } else {
+            b"it may connect again, the console too"
+        },
+    );
+    effect(
+        ctx,
+        out,
+        b"its repeats are forgotten: a next block starts from the base length",
+    );
 }
 
 fn render_acl_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
@@ -8368,6 +8469,8 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_log_set(ctx, rep, out);
     } else if c == b"acl.list" {
         render_acl_list(ctx, rep, out);
+    } else if c == b"acl.unblocked" {
+        render_acl_unblock(ctx, rep, out);
     } else if c == b"acl.added" || c == b"acl.removed" {
         render_acl_change(ctx, rep, out);
     } else if c == b"option.list" {

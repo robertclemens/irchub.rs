@@ -562,6 +562,8 @@ fn maintenance(state: &mut HubState) {
         }
     }
 
+    ratelimit::hub_ip_blocks_tick(state, t); // 2.5.5: end expired blocks (logged)
+
     // IP rate-limit cleanup: every 5 minutes.
     if t - state.timers.last_ip_cleanup > 300 {
         ratelimit::cleanup_old_ip_limits(state);
@@ -1153,8 +1155,7 @@ fn accept_one(state: &mut HubState, six: bool) {
         return; // logged inside, at most once a minute
     }
     if !ratelimit::is_ip_allowed(state, &incoming_ip) {
-        hlog_warning!("[HUB] Connection from {incoming_ip} rejected (rate limit)\n");
-        return;
+        return; // logged inside (a block: at its start and end)
     }
     if state.clients.len() >= MAX_CLIENTS {
         return;
