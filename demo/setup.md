@@ -81,27 +81,28 @@ cd ..
 
 ![Bot1: setup wizard (hub-managed, both hubs), password file, start](setup-05.svg)
 
-## 6. On hub1's console: link hub2, register bot1, add a channel
+## 6. On hub1's console: link hub2, add the IRC server, register bot1, add a channel
 
-Log in to hub1's console (the [console walkthrough](console.md) covers login), then link hub2, register bot1 and add a channel. Every bot joins it.
+Log in to hub1's console (the [console walkthrough](console.md) covers login), then link hub2, add the IRC server to the hub's server pool (hub-managed bots take their servers from it), register bot1 and add a channel. Every bot joins it.
 
 ```
-ssh -i admin/20261122105812_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
-> hub add 127.0.0.1 8002 85e7077b-3e0e-4927-a175-5eb09bfb5464 hub2 TJLL1GGtNvJyGUXiMeCiMg6DklIjTCZ54E33yG46eH85L2S+OVKGflacFmfXg4+OJl4zXJ/jZdJy/ZLeJnGjeA==
-> bot add bot1 9c7a8a01-0f8b-4fcb-9980-e6168acb338c LFje7+CHhx0/ViSbnFlZBoNHCxTz9jyUWafxI0IY6+OsyxVLCABZ3QAfkICtE2odrtz4ggsZZomQevohoucQZg==
+ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+> hub add 127.0.0.1 8002 f28b1c54-dd2a-4dac-863f-400c43c95412 hub2 JxRyrrrOQHAfFqgjIL1C1ZYorFfHEPee1kcecQY21zp3jfF58ByfEygRiwyzPnnng8fZbSE3OHNiNXdmtjc3cA==
+> bot add bot1 1a0c2f3c-1e82-4cf1-a23d-8704af5911a2 MyMYtHQqzNPOEumeY5ylZmVXjCU20cIgC/5AfZJFGtjSHQ7wSx9o2xj6XS3A6wAZ2bZki/O/swxRcVpPPSnmCA==
+> server add 127.0.0.1:16667
 > channel add #demo
 > quit
 ```
 
-![On hub1's console: link hub2, register bot1, add a channel](setup-06.svg)
+![On hub1's console: link hub2, add the IRC server, register bot1, add a channel](setup-06.svg)
 
 ## 7. On hub2's console, link back to hub1
 
 Each hub must add the other.
 
 ```
-ssh -i admin/20261122105812_admin_ed25519 -o IdentitiesOnly=yes -p 8002 admin@127.0.0.1
-> hub add 127.0.0.1 8001 478e6452-fa97-406c-9e78-5ce638e2795d hub1 AsEfPYAylagpYvlz8CTZb13LS7HRGkDueMf4PCQx/HnMDcQmBSbI3ANxJZ938iCZenxR3oMpgdmv25lQ4yMwZA==
+ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8002 admin@127.0.0.1
+> hub add 127.0.0.1 8001 e84967e6-4961-400f-8bed-2762a2007f6e hub1 Oukff+dwOV8ZVjUxwip5067iqIxe2s1a+tVlGypeu3zMUKRtILXuNlBeSm2VOqnFqE0QtsIYP6cjMzs993lXRA==
 > quit
 ```
 
@@ -112,7 +113,7 @@ ssh -i admin/20261122105812_admin_ed25519 -o IdentitiesOnly=yes -p 8002 admin@12
 The new link comes up on the hubs' next dial, which can take up to two minutes. `bot tree` then shows both hubs and bot1.
 
 ```
-ssh -i admin/20261122105812_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
 > bot tree
 > quit
 ```

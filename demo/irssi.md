@@ -12,7 +12,7 @@ irssi only needs the script and the admin's `.private.b64`. In this demo the key
 
 ```
 mkdir -p ~/.irssi/scripts && cp ircbot/utils/ircbot_irssi_auth.pl ~/.irssi/scripts/
-cp admin/20261122105812_admin.private.b64 ~/.irssi/
+cp admin/20261128130755_admin.private.b64 ~/.irssi/
 ```
 
 ![Install the script and the admin's key](irssi-00.svg)
@@ -24,7 +24,7 @@ cp admin/20261122105812_admin.private.b64 ~/.irssi/
 ```
 irssi -c 127.0.0.1 -p 16667 -n admin
 /script load ircbot_irssi_auth.pl
-/set bot_auth_keyfile .irssi/20261122105812_admin.private.b64
+/set bot_auth_keyfile .irssi/20261128130755_admin.private.b64
 /join #demo
 ```
 

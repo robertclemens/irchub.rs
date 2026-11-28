@@ -18,10 +18,11 @@ irchub/bin/keygen --ssh-fingerprint hub1/hub_public.b64
 
 ## 2. Log in with the admin's SSH key
 
-Any SSH client works (OpenSSH, PuTTY, phone apps). The console has an output pane, a live network tree, a status bar and the input line. Scripts can use `TERM=dumb ssh -tt …` for a plain line mode with one `[ok #N]` / `[err #N]` per command.
+Any SSH client works (OpenSSH, PuTTY, phone apps). The console has an output pane, a live network tree, a status bar and the input line. Scripts can use `TERM=dumb ssh -tt …` for a plain line mode with one `[ok #N]` / `[err #N]` per command. F3 (or `display pane`) hides the tree so command output gets the full width; the next shots are taken that way.
 
 ```
-ssh -i admin/20261122105812_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+> display pane
 ```
 
 ![Log in with the admin's SSH key](console-01.svg)
