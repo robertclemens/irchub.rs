@@ -81,6 +81,42 @@ pub const P2_MAX_ENTS: usize = 2 * (P2_MAX_BOTS + P2_MAX_LINKS);
 /// Phase 3: seconds a v2 peer link may go unheard (3 missed 15 s digests)
 /// before it is dropped; such links carry no pings.
 pub const P2_LINK_TIMEOUT: i64 = 45;
+/// The jump guard trusts a held record only while its origin is heard: past
+/// one full re-flood and a link timeout without a word, a far-ahead claim is
+/// taken (below half the ceilings), so a stale record that still looks
+/// reachable through a neighbour's links cannot refuse a real restart for good.
+pub const P2_JUMP_TRUST_MS: i64 = P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000;
+
+// ---- Presence v2 detail (G1, 2.5.5) -- C hub.h: one item per entity of
+// each origin (h hub, l peer link, b bot, i its IRC link, j its channels),
+// counted in a per-origin iseq; only on links whose peer's own S said caps d.
+pub const P2_CAPS_SELF: &str = "d";
+/// b has 9; room for later fields.
+pub const P2_BODY_FIELDS_MAX: usize = 12;
+/// The longest: a j body.
+pub const P2_BODY_MAX: usize = CHAN_STATE_MAX + 64;
+pub const P2_MAX_ITEMS: usize = 1 + MAX_PEERS + 3 * P2_MAX_BOTS;
+/// I: 7 header fields + body.
+pub const P2_SPLIT_MAX: usize = 7 + P2_BODY_FIELDS_MAX;
+/// One N part.
+pub const P2_DFRAME_BUDGET: usize = 8192;
+/// N header, generous.
+pub const P2_DHDR_MAX: usize = 128;
+pub const P2_DPARTS_MAX: u64 = 64;
+/// Own items re-flooded (backstop).
+pub const P2_DFULL_EVERY_MS: i64 = 1_800_000;
+/// Item changes per second ...
+pub const P2_DBUCKET_RATE: i64 = 20;
+/// ... past it: one N per storm gap.
+pub const P2_DBUCKET_BURST: i64 = 100;
+/// Own items rebuilt from live state.
+pub const P2_DREFRESH_MS: i64 = 1000;
+/// View rewrite + TTL refresh.
+pub const P2_DOVERLAY_MS: i64 = BOT_PRESENCE_INTERVAL * 1000;
+pub const P2_ITEM_FRAME_MAX: usize = P2_ID_MAX * 2 + 96 + P2_BODY_MAX;
+const _: () = assert!(P2_ITEM_FRAME_MAX < P2_DFRAME_BUDGET - P2_DHDR_MAX);
+const _: () = assert!(P2_DFRAME_BUDGET + P2_DHDR_MAX <= P2_MAX_FRAME);
+const _: () = assert!(P2_MAX_FRAME <= MAX_BUFFER);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct P2Bot {
@@ -111,6 +147,8 @@ pub struct P2Rec {
     pub win_epoch: u64,
     pub win_top: u64,
     pub win_mask: u64,
+    /// Monotonic: last S/D at its epoch.
+    pub heard_ms: i64,
 }
 
 /// One of our bots or peer links, damped on its own (P2_FLAP_*).
@@ -160,6 +198,31 @@ pub struct P2State {
     pub c_snaps: u64,
     pub c_held: u64,
     pub c_digest_miss: u64,
+    /// G1 detail, one per `recs` entry.
+    pub ds: Vec<P2Dst>,
+    pub own: P2Items,
+    pub iseq: u64,
+    /// Detail storm: N instead of I.
+    pub dstorm: bool,
+    pub dstorm_last_ms: i64,
+    pub dtokens_milli: i64,
+    pub dbucket_ms: i64,
+    pub next_dfull_ms: i64,
+    pub next_drefresh_ms: i64,
+    pub c_items: u64,
+    pub c_dapplied: u64,
+    pub c_drelays: u64,
+    pub c_dsnaps: u64,
+    pub c_dsnap_ok: u64,
+    pub c_dpulls: u64,
+    pub c_ddigests: u64,
+    pub c_keys: u64,
+    pub c_dheals: u64,
+    pub c_ddups: u64,
+    pub c_dstale: u64,
+    pub c_dbad: u64,
+    pub c_dstorms: u64,
+    pub c_dviews: u64,
 }
 
 /// The clock the timers here keep (hub stats turns them into seconds left).
@@ -253,6 +316,7 @@ fn rec_get(p: &mut P2State, o: &str) -> Option<usize> {
     };
     if p.recs.len() < MAX_MESH_HUBS {
         p.recs.push(fresh);
+        p.ds.push(P2Dst::default());
         return Some(p.recs.len() - 1);
     }
     // When an unreachable record went; one never reached has no gone_ms and
@@ -266,6 +330,7 @@ fn rec_get(p: &mut P2State, o: &str) -> Option<usize> {
     }
     let i = pick?;
     p.recs[i] = fresh;
+    p.ds[i] = P2Dst::default();
     Some(i)
 }
 
@@ -384,15 +449,27 @@ fn send_digest(state: &mut HubState, ci: usize, kind: char) {
     }
 }
 
-/// FNV-1a 64 over "origin:epoch:seq;" for us and every record with epoch > 0,
-/// sorted by origin; also the entry count.
-fn hash(p: &P2State) -> (usize, u64) {
-    let mut v: Vec<&P2Rec> = vec![&p.me];
-    v.extend(p.recs.iter().filter(|r| r.epoch > 0));
-    v.sort_by(|a, b| a.origin.cmp(&b.origin));
+/// FNV-1a 64 over "origin:epoch:seq;" (with_iseq, the K form:
+/// "origin:epoch:seq:iseq;") for us and every record with epoch > 0, sorted by
+/// origin; also the entry count.
+fn hash(p: &P2State, with_iseq: bool) -> (usize, u64) {
+    let mut v: Vec<(&P2Rec, u64)> = vec![(&p.me, p.iseq)];
+    v.extend(
+        p.recs
+            .iter()
+            .zip(&p.ds)
+            .filter(|(r, _)| r.epoch > 0)
+            .map(|(r, d)| (r, rec_iseq(r, d))),
+    );
+    v.sort_by(|a, b| a.0.origin.cmp(&b.0.origin));
     let mut h: u64 = 0xcbf29ce484222325;
-    for r in &v {
-        for b in format!("{}:{}:{};", r.origin, r.epoch, r.seq).bytes() {
+    for (r, is) in &v {
+        let ent = if with_iseq {
+            format!("{}:{}:{}:{is};", r.origin, r.epoch, r.seq)
+        } else {
+            format!("{}:{}:{};", r.origin, r.epoch, r.seq)
+        };
+        for b in ent.bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x100000001b3);
         }
@@ -402,7 +479,7 @@ fn hash(p: &P2State) -> (usize, u64) {
 
 fn send_hash(state: &mut HubState, ci: usize) {
     let Some(p) = state.p2.as_ref() else { return };
-    let (n, h) = hash(p);
+    let (n, h) = hash(p, false);
     tx(state, ci, &format!("H|{n}|{h:016x}"));
 }
 
@@ -417,6 +494,825 @@ fn pull(state: &mut HubState, ri: usize, ci: usize) {
     let frame = format!("R|{}", r.origin);
     p.c_pulls += 1;
     tx(state, ci, &frame);
+}
+
+// ---------- detail (G1): items ----------
+
+fn caps_has_d(caps: &str) -> bool {
+    caps.split(',').any(|t| t == "d")
+}
+
+/// One body field: 1..P2_BODY_MAX bytes, no control byte (the N part splits
+/// items on '\n'), never '|' (the frame splits on it).
+fn field_ok(s: &str) -> bool {
+    (1..=P2_BODY_MAX).contains(&s.len()) && s.bytes().all(|c| c >= 0x20 && c != 0x7f && c != b'|')
+}
+
+/// A whole body: 1..P2_BODY_FIELDS_MAX fields joined by '|', each one
+/// `field_ok` (never empty), at most P2_BODY_MAX bytes.
+fn body_ok(body: &str) -> bool {
+    (1..=P2_BODY_MAX).contains(&body.len())
+        && body.bytes().all(|c| c >= 0x20 && c != 0x7f)
+        && body.split('|').count() <= P2_BODY_FIELDS_MAX
+        && body.split('|').all(|f| !f.is_empty())
+}
+
+/// Fields joined with '|'; None when a field is bad, there are too many, or
+/// the body is too long.
+fn body_join(f: &[&str]) -> Option<String> {
+    if !(1..=P2_BODY_FIELDS_MAX).contains(&f.len()) || !f.iter().all(|x| field_ok(x)) {
+        return None;
+    }
+    let body = f.join("|");
+    (body.len() <= P2_BODY_MAX).then_some(body)
+}
+
+/// "h" "l" "b" "i" "j" set an item; "l-" "b-" "i-" "j-" remove (b- takes the
+/// bot's i and j with it).  h is never removed.  (op, del).
+fn op_parse(s: &str) -> Option<(u8, bool)> {
+    let b = s.as_bytes();
+    if b.is_empty() || !b"hlbij".contains(&b[0]) {
+        return None;
+    }
+    match b.len() {
+        1 => Some((b[0], false)),
+        2 if b[1] == b'-' && b[0] != b'h' => Some((b[0], true)),
+        _ => None,
+    }
+}
+
+/// One detail item: op h l b i j, the entity id, the body (fields joined by
+/// '|').
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct P2Item {
+    pub op: u8,
+    pub id: String,
+    pub body: String,
+}
+
+/// Items sorted by (op, id).
+#[derive(Clone, Debug, Default)]
+pub struct P2Items {
+    pub v: Vec<P2Item>,
+}
+
+impl P2Items {
+    fn find(&self, op: u8, id: &str) -> Result<usize, usize> {
+        self.v
+            .binary_search_by(|it| (it.op, it.id.as_bytes()).cmp(&(op, id.as_bytes())))
+    }
+
+    pub fn get(&self, op: u8, id: &str) -> Option<&P2Item> {
+        self.find(op, id).ok().map(|i| &self.v[i])
+    }
+
+    fn remove(&mut self, op: u8, id: &str) -> bool {
+        match self.find(op, id) {
+            Ok(i) => {
+                self.v.remove(i);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Some(true) changed, Some(false) no change, None full (P2_MAX_ITEMS).
+    fn apply(&mut self, op: u8, del: bool, id: &str, body: &str) -> Option<bool> {
+        if del {
+            if op == b'b' {
+                let a = self.remove(b'b', id);
+                let b = self.remove(b'i', id);
+                let c = self.remove(b'j', id);
+                return Some(a | b | c);
+            }
+            return Some(self.remove(op, id));
+        }
+        match self.find(op, id) {
+            Ok(i) => {
+                if self.v[i].body == body {
+                    return Some(false);
+                }
+                self.v[i].body = body.to_string();
+                Some(true)
+            }
+            Err(i) => {
+                if self.v.len() >= P2_MAX_ITEMS {
+                    return None;
+                }
+                self.v.insert(
+                    i,
+                    P2Item {
+                        op,
+                        id: id.to_string(),
+                        body: body.to_string(),
+                    },
+                );
+                Some(true)
+            }
+        }
+    }
+
+    /// For the view builder (presence.rs): set one item (C hub_p2_items_set).
+    pub fn set(&mut self, op: u8, id: &str, body: &str) -> Option<bool> {
+        if !id_ok(id) || !body_ok(body) {
+            return None;
+        }
+        self.apply(op, false, id, body)
+    }
+
+    /// FNV-1a 64 over "op|id|body\n" in list order.
+    fn fnv(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for it in &self.v {
+            for b in [it.op, b'|']
+                .iter()
+                .chain(it.id.as_bytes())
+                .chain(b"|")
+                .chain(it.body.as_bytes())
+                .chain(b"\n")
+            {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+}
+
+/// The detail held of one other origin (C p2_dst_t; kept beside `recs` so a
+/// tick's record copies never carry the items).
+#[derive(Clone, Debug, Default)]
+pub struct P2Dst {
+    pub items: P2Items,
+    pub d_epoch: u64,
+    pub d_iseq: u64,
+    /// I seen window (P2_SEEN_WINDOW).
+    pub seen_epoch: u64,
+    pub seen_hi: u64,
+    pub seen_mask: u64,
+    pub pull_next_ms: i64,
+    /// Reached over detail hubs only.
+    pub dreach: bool,
+    /// A snapshot is being collected.
+    pub sn_on: bool,
+    pub sn_epoch: u64,
+    pub sn_iseq: u64,
+    pub sn_mask: u64,
+    pub sn_parts: u64,
+    pub sn: P2Items,
+    pub overlay_due: bool,
+    pub was_current: bool,
+    /// Last view rewrite.
+    pub overlay_ms: i64,
+}
+
+fn hex16(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// True when (e, s) is new in d's P2_SEEN_WINDOW-wide I window.
+fn dseen_new(d: &mut P2Dst, e: u64, s: u64) -> bool {
+    if e != d.seen_epoch {
+        if e < d.seen_epoch {
+            return false;
+        }
+        d.seen_epoch = e;
+        d.seen_hi = s;
+        d.seen_mask = 1;
+        return true;
+    }
+    if s > d.seen_hi {
+        let sh = s - d.seen_hi;
+        d.seen_mask = if sh >= P2_SEEN_WINDOW {
+            0
+        } else {
+            d.seen_mask << sh
+        };
+        d.seen_mask |= 1;
+        d.seen_hi = s;
+        return true;
+    }
+    let df = d.seen_hi - s;
+    if df >= P2_SEEN_WINDOW || d.seen_mask & (1u64 << df) != 0 {
+        return false;
+    }
+    d.seen_mask |= 1u64 << df;
+    true
+}
+
+/// To every linked d-peer but the sender, the origin and its listed links.
+fn relay_d(state: &mut HubState, frame: &str, from: usize, origin: &str, links: &[String]) {
+    for (ci, id) in linked(state) {
+        if !state.clients[ci].p2_d || ci == from || id == origin || links.contains(&id) {
+            continue;
+        }
+        tx(state, ci, frame);
+        if let Some(p) = state.p2.as_mut() {
+            p.c_drelays += 1;
+        }
+    }
+}
+
+fn item_len(it: &P2Item) -> usize {
+    3 + it.id.len() + 1 + it.body.len()
+}
+
+/// An origin's items as N parts, to `only`, or (None) to every linked d-peer.
+fn dsnap_send(
+    state: &mut HubState,
+    only: Option<usize>,
+    origin: &str,
+    e: u64,
+    is: u64,
+    l: &P2Items,
+    ttl: u64,
+) {
+    let area = P2_DFRAME_BUDGET - P2_DHDR_MAX;
+    let mut parts: u64 = 1;
+    let mut used = 0usize;
+    for it in &l.v {
+        let len = item_len(it);
+        if used > 0 && used + 1 + len > area {
+            parts += 1;
+            used = len;
+        } else {
+            used += usize::from(used > 0) + len;
+        }
+    }
+    if parts > P2_DPARTS_MAX {
+        if let Some(p) = state.p2.as_mut() {
+            p.c_dbad += 1;
+        }
+        return;
+    }
+    let targets: Vec<usize> = match only {
+        Some(ci) => vec![ci],
+        None => linked(state)
+            .into_iter()
+            .filter(|(ci, _)| state.clients[*ci].p2_d)
+            .map(|(ci, _)| ci)
+            .collect(),
+    };
+    let mut idx = 0;
+    for part in 0..parts {
+        let mut buf = format!("N|{origin}|{e}|{is}|{ttl}|{part}|{parts}|");
+        if buf.len() >= P2_DHDR_MAX {
+            break;
+        }
+        let start = buf.len();
+        let mut any = false;
+        while idx < l.v.len() {
+            let it = &l.v[idx];
+            let len = item_len(it);
+            if any && (buf.len() - start) + 1 + len > area {
+                break;
+            }
+            if any {
+                buf.push('\n');
+            }
+            buf.push(char::from(it.op));
+            buf.push('|');
+            buf.push_str(&it.id);
+            buf.push('|');
+            buf.push_str(&it.body);
+            any = true;
+            idx += 1;
+        }
+        if !any {
+            buf.push('-');
+        }
+        if buf.len() > P2_DFRAME_BUDGET {
+            return;
+        }
+        for &ci in &targets {
+            tx(state, ci, &buf);
+        }
+    }
+    if let Some(p) = state.p2.as_mut() {
+        p.c_dsnaps += 1;
+    }
+}
+
+fn dflood_self(state: &mut HubState) {
+    let Some(p) = state.p2.as_ref() else { return };
+    let (o, e, is, own) = (p.me.origin.clone(), p.me.epoch, p.iseq, p.own.clone());
+    dsnap_send(state, None, &o, e, is, &own, P2_TTL_HOPS);
+}
+
+fn dpull(state: &mut HubState, ri: usize, ci: usize) {
+    let Some(p) = state.p2.as_mut() else { return };
+    let now = now_ms();
+    if now < p.ds[ri].pull_next_ms {
+        return;
+    }
+    p.ds[ri].pull_next_ms = now + P2_PULL_RETRY_MS;
+    let frame = format!("Y|{}", p.recs[ri].origin);
+    p.c_dpulls += 1;
+    tx(state, ci, &frame);
+}
+
+fn dbucket_refill(p: &mut P2State, now: i64) {
+    if now > p.dbucket_ms {
+        p.dtokens_milli =
+            (p.dtokens_milli + (now - p.dbucket_ms) * P2_DBUCKET_RATE).min(P2_DBUCKET_BURST * 1000);
+    }
+    p.dbucket_ms = now;
+}
+
+/// One own item change: apply, iseq++, one I (ttl 16) to every linked
+/// d-peer, or the detail storm when the bucket is empty.
+fn d_emit(state: &mut HubState, op: u8, del: bool, id: &str, body: &str) {
+    let Some(p) = state.p2.as_mut() else { return };
+    match p.own.apply(op, del, id, body) {
+        None => {
+            p.c_dbad += 1;
+            return;
+        }
+        Some(false) => return,
+        Some(true) => {}
+    }
+    p.iseq += 1;
+    dbucket_refill(p, now_ms());
+    if p.dstorm || p.dtokens_milli < 1000 {
+        p.dstorm = true;
+        return;
+    }
+    p.dtokens_milli -= 1000;
+    let frame = format!(
+        "I|{}|{}|{}|{}|{}{}|{}|{}",
+        p.me.origin,
+        p.me.epoch,
+        p.iseq,
+        P2_TTL_HOPS,
+        char::from(op),
+        if del { "-" } else { "" },
+        id,
+        if del { "-" } else { body }
+    );
+    if frame.len() >= P2_ITEM_FRAME_MAX {
+        return;
+    }
+    for (ci, _) in linked(state) {
+        if state.clients[ci].p2_d {
+            tx(state, ci, &frame);
+        }
+    }
+    if let Some(p) = state.p2.as_mut() {
+        p.c_items += 1;
+    }
+}
+
+/// Our own items, rebuilt from live state (`presence::p2_own`) and published
+/// as the differences: bot removals first (b- takes i and j along), then the
+/// other removals, then every set in list order.
+fn detail_refresh_self(state: &mut HubState) {
+    let mut want = P2Items::default();
+    if !crate::presence::p2_own(state, &mut want) {
+        return;
+    }
+    for pass in 0..2 {
+        let gone: Vec<(u8, String)> = match state.p2.as_ref() {
+            Some(p) => p
+                .own
+                .v
+                .iter()
+                .filter(|it| (pass == 0) == (it.op == b'b') && want.get(it.op, &it.id).is_none())
+                .map(|it| (it.op, it.id.clone()))
+                .collect(),
+            None => return,
+        };
+        for (op, id) in gone {
+            d_emit(state, op, true, &id, "-");
+        }
+    }
+    for it in &want.v {
+        d_emit(state, it.op, false, &it.id, &it.body);
+    }
+}
+
+/// A detail claim about ourselves (I, N, U/V entry).
+fn dself_claim(state: &mut HubState, e: u64, is: u64) {
+    let Some(p) = state.p2.as_mut() else { return };
+    if e >= P2_EPOCH_MAX || is >= P2_SEQ_MAX / 2 {
+        return;
+    }
+    if e > p.me.epoch {
+        return self_claim(state, e, 0);
+    }
+    if e == p.me.epoch && is > p.iseq {
+        p.iseq = is;
+        p.dstorm = true;
+        p.c_dheals += 1;
+    }
+}
+
+fn jump_lapsed(r: &P2Rec, e: u64, s: u64) -> bool {
+    now_ms() - r.heard_ms >= P2_JUMP_TRUST_MS && e < P2_EPOCH_MAX / 2 && s < P2_SEQ_MAX / 2
+}
+
+/// As `jump_refused`, but the epoch part is anchored on the S record (its own
+/// guard already judged a restart; the detail follows it) and the iseq part on
+/// the held detail.
+fn djump_refused(state: &mut HubState, from: usize, ri: usize, e: u64, is: u64) -> bool {
+    let sender = peer_uuid(state, from);
+    let Some(p) = state.p2.as_mut() else {
+        return false;
+    };
+    let (r, d) = (&p.recs[ri], &p.ds[ri]);
+    if sender == r.origin || !r.reach || r.epoch == 0 || jump_lapsed(r, e, is) {
+        return false;
+    }
+    if e > r.epoch + P2_EPOCH_JUMP
+        || (d.d_epoch > 0 && e == d.d_epoch && is > d.d_iseq + P2_SEQ_JUMP)
+    {
+        p.c_jumps += 1;
+        return true;
+    }
+    false
+}
+
+/// The origin's items changed: the direct peer's header is read at once (its
+/// version gates the sync), the view is rewritten on the next tick.
+fn detail_changed(state: &mut HubState, from: usize, ri: usize) {
+    let sender = peer_uuid(state, from);
+    let Some(p) = state.p2.as_mut() else { return };
+    p.ds[ri].overlay_due = true;
+    if sender != p.recs[ri].origin {
+        return;
+    }
+    if let Some(body) = p.ds[ri].items.get(b'h', &sender).map(|it| it.body.clone()) {
+        crate::presence::p2_peer_header(state, from, &body);
+    }
+}
+
+/// `I|origin|epoch|iseq|ttl|op|id|body...` (in order, like D)
+fn rx_item(state: &mut HubState, from: usize, f: &[&str]) {
+    let (Some(e), Some(is), Some(ttl)) = (num_ok(f[2]), num_ok(f[3]), num_ok(f[4])) else {
+        return bad(state);
+    };
+    let Some((op, del)) = op_parse(f[5]) else {
+        return bad(state);
+    };
+    if f.len() < 8
+        || !id_ok(f[1])
+        || !(1..=P2_TTL_HOPS).contains(&ttl)
+        || !es_sane(e, is)
+        || e == 0
+        || is == 0
+        || !id_ok(f[6])
+        || (op == b'h' && f[6] != f[1])
+    {
+        return bad(state);
+    }
+    let body = if del {
+        if f.len() != 8 || f[7] != "-" {
+            return bad(state);
+        }
+        "-".to_string()
+    } else {
+        match body_join(&f[7..]) {
+            Some(b) => b,
+            None => return bad(state),
+        }
+    };
+    let Some(p) = state.p2.as_mut() else { return };
+    if f[1] == p.me.origin {
+        return dself_claim(state, e, is);
+    }
+    let Some(ri) = rec_get(p, f[1]) else { return };
+    if !dseen_new(&mut p.ds[ri], e, is) {
+        p.c_ddups += 1;
+        return;
+    }
+    if e < p.ds[ri].d_epoch {
+        p.c_dstale += 1;
+        return;
+    }
+    if djump_refused(state, from, ri, e, is) {
+        return;
+    }
+    let Some(p) = state.p2.as_mut() else { return };
+    let d = &mut p.ds[ri];
+    let mut changed = false;
+    let mut gap = false;
+    if e == d.d_epoch && is == d.d_iseq + 1 {
+        match d.items.apply(op, del, f[6], &body) {
+            None => p.c_dbad += 1,
+            Some(c) => {
+                d.d_iseq = is;
+                p.c_dapplied += 1;
+                changed = c;
+            }
+        }
+    } else if e > d.d_epoch && is == 1 {
+        d.items = P2Items::default();
+        d.d_epoch = e;
+        d.d_iseq = 0;
+        changed = true;
+        match d.items.apply(op, del, f[6], &body) {
+            None => p.c_dbad += 1,
+            Some(_) => {
+                d.d_iseq = 1;
+                p.c_dapplied += 1;
+            }
+        }
+    } else if !(e == d.d_epoch && is <= d.d_iseq) {
+        gap = true;
+    }
+    if gap {
+        dpull(state, ri, from); // a gap: fetch the origin's items
+    }
+    if changed {
+        detail_changed(state, from, ri);
+    }
+    if ttl > 1 {
+        let frame = format!(
+            "I|{}|{}|{}|{}|{}|{}|{}",
+            f[1],
+            f[2],
+            f[3],
+            ttl - 1,
+            f[5],
+            f[6],
+            body
+        );
+        let Some(p) = state.p2.as_ref() else { return };
+        let (o, l) = (p.recs[ri].origin.clone(), p.recs[ri].links.clone());
+        if frame.len() < P2_ITEM_FRAME_MAX {
+            relay_d(state, &frame, from, &o, &l);
+        }
+    }
+}
+
+/// `N|origin|epoch|iseq|ttl|part|parts|items`: validated whole before use.
+fn rx_dsnap(state: &mut HubState, from: usize, f: &[&str]) {
+    let (Some(e), Some(is), Some(ttl), Some(part), Some(parts)) = (
+        num_ok(f[2]),
+        num_ok(f[3]),
+        num_ok(f[4]),
+        num_ok(f[5]),
+        num_ok(f[6]),
+    ) else {
+        return bad(state);
+    };
+    if !id_ok(f[1])
+        || ttl > P2_TTL_HOPS
+        || !es_sane(e, is)
+        || e == 0
+        || !(1..=P2_DPARTS_MAX).contains(&parts)
+        || part >= parts
+        || f[7].len() > P2_DFRAME_BUDGET
+    {
+        return bad(state);
+    }
+    let mut tmp = P2Items::default();
+    if f[7] != "-" {
+        let Some(its) = split(f[7], '\n', P2_MAX_ITEMS) else {
+            return bad(state);
+        };
+        for x in its {
+            let Some(fl) = split(x, '|', 2 + P2_BODY_FIELDS_MAX) else {
+                return bad(state);
+            };
+            let ok = fl.len() >= 3
+                && matches!(op_parse(fl[0]), Some((op, false)) if !(op == b'h' && fl[1] != f[1]))
+                && id_ok(fl[1]);
+            let body = if ok { body_join(&fl[2..]) } else { None };
+            let (Some(body), Some((op, _))) = (body, op_parse(fl[0])) else {
+                return bad(state);
+            };
+            if tmp.get(op, fl[1]).is_some() || tmp.apply(op, false, fl[1], &body) != Some(true) {
+                return bad(state);
+            }
+        }
+    }
+    let Some(p) = state.p2.as_mut() else { return };
+    if f[1] == p.me.origin {
+        return dself_claim(state, e, is);
+    }
+    let Some(ri) = rec_get(p, f[1]) else { return };
+    {
+        let d = &p.ds[ri];
+        if !(e > d.d_epoch || (e == d.d_epoch && is > d.d_iseq)) {
+            p.c_dstale += 1;
+            return;
+        }
+    }
+    if djump_refused(state, from, ri, e, is) {
+        return;
+    }
+    let Some(p) = state.p2.as_mut() else { return };
+    let d = &mut p.ds[ri];
+    if d.sn_on && d.sn_epoch == e && d.sn_iseq == is {
+        if d.sn_parts != parts {
+            p.c_rx_bad += 1;
+            return;
+        }
+    } else if d.sn_on && (e < d.sn_epoch || (e == d.sn_epoch && is < d.sn_iseq)) {
+        p.c_dstale += 1;
+        return;
+    } else {
+        d.sn = P2Items::default();
+        d.sn_on = true;
+        d.sn_epoch = e;
+        d.sn_iseq = is;
+        d.sn_parts = parts;
+        d.sn_mask = 0;
+    }
+    if d.sn_mask & (1u64 << part) != 0 {
+        p.c_ddups += 1;
+        return;
+    }
+    let mut clash = d.sn.v.len() + tmp.v.len() > P2_MAX_ITEMS
+        || tmp.v.iter().any(|it| d.sn.get(it.op, &it.id).is_some());
+    if !clash {
+        for it in &tmp.v {
+            if d.sn.apply(it.op, false, &it.id, &it.body).is_none() {
+                clash = true;
+                break;
+            }
+        }
+    }
+    if clash {
+        // items repeated across parts, or too many: the snapshot is bad
+        d.sn = P2Items::default();
+        d.sn_on = false;
+        p.c_dbad += 1;
+        return;
+    }
+    d.sn_mask |= 1u64 << part;
+    let full = if parts == 64 {
+        u64::MAX
+    } else {
+        (1u64 << parts) - 1
+    };
+    let complete = d.sn_mask == full;
+    if complete {
+        d.items = std::mem::take(&mut d.sn);
+        d.sn_on = false;
+        d.d_epoch = e;
+        d.d_iseq = is;
+        d.seen_epoch = e; // a forged far-ahead I cannot keep later ones out
+        d.seen_hi = is;
+        d.seen_mask = 1;
+        p.c_dsnap_ok += 1;
+    }
+    let out_ttl = if ttl == 0 { P2_TTL_HOPS - 1 } else { ttl - 1 };
+    if out_ttl > 0 {
+        let frame = format!(
+            "N|{}|{}|{}|{out_ttl}|{}|{}|{}",
+            f[1], f[2], f[3], f[5], f[6], f[7]
+        );
+        let (o, l) = (p.recs[ri].origin.clone(), p.recs[ri].links.clone());
+        if frame.len() <= P2_MAX_FRAME {
+            relay_d(state, &frame, from, &o, &l);
+        }
+    }
+    if complete {
+        detail_changed(state, from, ri);
+    }
+}
+
+/// The detail iseq the K digest pairs with a record: held only for its
+/// current epoch.
+fn rec_iseq(r: &P2Rec, d: &P2Dst) -> u64 {
+    if d.d_epoch == r.epoch { d.d_iseq } else { 0 }
+}
+
+/// kind 'V': our detail digest, asking for theirs ('U') back.
+fn send_ddigest(state: &mut HubState, ci: usize, kind: char) {
+    let Some(p) = state.p2.as_mut() else { return };
+    let mut out = format!("{kind}|{}:{}:{}", p.me.origin, p.me.epoch, p.iseq);
+    for (r, d) in p.recs.iter().zip(&p.ds) {
+        if d.d_epoch == 0 {
+            continue;
+        }
+        out.push_str(&format!(",{}:{}:{}", r.origin, d.d_epoch, d.d_iseq));
+    }
+    if out.len() < P2_MAX_FRAME {
+        p.c_ddigests += 1;
+        tx(state, ci, &out);
+    }
+}
+
+/// U / V: pull every origin the sender holds newer detail of.  All entries
+/// are checked before any is acted on.
+fn rx_ddigest(state: &mut HubState, from: usize, list: &str) -> bool {
+    let Some(ents) = split(list, ',', MAX_MESH_HUBS + 1) else {
+        bad(state);
+        return false;
+    };
+    let mut parsed: Vec<(&str, u64, u64)> = Vec::new();
+    for x in ents {
+        let kv = split(x, ':', 3).filter(|kv| kv.len() == 3);
+        let ok = kv.and_then(|kv| {
+            let (e, s) = (num_ok(kv[1])?, num_ok(kv[2])?);
+            (id_ok(kv[0]) && es_sane(e, s)).then_some((kv[0], e, s))
+        });
+        let Some(t) = ok else {
+            bad(state);
+            return false;
+        };
+        parsed.push(t);
+    }
+    for (o, e, is) in parsed {
+        let Some(p) = state.p2.as_mut() else {
+            return false;
+        };
+        if o == p.me.origin {
+            dself_claim(state, e, is);
+            continue;
+        }
+        let Some(ri) = rec_get(p, o) else { continue };
+        let newer = {
+            let d = &p.ds[ri];
+            e > d.d_epoch || (e == d.d_epoch && is > d.d_iseq)
+        };
+        if newer && !djump_refused(state, from, ri, e, is) {
+            dpull(state, ri, from);
+        }
+    }
+    true
+}
+
+/// `Y|origin`: that origin's items, to this peer alone (ttl 0).
+fn rx_dpull(state: &mut HubState, from: usize, o: &str) {
+    if !id_ok(o) {
+        return bad(state);
+    }
+    let Some(p) = state.p2.as_ref() else { return };
+    if o == p.me.origin {
+        let (e, is, own) = (p.me.epoch, p.iseq, p.own.clone());
+        return dsnap_send(state, Some(from), o, e, is, &own, 0);
+    }
+    let Some(ri) = rec_find(p, o) else { return };
+    let d = &p.ds[ri];
+    if d.d_epoch > 0 && d.d_iseq > 0 {
+        let (e, is, items) = (d.d_epoch, d.d_iseq, d.items.clone());
+        dsnap_send(state, Some(from), o, e, is, &items, 0);
+    }
+}
+
+/// The direct peer's own S says caps d: from now on it gets detail, and both
+/// sides send their own items and a detail digest once per link.
+fn dhandshake(state: &mut HubState, from: usize, origin: &str, caps: &str) {
+    if state.clients[from].p2_dsent || origin != peer_uuid(state, from) || !caps_has_d(caps) {
+        return;
+    }
+    state.clients[from].p2_d = true;
+    state.clients[from].p2_dsent = true;
+    let Some(p) = state.p2.as_ref() else { return };
+    let (o, e, is, own) = (p.me.origin.clone(), p.me.epoch, p.iseq, p.own.clone());
+    dsnap_send(state, Some(from), &o, e, is, &own, 0);
+    send_ddigest(state, from, 'V');
+}
+
+fn send_k(state: &mut HubState, ci: usize) {
+    let Some(p) = state.p2.as_mut() else { return };
+    let (n, h) = hash(p, true);
+    let frame = format!("K|{n}|{h:016x}|{:016x}", p.own.fnv());
+    p.c_keys += 1;
+    tx(state, ci, &frame);
+}
+
+/// `K|count|fnv64|ownfnv`: versions differ -> both digests; versions agree ->
+/// our copy of the sender's own items is checked against its own hash.
+fn rx_k(state: &mut HubState, from: usize, f: &[&str]) {
+    let cnt = num_ok(f[1]).filter(|c| *c <= (MAX_MESH_HUBS + 1) as u64);
+    let (Some(cnt), true, true) = (cnt, hex16(f[2]), hex16(f[3])) else {
+        return bad(state);
+    };
+    let sender = peer_uuid(state, from);
+    let Some(p) = state.p2.as_mut() else { return };
+    let (n, h) = hash(p, true);
+    if n as u64 != cnt || format!("{h:016x}") != f[2] {
+        p.c_digest_miss += 1;
+        send_digest(state, from, 'W');
+        send_ddigest(state, from, 'V');
+        return;
+    }
+    let Some(ri) = rec_find(p, &sender) else {
+        return;
+    };
+    if format!("{:016x}", p.ds[ri].items.fnv()) != f[3] {
+        dpull(state, ri, from);
+    }
+}
+
+fn rec_current(r: &P2Rec, d: &P2Dst) -> bool {
+    r.reach && d.dreach && r.epoch > 0 && d.d_epoch == r.epoch && d.d_iseq > 0
+}
+
+/// The origin's detail is held, whole and current: the view is written from
+/// it, and the legacy round of that origin writes nothing (it is still
+/// relayed for 2.5.4 hubs).  C `hub_p2_detail_current`.
+pub fn detail_current(state: &HubState, origin: &str) -> bool {
+    let Some(p) = state.p2.as_ref() else {
+        return false;
+    };
+    rec_find(p, origin).is_some_and(|i| rec_current(&p.recs[i], &p.ds[i]))
 }
 
 // ---------- own record ----------
@@ -610,6 +1506,8 @@ fn self_claim(state: &mut HubState, e: u64, s: u64) {
     if e > p.me.epoch {
         p.me.epoch = e + 1;
         p.me.seq = 0;
+        p.iseq = 0; // the detail restarts at the new epoch: flood it
+        p.dstorm = true;
         epoch_write(p.me.epoch);
         crate::hlog_warning!(
             "[PRESENCE] a peer holds our record at epoch {e}: boot counter moved to {}\n",
@@ -629,15 +1527,17 @@ fn self_claim(state: &mut HubState, e: u64, s: u64) {
 /// seq by a few thousand at most between our hearing from it.  A relayed
 /// claim far above that is a bug or a forgery that would freeze the origin at
 /// the ceiling, so it is refused.  The origin on its own link, an unreachable
-/// origin (it may have rebooted many times while cut off) and a first
-/// sighting pass.
+/// origin (it may have rebooted many times while cut off), a first sighting,
+/// and a record not heard for P2_JUMP_TRUST_MS pass (a stale record can look
+/// reachable through a neighbour's links and would otherwise refuse a real
+/// restart for good).
 fn jump_refused(state: &mut HubState, from: usize, ri: usize, e: u64, s: u64) -> bool {
     let sender = peer_uuid(state, from);
     let Some(p) = state.p2.as_mut() else {
         return false;
     };
     let r = &p.recs[ri];
-    if sender == r.origin || !r.reach || r.epoch == 0 {
+    if sender == r.origin || !r.reach || r.epoch == 0 || jump_lapsed(r, e, s) {
         return false;
     }
     if e > r.epoch + P2_EPOCH_JUMP || (e == r.epoch && s > r.seq + P2_SEQ_JUMP) {
@@ -701,6 +1601,8 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
             });
         }
     }
+    let caps = if f[5] == "-" { "" } else { f[5] };
+    dhandshake(state, from, f[1], caps);
     let Some(p) = state.p2.as_mut() else { return };
     if f[1] == p.me.origin {
         return self_claim(state, e, s);
@@ -728,6 +1630,9 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
     r.bots = bots;
     r.stamp = stamp;
     r.rdirty = true;
+    r.heard_ms = now_ms();
+    p.ds[ri].overlay_due = true;
+    let r = &p.recs[ri];
     // A pulled (ttl 0) record is news to our other peers too: pass it on, so
     // a repair spreads at once instead of one exchange per hop.
     let out_ttl = if ttl == 0 { P2_TTL_HOPS - 1 } else { ttl - 1 };
@@ -862,8 +1767,14 @@ fn rx_delta(state: &mut HubState, from: usize, f: &[&str]) {
         r.seq = s;
         r.stamp = stamp;
         r.rdirty = true;
+        p.ds[ri].overlay_due = true;
     } else {
         pull(state, ri, from); // a gap (or a full list): fetch the record
+    }
+    if let Some(p) = state.p2.as_mut()
+        && e == p.recs[ri].epoch
+    {
+        p.recs[ri].heard_ms = now_ms();
     }
     let Some(p) = state.p2.as_ref() else { return };
     let rec = p.recs[ri].clone();
@@ -890,7 +1801,7 @@ fn rx_hash(state: &mut HubState, from: usize, f: &[&str]) {
         return bad(state);
     };
     let Some(p) = state.p2.as_mut() else { return };
-    let (n, h) = hash(p);
+    let (n, h) = hash(p, false);
     if n as u64 == cnt && format!("{h:016x}") == f[2] {
         return;
     }
@@ -948,9 +1859,34 @@ pub fn rx(state: &mut HubState, from: usize, payload: &str) {
     if payload.len() > P2_MAX_FRAME {
         return bad(state);
     }
-    let f: Vec<&str> = payload.splitn(10, '|').collect();
-    let n = if f.len() > 9 { usize::MAX } else { f.len() };
-    if n == 8 && f[0] == "S" {
+    // N keeps its items (which hold '|') whole in field 7
+    let f: Vec<&str> = if payload.starts_with("N|") {
+        payload.splitn(8, '|').collect()
+    } else {
+        payload.splitn(P2_SPLIT_MAX + 1, '|').collect()
+    };
+    let n = if f.len() > P2_SPLIT_MAX {
+        usize::MAX
+    } else {
+        f.len()
+    };
+    // detail only from a peer whose own S said caps d
+    let d_ok = state.clients[from].p2_d;
+    if n != usize::MAX && n >= 8 && f[0] == "I" && d_ok {
+        rx_item(state, from, &f);
+    } else if n == 8 && f[0] == "N" && d_ok {
+        rx_dsnap(state, from, &f);
+    } else if n == 4 && f[0] == "K" && d_ok {
+        rx_k(state, from, &f);
+    } else if n == 2 && f[0] == "V" && d_ok {
+        if rx_ddigest(state, from, f[1]) {
+            send_ddigest(state, from, 'U');
+        }
+    } else if n == 2 && f[0] == "U" && d_ok {
+        rx_ddigest(state, from, f[1]);
+    } else if n == 2 && f[0] == "Y" && d_ok {
+        rx_dpull(state, from, f[1]);
+    } else if n == 8 && f[0] == "S" {
         state.clients[from].p2_seen = true;
         rx_snap(state, from, &f);
     } else if n == 8 && f[0] == "D" {
@@ -991,7 +1927,7 @@ pub fn init(state: &mut HubState) {
     }
     let mut p = Box::<P2State>::default();
     p.me.origin = state.hub_uuid.clone();
-    p.me.caps = String::new(); // "-" on the wire: no capability is announced (2.5.5)
+    p.me.caps = P2_CAPS_SELF.to_string(); // G1 detail capable
     p.me.epoch = epoch_read() + 1;
     epoch_write(p.me.epoch);
     let now = now_ms();
@@ -1000,6 +1936,11 @@ pub fn init(state: &mut HubState) {
     p.next_digest_ms = now + P2_DIGEST_MS;
     p.tokens_milli = P2_BUCKET_BURST * 1000;
     p.bucket_ms = now;
+    // never on a digest or full-round tick
+    p.next_dfull_ms = now + P2_DFULL_EVERY_MS + P2_DIGEST_MS / 3;
+    p.dtokens_milli = P2_DBUCKET_BURST * 1000;
+    p.dbucket_ms = now;
+    p.dstorm_last_ms = now - P2_STORM_GAP_MS;
     state.p2 = Some(p);
 }
 
@@ -1081,6 +2022,48 @@ fn reach(p: &mut P2State, now: i64) {
     }
 }
 
+/// Detail reach: over detail hubs only (a 2.5.4 hub in between carries
+/// none).  From our linked d-peers, then r -> q where both records say caps d
+/// and q's record lists r.
+fn dreach(state: &mut HubState) {
+    let starts: Vec<String> = linked(state)
+        .into_iter()
+        .filter(|(ci, _)| state.clients[*ci].p2_d)
+        .map(|(_, id)| id)
+        .collect();
+    let Some(p) = state.p2.as_mut() else { return };
+    let mut dm = vec![false; p.recs.len()];
+    let mut dq: Vec<usize> = Vec::new();
+    for id in &starts {
+        let Some(ri) = rec_find(p, id) else { continue };
+        if !caps_has_d(&p.recs[ri].caps) || dm[ri] {
+            continue;
+        }
+        dm[ri] = true;
+        dq.push(ri);
+    }
+    let mut dh = 0;
+    while dh < dq.len() {
+        let ri = dq[dh];
+        dh += 1;
+        for l in &p.recs[ri].links {
+            if *l == p.me.origin {
+                continue;
+            }
+            let Some(qi) = rec_find(p, l) else { continue };
+            let rq = &p.recs[qi];
+            if !caps_has_d(&rq.caps) || !rq.links.contains(&p.recs[ri].origin) || dm[qi] {
+                continue;
+            }
+            dm[qi] = true;
+            dq.push(qi);
+        }
+    }
+    for i in 0..p.recs.len() {
+        p.ds[i].dreach = dm[i] && p.recs[i].reach;
+    }
+}
+
 /// Runs from every maintenance pass; the work below needs no finer clock than
 /// P2_TICK_MS, so a busy poll loop does not repeat it per event.
 pub fn tick(state: &mut HubState) {
@@ -1093,6 +2076,27 @@ pub fn tick(state: &mut HubState) {
         p.last_tick_ms = now;
     }
     refresh_self(state, None);
+    let Some(p) = state.p2.as_mut() else { return };
+    if now >= p.next_drefresh_ms {
+        p.next_drefresh_ms = now + P2_DREFRESH_MS;
+        detail_refresh_self(state);
+    }
+    let Some(p) = state.p2.as_mut() else { return };
+    if p.dstorm && now - p.dstorm_last_ms >= P2_STORM_GAP_MS {
+        p.dstorm = false;
+        p.dstorm_last_ms = now;
+        p.iseq += 1;
+        dflood_self(state);
+        if let Some(p) = state.p2.as_mut() {
+            p.c_dstorms += 1;
+        }
+    }
+    let Some(p) = state.p2.as_mut() else { return };
+    if now >= p.next_dfull_ms {
+        p.next_dfull_ms = now + P2_DFULL_EVERY_MS;
+        p.iseq += 1;
+        dflood_self(state);
+    }
     let Some(p) = state.p2.as_mut() else { return };
     if now >= p.next_full_ms {
         p.next_full_ms = now + P2_FULL_EVERY_MS;
@@ -1109,11 +2113,16 @@ pub fn tick(state: &mut HubState) {
     if now >= p.next_digest_ms {
         p.next_digest_ms = now + P2_DIGEST_MS;
         for (ci, _) in linked(state) {
-            send_hash(state, ci);
+            if state.clients[ci].p2_d {
+                send_k(state, ci); // K replaces H on a detail link
+            } else {
+                send_hash(state, ci);
+            }
         }
     }
     let Some(p) = state.p2.as_mut() else { return };
     reach(p, now);
+    dreach(state);
     let rdy = ready(state);
     let Some(p) = state.p2.as_mut() else { return };
     p.ready = rdy;
@@ -1156,6 +2165,26 @@ pub fn tick(state: &mut HubState) {
             }
         }
     }
+    // The view from detail: on a change, on turning current, and every
+    // P2_DOVERLAY_MS (the TTL refresh the legacy round used to give).
+    let Some(n) = state.p2.as_ref().map(|p| p.recs.len()) else {
+        return;
+    };
+    for i in 0..n {
+        let Some(p) = state.p2.as_mut() else { return };
+        let cur = rec_current(&p.recs[i], &p.ds[i]);
+        let d = &mut p.ds[i];
+        let due = cur && (d.overlay_due || !d.was_current || now - d.overlay_ms >= P2_DOVERLAY_MS);
+        d.was_current = cur;
+        if !due {
+            continue;
+        }
+        d.overlay_due = false;
+        d.overlay_ms = now;
+        p.c_dviews += 1;
+        let (rec, items) = (p.recs[i].clone(), p.ds[i].items.clone());
+        crate::presence::p2_detail(state, &rec, &items);
+    }
 }
 
 /// `roster_upsert` touched an entry of `hub_uuid` (C hub_p2_roster_touched):
@@ -1166,6 +2195,22 @@ pub fn roster_touched(state: &mut HubState, hub_uuid: &str) {
     if let Some(i) = rec_find(p, hub_uuid) {
         p.recs[i].rdirty = true;
     }
+}
+
+/// bot move (admin.rs `bot_move_act`): the target need not be a peer of the
+/// bot's hub, only reachable over the mesh now.  C `hub_p2_hub_reachable`.
+pub fn hub_reachable(state: &HubState, uuid: &str) -> bool {
+    let Some(p) = state.p2.as_ref() else {
+        return false;
+    };
+    !uuid.is_empty() && rec_find(p, uuid).is_some_and(|i| p.recs[i].epoch > 0 && p.recs[i].reach)
+}
+
+/// An origin's items while its detail is current.  C `hub_p2_detail_items`.
+pub fn detail_items<'a>(state: &'a HubState, origin: &str) -> Option<&'a P2Items> {
+    let p = state.p2.as_ref()?;
+    let i = rec_find(p, origin)?;
+    rec_current(&p.recs[i], &p.ds[i]).then_some(&p.ds[i].items)
 }
 
 /// For display: a hub the walk cannot reach right now (no grace).

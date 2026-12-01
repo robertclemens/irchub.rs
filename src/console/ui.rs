@@ -524,6 +524,7 @@ enum Pre {
     UserDel,
     UserKey,
     UpgStart,
+    NetJoin,
 }
 
 #[derive(Clone, Default)]
@@ -740,6 +741,7 @@ enum B {
     UserChan,
     ChanKick,
     Pool,
+    NetJoin,
 }
 
 struct CmdDef {
@@ -850,8 +852,9 @@ const CMDS: &[CmdDef] = &[
     cmd!("server", Some("clear"), CMD_ADMIN_POOL, B::Pool, 1, 0, Cf::None, Pre::None, "", "server clear <host[:port]|uuid>", "undo a wrong-network flag", None),
     cmd!("server", Some("order"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server order [nick|uuid]", "the server order the hubs gave each bot: its first server, where it is now", None),
     cmd!("server", Some("rebalance"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server rebalance [force|stop]", "how many bots are off their first server; force moves them there in waves", None),
-    cmd!("network", Some("show"), CMD_ADMIN_POOL, B::Pool, 0, 0, Cf::None, Pre::None, "", "network show", "the IRC network the bots check for, and how many servers are usable", None),
-    cmd!("network", Some("set"), CMD_ADMIN_POOL, B::Pool, 1, 2, Cf::None, Pre::None, "", "network set name=<NETWORK> alias=<a,b,...|-> pace=<0-600>", "the NETWORK= name the bots check for, other names to accept, the pace gap", None),
+    cmd!("server", Some("network"), CMD_ADMIN_POOL, B::Pool, 0, 4, Cf::None, Pre::None, "", "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", None),
+    cmd!("network", Some("show"), CMD_ADMIN_NETWORK, B::Fixed, 0, 0, Cf::None, Pre::None, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", None),
+    cmd!("network", Some("join"), CMD_ADMIN_NETWORK, B::NetJoin, 6, 0, Cf::Yn, Pre::NetJoin, "", "network join <netid> <ip> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", Some("netid: network show on a hub of it; the rest as hub add")),
     cmd!("ban", Some("list"), CMD_ADMIN_BAN, B::Ban, 0, 1, Cf::None, Pre::None, "", "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", None),
     cmd!("ban", Some("add"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "list a ban; one opped bot sets it on the channel now (never on a bot or user)", None),
     cmd!("ban", Some("del"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban del <#chan|*> <mask>", "remove a listed ban", None),
@@ -882,8 +885,8 @@ const GROUPS: [(&str, &str); 12] = [
     ("option", "network option flags"),
     ("user", "admins and opers"),
     ("channel", "managed channels"),
-    ("server", "the IRC server pool"),
-    ("network", "the IRC network"),
+    ("server", "the IRC server pool and network"),
+    ("network", "this hub's network id"),
     ("ban", "listed bans"),
     ("upgrade", "rolling upgrades"),
     ("display", "this session's screen"),
@@ -911,7 +914,8 @@ const CMD_FLAGS: &[(&str, &str, &str)] = &[
     ("channel", "kick", "c"), ("channel", "ban", "c"),
     ("ban", "add", "c"), ("ban", "del", "c"),
     ("server", "add", "s"), ("server", "set", "s"), ("server", "del", "s"),
-    ("server", "clear", "s"), ("network", "set", "s"), ("server", "rebalance", "s"),
+    ("server", "clear", "s"), ("server", "network", "s"), ("server", "rebalance", "s"),
+    ("network", "join", "a"),
     ("upgrade", "start", "u"), ("upgrade", "abort", "u"), ("upgrade", "forget", "u"),
     ("upgrade", "continue", "u"),
     ("upgrade", "keep", "u"),
@@ -929,7 +933,10 @@ fn cmd_flag(d: &CmdDef) -> Option<&'static str> {
 fn cmd_flag_dual(d: &CmdDef) -> bool {
     matches!(
         (d.cmd, d.sub),
-        ("bot", Some("set")) | ("hub", Some("set")) | ("channel", Some("mode" | "set"))
+        ("bot", Some("set"))
+            | ("hub", Some("set"))
+            | ("channel", Some("mode" | "set"))
+            | ("server", Some("network"))
     )
 }
 
@@ -958,6 +965,7 @@ fn ui_flag_needed(c: &CmdDef, ws: &Words, argi: usize) -> Option<u8> {
             (!(na == 0 || (na == 1 && (eq_ic(a0, "ssh") || eq_ic(a0, "conn"))))).then_some(b'h')
         }
         ("channel", "mode" | "set") => (na > 1).then_some(b'c'),
+        ("server", "network") => (na > 0 && eq_ic(a0, "set")).then_some(b's'),
         _ => cmd_flag(c)
             .filter(|f| f.len() == 1)
             .map(|f| f.as_bytes()[0]),
@@ -1247,6 +1255,10 @@ const CMD_HELP: &[CmdHelp] = &[
            stop\tstop the waves this hub drives"),
      "server rebalance\nserver rebalance force"),
     ("network", Some("show"), None, "network show"),
+    ("network", Some("join"),
+     Some("netid\tthe network's id: network show on a hub of it\n\
+           ip port uuid name key\tone hub of that network, as hub add takes it"),
+     "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"),
     ("server", Some("add"),
      Some("host[:port]\tthe server; no port = 6667; 6697 is TLS\n\
            weight=\t1-100 (default 1): a weight-2 server takes twice the bots\n\
@@ -1267,11 +1279,14 @@ const CMD_HELP: &[CmdHelp] = &[
      "server del irc.old.example\nserver del irc.old.example force"),
     ("server", Some("clear"), Some("host[:port]|uuid\ta server flagged wrong network (server list)"),
      "server clear irc.example.net"),
-    ("network", Some("set"),
-     Some("name=\tthe NETWORK= value the bots check (learned from the first bot that connects)\n\
-           alias=\tother names accepted, comma separated (up to 8), or - for none\n\
-           pace=\ts between two dials of one server from one host (default 15, 0 = off)"),
-     "network set name=EFnet\nnetwork set alias=EFNet\nnetwork set pace=30"),
+    ("server", Some("network"),
+     Some("show\tthe network name, other names, pace and usable servers (the default)\n\
+           set name=\tthe NETWORK= value the bots check (learned from the first bot that connects)\n\
+           set alias=\tother names accepted, comma separated (up to 8), or - for none\n\
+           set pace=\ts between two dials of one server from one host (default 15, 0 = off)\n\
+           set maxperhost=\tbots of one host on one server, never more (0 = off)"),
+     "server network\nserver network set name=EFnet\nserver network set alias=EFNet\nserver network set pace=30\n\
+      server network set maxperhost=1"),
     ("upgrade", Some("status"), None, "upgrade status"),
     ("upgrade", Some("releases"), None, "upgrade releases"),
     ("upgrade", Some("history"), Some("run\tthe run, as upgrade history lists it, or the start of its id (4 or more characters)"),
@@ -1373,11 +1388,12 @@ const ARG_COMP: &[ArgComp] = &[
         Ck::Words("weight= max= enabled=on enabled=off port= force"),
     ),
     ("server", Some("del"), Some(1), Ck::Words("force")),
+    ("server", Some("network"), Some(0), Ck::Words("show set")),
     (
-        "network",
-        Some("set"),
+        "server",
+        Some("network"),
         None,
-        Ck::Words("name= alias= pace="),
+        Ck::Words("name= alias= pace= maxperhost="),
     ),
     ("ban", Some("list"), Some(0), Ck::Words("*")),
     ("ban", Some("add"), Some(0), Ck::Words("*")),
@@ -2741,7 +2757,7 @@ fn flag_cmds(f: u8) -> String {
 
 /// (path, brief, usage, text, examples): generated from irchub hub_console_ui.c TOPICS
 #[rustfmt::skip]
-const TOPICS: &[(&str, &str, &str, &str, &str); 58] = &[
+const TOPICS: &[(&str, &str, &str, &str, &str); 61] = &[
     ("bot set flood", "how many commands, messages or CTCPs a bot takes before it acts", "bot set flood <cmd|msg|ctcp> <N:S|off|default>", "N:S = more than N in S seconds trips it (N 1-1000, S 1-3600); off = no limit; default = back to the built-in.\ncmd counts per user: extras are dropped, 3x the rate ignores the user.  msg and ctcp count per host: the host is ignored for ignoretime.  Every bot on every hub gets the same values.", "bot set flood cmd 10:30\nbot set flood msg off\nbot set flood ctcp default"),
     ("bot set ignoretime", "how long a flooding host or user stays ignored", "bot set ignoretime <min|default>", "Minutes, 1-1440; default = back to the built-in 10 min.  Every bot gets the same value.", "bot set ignoretime 20\nbot set ignoretime default"),
     ("bot set sendq", "how fast a bot talks to its IRC server", "bot set sendq <B:I|default>", "B lines (1-100) at once, then one every I ms (0-10000, 0 = no delay); default = back to the built-in 10:100.  Every bot gets the same value.", "bot set sendq 5:250\nbot set sendq default"),
@@ -2794,9 +2810,12 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 58] = &[
     ("server del force", "remove the last usable server", "server del <host[:port]|uuid> force", "Without it the last server bots can use is not removed: no bot could reconnect.", "server del irc.old.example force"),
     ("server rebalance force", "move the bots that are off their first server", "server rebalance force", "In waves: at most 5 bots and a quarter of those off their first server per wave, one bot per host, the next wave once they are back and the pace gap has passed.  Run on one hub; server rebalance alone shows how many are off.", "server rebalance force"),
     ("server rebalance stop", "stop the waves this hub drives", "server rebalance stop", "Bots already moved stay where they are.", "server rebalance stop"),
-    ("network set name=", "the network name the bots check", "network set name=<NETWORK>", "The NETWORK= value a server sends in its 005 line, 1-64 characters (no | or ,), matched without case.  Learned from the first bot that connects, then kept: a bot leaves a server that names another network unless another bot proves it is linked to ours, and two bots reporting one server flag it wrong network (server list, server clear).", "network set name=EFnet"),
-    ("network set alias=", "other names accepted for the network", "network set alias=<a,b,...>|-", "Up to 8 names, comma separated; they replace the list (- for none).  For a network whose servers announce more than one name; the hub suggests one when a bot proves such a server is linked.", "network set alias=EFNet,efnet.org\nnetwork set alias=-"),
-    ("network set pace=", "seconds between two dials of one server from one host", "network set pace=<0-600>", "Default 15, 0 = off.  Bots on one host that share a first server take turns, so the server never sees two connects from that host closer than this; it avoids the connect bursts that get a host banned.  Applies to the next server orders.", "network set pace=30\nnetwork set pace=0"),
+    ("server network show", "the IRC network the bots check for", "server network [show]", "Its NETWORK= name, the other names accepted, the pace gap, maxperhost and how many servers are usable.", "server network"),
+    ("server network set", "change the IRC network's name, other names, pace or maxperhost", "server network set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>", "One or more of name=, alias=, pace= and maxperhost= in one line; help server network set <name> for each.", "server network set name=EFnet pace=30"),
+    ("server network set name=", "the network name the bots check", "server network set name=<NETWORK>", "The NETWORK= value a server sends in its 005 line, 1-64 characters (no | or ,), matched without case.  Learned from the first bot that connects, then kept: a bot leaves a server that names another network unless another bot proves it is linked to ours, and two bots reporting one server flag it wrong network (server list, server clear).", "server network set name=EFnet"),
+    ("server network set alias=", "other names accepted for the network", "server network set alias=<a,b,...>|-", "Up to 8 names, comma separated; they replace the list (- for none).  For a network whose servers announce more than one name; the hub suggests one when a bot proves such a server is linked.", "server network set alias=EFNet,efnet.org\nserver network set alias=-"),
+    ("server network set pace=", "seconds between two dials of one server from one host", "server network set pace=<0-600>", "Default 15, 0 = off.  Bots on one host that share a first server take turns, so the server never sees two connects from that host closer than this; it avoids the connect bursts that get a host banned.  Applies to the next server orders.", "server network set pace=30\nserver network set pace=0"),
+    ("server network set maxperhost=", "bots of one host on one server, never more", "server network set maxperhost=<0-100>", "A hard cap, 0 = off: the hubs never give one server more bots from one host (an IPv4 address, an IPv6 /64) than this, so a server's clone limit cannot ban the host.  A bot with no server left under it is unplaced and stays off IRC until a server or a slot frees up (server list names the host).  Not set, the hubs use the least that places every bot and write it once they have been up 5 minutes.  A lower value moves no connected bot; it applies at their next connect, or now with server rebalance force.  A server's max is the soft cap: past every max the extra bots still get a server.", "server network set maxperhost=1\nserver network set maxperhost=0"),
     ("upgrade start bot=", "the bot version to move to (required)", "upgrade start bot=<ver>", "As upgrade releases lists it.", "upgrade start bot=2.4.5"),
     ("upgrade start hub=", "also move the hubs to this version", "upgrade start bot=<ver> hub=<ver>", "- or left out = leave the hubs where they are.", "upgrade start bot=2.4.5 hub=2.4.4"),
     ("upgrade start nodes=", "only these nodes", "upgrade start bot=<ver> nodes=<a,b=c>", "Names or uuids, comma-separated; name=c or name=rs also switches that node's build (default: the whole network).", "upgrade start bot=2.4.5 nodes=alpha,beta=rs"),
@@ -3193,6 +3212,38 @@ fn level_arg(a: &[u8]) -> i32 {
     -1
 }
 
+/// A hub add payload from <ip> <port> <uuid> <name|-> <key>.  2.5.5 H4: the
+/// address may be IPv6 (typed bare or as [v6]); it goes out bracketed,
+/// "[v6]:port:...", so its ':' never split the payload.  The hub checks it
+/// is a literal.  No other argument may hold a ':'.  C `peer_add_payload`.
+fn peer_add_payload(a: [&[u8]; 5]) -> Result<Vec<u8>, &'static str> {
+    let mut ip = a[0];
+    if ip.len() >= 2 && ip[0] == b'[' && ip[ip.len() - 1] == b']' {
+        ip = &ip[1..ip.len() - 1];
+    }
+    if ip.contains(&b'[') || ip.contains(&b']') {
+        return Err("the address is an IPv4 or IPv6 address");
+    }
+    if a[1..].iter().any(|x| x.contains(&b':')) {
+        return Err("':' is not allowed in an argument here");
+    }
+    let v6 = ip.contains(&b':');
+    let name: &[u8] = if a[3] == b"-" { b"" } else { a[3] };
+    Ok(fmtb(&[
+        if v6 { b"[" } else { b"" },
+        ip,
+        if v6 { b"]" } else { b"" },
+        b":",
+        a[1],
+        b":",
+        a[2],
+        b":",
+        name,
+        b":",
+        a[4],
+    ]))
+}
+
 fn all_digits(s: &[u8]) -> bool {
     !s.is_empty() && s.len() <= 10 && s.iter().all(u8::is_ascii_digit)
 }
@@ -3274,36 +3325,23 @@ fn build_payload(
             b.payload = o;
             return Ok(b);
         }
-        B::PeerAdd => {
-            // 2.5.5 H4: the address may be IPv6 (typed bare or as [v6]); it
-            // goes out bracketed, "[v6]:port:...", so its ':' never split the
-            // payload.  The hub checks it is a literal.  No other argument
-            // may hold a ':'.
-            let mut ip = a(0);
-            if ip.len() >= 2 && ip[0] == b'[' && ip[ip.len() - 1] == b']' {
-                ip = &ip[1..ip.len() - 1];
+        B::PeerAdd => match peer_add_payload([a(0), a(1), a(2), a(3), a(4)]) {
+            Ok(v) => v,
+            Err(why) => return bad(why, hint),
+        },
+        B::NetJoin => {
+            // join|<netid>|<hub add payload>
+            let id = a(0);
+            if id.len() != 32 || !id.iter().all(u8::is_ascii_hexdigit) {
+                return bad(
+                    "the network id is 32 hex digits (network show on a hub of that network)",
+                    hint,
+                );
             }
-            if ip.contains(&b'[') || ip.contains(&b']') {
-                return bad("the address is an IPv4 or IPv6 address", hint);
+            match peer_add_payload([a(1), a(2), a(3), a(4), a(5)]) {
+                Ok(v) => fmtb(&[b"join|", id, b"|", &v]),
+                Err(why) => return bad(why, hint),
             }
-            if (1..5).any(|i| a(i).contains(&b':')) {
-                return bad("':' is not allowed in an argument here", hint);
-            }
-            let v6 = ip.contains(&b':');
-            let name: &[u8] = if a(3) == b"-" { b"" } else { a(3) };
-            fmtb(&[
-                if v6 { b"[" } else { b"" },
-                ip,
-                if v6 { b"]" } else { b"" },
-                b":",
-                a(1),
-                b":",
-                a(2),
-                b":",
-                name,
-                b":",
-                a(4),
-            ])
         }
         B::HubShow => {
             // alone: this hub; with an argument: that linked hub
@@ -3375,25 +3413,33 @@ fn build_payload(
             return Ok(b);
         }
         B::Pool => {
-            // server list/add/set/del/clear, network show/set (CMD_ADMIN_POOL)
+            // server list/add/set/del/clear/network (CMD_ADMIN_POOL)
             if (0..na).any(|i| a(i).contains(&b'|')) {
                 return bad("'|' is not allowed here", hint);
             }
-            if c.cmd == "network" {
-                if c.sub == Some("show") {
+            if c.sub == Some("network") {
+                if na == 0 || (na == 1 && eq_ic(a(0), "show")) {
                     b"net".to_vec()
                 } else {
+                    if !eq_ic(a(0), "set") || na < 2 {
+                        return bad(
+                            "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> \
+                             maxperhost=<0-100>]",
+                            hint,
+                        );
+                    }
                     // set name=<x> alias=<a,b>: one k=v list, an alias list's
                     // ',' as ';'
                     let mut o: Vec<u8> = b"netset|".to_vec();
-                    for i in 0..na {
+                    for i in 1..na {
                         if !a(i).contains(&b'=') {
                             return bad(
-                                "network set takes name=<NETWORK>, alias=<a,b,...> and/or pace=<0-600>",
+                                "server network set takes name=<NETWORK>, alias=<a,b,...>, pace=<0-600> \
+                                 and/or maxperhost=<0-100>",
                                 hint,
                             );
                         }
-                        if i > 0 && o.len() + 1 < CAP {
+                        if i > 1 && o.len() + 1 < CAP {
                             o.push(b',');
                         }
                         for &ch in a(i) {
@@ -4993,6 +5039,48 @@ impl Ui {
                 }
                 q = b"Start the upgrade? (y/N)".to_vec();
             }
+            Pre::NetJoin => {
+                let r = &rep.res;
+                let (peers, bots, rvk) = (r.rvi("peers", 0), r.rvi("bots", 0), r.rvi("revoked", 0));
+                let short = |v: &[u8]| v[..v.len().min(8)].to_vec();
+                if peers != 0 || bots != 0 || rvk != 0 {
+                    let msg = format!(
+                        "this hub has {peers} hub{} and {bots} bot{} ({rvk} revoked): only an empty hub \
+                         joins; re-create it (-setup) to join another network",
+                        if peers == 1 { "" } else { "s" },
+                        if bots == 1 { "" } else { "s" }
+                    );
+                    fail = Some((
+                        "network.not_empty",
+                        c_cut(msg.as_bytes(), 256).to_vec(),
+                        b"network show".to_vec(),
+                    ));
+                } else {
+                    let l1 = match r.rvs("id") {
+                        Some(id) => fmtb(&[
+                            b"This hub leaves network ",
+                            &short(id),
+                            b" (",
+                            r.rv("state").unwrap_or(b"?"),
+                            b") for ",
+                            &short(arg),
+                            b".",
+                        ]),
+                        None => fmtb(&[b"This hub joins network ", &short(arg), b"."]),
+                    };
+                    self.warn_lines(&[
+                        &l1,
+                        b"Its admins, opers, channels, servers and settings are dropped now; that network's arrive on the first link.",
+                        b"This console stops working: log in again with an admin key of that network once it has linked.",
+                    ]);
+                    let via: &[u8] = if pc.extra[0].is_empty() {
+                        b"that hub"
+                    } else {
+                        &pc.extra[0]
+                    };
+                    q = fmtb(&[b"Join network ", &short(arg), b" through ", via, b"? (y/N)"]);
+                }
+            }
             Pre::None => q = b"Go ahead? (y/N)".to_vec(),
         }
         if let Some((code, msg, hint)) = fail {
@@ -5226,6 +5314,19 @@ impl Ui {
                         &pc.extra[1],
                     ]);
                     (CMD_ADMIN_UPGRADE_STATUS, c_cut(&pp, 600).to_vec())
+                }
+                Pre::NetJoin => {
+                    // is this hub empty, and what id does it hold now
+                    let na = ws.n() - argi;
+                    let via: &[u8] = if na > 4 && ws.get(argi + 4) != b"-" {
+                        ws.get(argi + 4)
+                    } else if na > 1 {
+                        ws.get(argi + 1)
+                    } else {
+                        b""
+                    };
+                    pc.extra[0] = c_cut(via, 256).to_vec();
+                    (CMD_ADMIN_NETWORK, b"show".to_vec())
                 }
                 Pre::None => (0, Vec::new()),
             };

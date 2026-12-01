@@ -532,6 +532,28 @@ pub struct PeerConfig {
     pub ed_pub: [u8; ED25519_KEY_LEN],
     pub x25519_pub: [u8; X25519_KEY_LEN],
     pub has_pubkey: bool,
+    /// 2.5.5 network id it reported on this link (volatile; "" = none yet)
+    /// and whether that id disagreed with ours, both sealed (link refused,
+    /// logged once until it agrees).
+    pub net_id: String,
+    /// 'P' / 'S' / '\0'
+    pub net_flag: char,
+    pub net_bad: bool,
+}
+
+/// One entry of the known-hub set: the fingerprint (hl| form) of a hub key
+/// some hub of this network runs or peers with, and when it was last
+/// announced (the announcer's clock).  `netid.rs`.
+#[derive(Clone, Debug, Default)]
+pub struct KnownHub {
+    pub fp: String,
+    /// informational, may be ""
+    pub uuid: String,
+    pub ts: i64,
+    /// removed (hub del, a key change): left out of network show, still
+    /// known until KNOWN_HUB_TTL (no bot is held for it); a hub still using
+    /// it re-announces it
+    pub gone: bool,
 }
 
 impl Default for PeerConfig {
@@ -555,6 +577,9 @@ impl Default for PeerConfig {
             ed_pub: [0; ED25519_KEY_LEN],
             x25519_pub: [0; X25519_KEY_LEN],
             has_pubkey: false,
+            net_id: String::new(),
+            net_flag: '\0',
+            net_bad: false,
         }
     }
 }
@@ -1026,6 +1051,10 @@ pub struct BotRoster {
     pub link_ord: u64,
     /// The bot's address as its hub sees it, "" = unknown.
     pub ip: String,
+    /// 2.5.5: its IRC vhost (p2 'b' field 10), "" = none.
+    pub src: String,
+    /// This report carried field 10 (a legacy row keeps `src`).
+    pub src_set: bool,
     /// Local clock: drives the TTL.
     pub reported_at: i64,
     /// The gossip round it came in (0 = none); C `gen`.
@@ -1191,6 +1220,10 @@ pub struct HubClient {
     pub superseded: bool,
     /// Peer: it sent a CMD_PRESENCE2 record.
     pub p2_seen: bool,
+    /// Peer: its own S said caps d (G1 detail).
+    pub p2_d: bool,
+    /// ... and our detail snapshot went to it.
+    pub p2_dsent: bool,
     /// Peer: a frame from it opened (a dialled link is not up until the far
     /// end speaks).
     pub peer_heard: bool,
@@ -1248,6 +1281,19 @@ pub struct HubClient {
     /// (or a push below BOT_PROTO_USER_FLAGS): the dispatch then drops the
     /// link.
     pub refused: bool,
+    /// 2.5.5 network id, bots: `hl_checked` = this link's hl| was looked at
+    /// (or the bot sent a push without one); `foreign_hold` = it names a hub
+    /// key the network never knew, so nothing is taken from it and no config
+    /// goes to it (`client::bot_foreign_check`).  `hold_logged`: its warning
+    /// went out this link.
+    pub hl_checked: bool,
+    pub foreign_hold: bool,
+    pub hold_logged: bool,
+    /// It pushed ni| sealed into another network: held for good on this
+    /// link (no hl| lifts it) until it drops itself on our CMD_NET_ID.  The
+    /// link is not cut here: a cut could drop the queued CMD_NET_ID with it,
+    /// and the bot would redial this hub at once instead of skipping it.
+    pub net_mismatch: bool,
     /// A peer whose version is not known yet: no config sync goes to it and
     /// none from it is taken in (`mesh::peer_enqueue_sync` / the dispatch)
     /// until its first roster names a version at MESH_MIN_VERSION or newer;
@@ -1302,6 +1348,8 @@ pub struct HubClient {
     pub bot_irc_link: String,
     /// 005 NETWORK= (IRC_LINK 4th field), "" = unknown.
     pub bot_irc_network: String,
+    /// CMD_BOT_IRC_SRC: its vhost, canonical; "" = none.
+    pub bot_irc_src: String,
     /// A malformed server report was logged (once a link).
     pub pool_report_bad_noted: bool,
     /// CMD_BOT_CHAN_STATE, "" = none.
@@ -1398,6 +1446,8 @@ impl HubClient {
             drop_unlogged: 0,
             superseded: false,
             p2_seen: false,
+            p2_d: false,
+            p2_dsent: false,
             peer_heard: false,
             result_relayed: false,
             replace_window: 0,
@@ -1424,6 +1474,10 @@ impl HubClient {
             dial_uuid: String::new(),
             sniff_deadline_ms: 0,
             refused: false,
+            hl_checked: false,
+            foreign_hold: false,
+            hold_logged: false,
+            net_mismatch: false,
             sync_held: false,
             chan_ev_window: 0,
             chan_ev_count: 0,
@@ -1450,6 +1504,7 @@ impl HubClient {
             bot_irc_entry: String::new(),
             bot_irc_link: String::new(),
             bot_irc_network: String::new(),
+            bot_irc_src: String::new(),
             pool_report_bad_noted: false,
             bot_chan_state: String::new(),
             bot_variant: String::new(),
@@ -1590,6 +1645,26 @@ pub struct HubState {
     /// kept as public|<ip>|<ts>.  Display and advice only; never set by hand.
     pub public_ip: String,
     pub public_ip_at: i64,
+    /// 2.5.5 network id (`netid.rs`): net_id|<hex>|<P|S>|<ts> in the config.
+    /// Provisional ids give way (sealed wins, then lower hex); a sealed id
+    /// never changes.  `net_changed_at` drives the seal hold, `net_dirty`
+    /// the announcement to peers and bots.
+    pub net_id: String,
+    pub net_sealed: bool,
+    pub net_id_ts: i64,
+    pub net_changed_at: i64,
+    pub net_dirty: bool,
+    /// -setup "not the first hub": net_join|<hex>|<ts>, the network this hub
+    /// joins on its first link (no id of its own until then, never minted).
+    pub net_join: String,
+    pub net_join_ts: i64,
+    /// hubkey|<fp>|<uuid>|<ts>
+    pub known_hubs: Vec<KnownHub>,
+    pub known_restamp_at: i64,
+    /// netid.rs module state (C file statics)
+    pub net_bot_dirty: bool,
+    pub net_known_changed: bool,
+    pub net_agree_since: i64,
     pub hub_uuid: String,
     /// `realpath(argv[0])` — the binary an upgrade replaces, and the one
     /// `<exe>.prev` sits beside.  Empty when it could not be resolved, which
@@ -1757,6 +1832,10 @@ pub struct HubState {
     /// hub_ip_blocks_tick's 2-second throttle (C function-static `last`).
     pub last_block_tick: i64,
 
+    /// hs|maxperhost: bots of one origin per IRC server (0 = off).
+    pub maxperhost_setting: i32,
+    /// its stamp; 0 = unset (computed, written after MPH_SETTLE).
+    pub maxperhost_ts: i64,
     /// Days threshold for the tombstone purge (0 = disabled).
     pub purge_days_setting: i32,
     /// hs|autopurge stamp (LWW across hubs).
@@ -1900,6 +1979,18 @@ impl HubState {
             listen_port: 0,
             public_ip: String::new(),
             public_ip_at: 0,
+            net_id: String::new(),
+            net_sealed: false,
+            net_id_ts: 0,
+            net_changed_at: 0,
+            net_dirty: false,
+            net_join: String::new(),
+            net_join_ts: 0,
+            known_hubs: Vec::new(),
+            known_restamp_at: 0,
+            net_bot_dirty: false,
+            net_known_changed: false,
+            net_agree_since: 0,
             hub_uuid: String::new(),
             executable_path: String::new(),
             hub_friendly_name: String::new(),
@@ -1966,6 +2057,8 @@ impl HubState {
             startup_logged: 0,
             startup_unlogged: 0,
             last_block_tick: 0,
+            maxperhost_setting: 0,
+            maxperhost_ts: 0,
             purge_days_setting: 0,
             purge_days_ts: 0,
             uhist: Vec::new(),
@@ -2160,7 +2253,7 @@ impl HubState {
 
     /// The name a uuid goes by and what it is ("bot", "hub", "admin",
     /// "oper"): hub_logic.c who_name().
-    fn who_name(&self, kind: char, uuid: &str) -> (&'static str, Option<&str>) {
+    pub(crate) fn who_name(&self, kind: char, uuid: &str) -> (&'static str, Option<&str>) {
         if kind == '\0' || kind == 'b' {
             if let Some(n) = self.bot_entry(uuid, "n") {
                 return ("bot", Some(n));

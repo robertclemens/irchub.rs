@@ -225,10 +225,15 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
         // Phase 4: a report with no counter (a p2 reconcile, which does not
         // carry it this release) must not wipe one the legacy gossip learned.
         let keep_ord = e.link_ord;
+        let keep_src = e.src.clone();
         let hub = incoming.hub_uuid.clone();
         state.roster[i] = incoming;
         if state.roster[i].link_ord == 0 && keep_ord > 0 {
             state.roster[i].link_ord = keep_ord;
+        }
+        // 2.5.5: a legacy row has no IRC source; it keeps the one p2 brought
+        if !state.roster[i].src_set {
+            state.roster[i].src = keep_src;
         }
         state.roster[i].p2_stamp = p2_next_stamp(state);
         crate::presence2::roster_touched(state, &hub);
@@ -356,6 +361,395 @@ pub fn p2_reconcile(state: &mut HubState, rec: &crate::presence2::P2Rec) -> usiz
     n
 }
 
+// ---------- presence v2 detail (G1): items <-> the view ----------
+//
+// Item bodies: fields joined by '|', each cleaned like a legacy roster field,
+// "-" for empty.  h name|started|version|variant|cron|key · l name|online|pos ·
+// b nick|version|server|started|variant|link_since|ip|cron|link_ord ·
+// i net|entry|link|network · j chans
+
+fn p2_body_add(body: &mut String, field: &str) {
+    let clean = roster_clean(field, crate::presence2::P2_BODY_MAX + 1);
+    let add = if clean.is_empty() {
+        "-"
+    } else {
+        clean.as_str()
+    };
+    let sep = usize::from(!body.is_empty());
+    if body.len() + sep + add.len() <= crate::presence2::P2_BODY_MAX {
+        if sep == 1 {
+            body.push('|');
+        }
+        body.push_str(add);
+    }
+}
+
+/// Our own items, from the same live state `roster_round` reads (C
+/// hub_roster_p2_own).
+pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
+    let mut body = String::new();
+    p2_body_add(&mut body, &state.hub_friendly_name);
+    p2_body_add(&mut body, &state.hub_started.to_string());
+    p2_body_add(&mut body, HUB_VERSION);
+    p2_body_add(&mut body, HUB_UPDATE_VARIANT);
+    p2_body_add(&mut body, &crate::update::cron_status());
+    // our key: bot move to a hub no peer of the bot's hub
+    let kh: String = state
+        .hub_ed25519_pub
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    p2_body_add(&mut body, &kh);
+    if out.set(b'h', &state.hub_uuid, &body).is_none() {
+        return false;
+    }
+    for (p, peer) in state.peers.iter().enumerate() {
+        if peer.uuid.is_empty() {
+            continue;
+        }
+        let mut body = String::new();
+        p2_body_add(
+            &mut body,
+            if peer.friendly_name.is_empty() {
+                &peer.ip
+            } else {
+                &peer.friendly_name
+            },
+        );
+        p2_body_add(
+            &mut body,
+            if peer_is_linked(state, peer) {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        p2_body_add(&mut body, &p.to_string());
+        let _ = out.set(b'l', &peer.uuid, &body); // a uuid no id passes: not carried
+    }
+    for ci in state.bot_clients() {
+        let c = &state.clients[ci];
+        if c.retiring || c.superseded {
+            continue;
+        }
+        let nick = bot_nick_from_config(state, &c.id);
+        let mut body = String::new();
+        p2_body_add(&mut body, &nick);
+        p2_body_add(&mut body, &c.bot_version);
+        p2_body_add(&mut body, &c.bot_server);
+        p2_body_add(&mut body, &c.bot_started.to_string());
+        p2_body_add(&mut body, &c.bot_variant);
+        p2_body_add(&mut body, &c.connected_at.to_string());
+        p2_body_add(&mut body, &c.ip);
+        p2_body_add(&mut body, &c.bot_cron);
+        p2_body_add(&mut body, &c.bot_link_ord.to_string());
+        p2_body_add(&mut body, &c.bot_irc_src); // 2.5.5: maxperhost source
+        if out.set(b'b', &c.id, &body).is_none() {
+            continue;
+        }
+        if !c.bot_irc_link.is_empty() {
+            let mut body = String::new();
+            p2_body_add(&mut body, crate::pool_rec::POOL_DEFAULT_NET);
+            p2_body_add(&mut body, &c.bot_irc_entry);
+            p2_body_add(&mut body, &c.bot_irc_link);
+            p2_body_add(&mut body, &c.bot_irc_network);
+            let _ = out.set(b'i', &c.id, &body);
+        }
+        if !c.bot_chan_state.is_empty() {
+            let mut body = String::new();
+            p2_body_add(&mut body, &c.bot_chan_state);
+            let _ = out.set(b'j', &c.id, &body);
+        }
+    }
+    true
+}
+
+/// A body's fields, "-" read as empty (at most P2_BODY_FIELDS_MAX).
+fn p2_body_fields(body: &str) -> Vec<&str> {
+    body.split('|')
+        .take(crate::presence2::P2_BODY_FIELDS_MAX)
+        .map(|f| if f == "-" { "" } else { f })
+        .collect()
+}
+
+/// bot move's target key from its own h item (G1, 64 hex) while its detail
+/// is current.  Not trusted on its own: `bot_hl_has` matches it to the
+/// fingerprint the bot pinned, and the bot dials only a full key it pinned
+/// itself.  C `move_hub_key` (its p2 half).
+pub fn p2_hub_key(state: &HubState, uuid: &str) -> Option<[u8; 32]> {
+    if uuid.is_empty() {
+        return None;
+    }
+    let it = crate::presence2::detail_items(state, uuid)?.get(b'h', uuid)?;
+    let f = p2_body_fields(&it.body);
+    let h = f.get(5)?;
+    if h.len() != 64 || !h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+/// A decimal >= 0, or -1.
+fn p2_body_ll(s: &str) -> i64 {
+    if s.is_empty() || s.len() > 19 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return -1;
+    }
+    s.parse::<u64>()
+        .ok()
+        .filter(|v| *v <= i64::MAX as u64)
+        .map_or(-1, |v| v as i64)
+}
+
+/// The h fields of a hub: what a legacy h| v| c| header set.
+struct P2Hdr {
+    name: String,
+    version: String,
+    variant: String,
+    cron: String,
+    started: i64,
+}
+
+fn p2_hdr_parse(body: &str) -> Option<P2Hdr> {
+    let f = p2_body_fields(body);
+    if f.len() < 5 {
+        return None;
+    }
+    Some(P2Hdr {
+        name: roster_clean(f[0], 64),
+        started: p2_body_ll(f[1]),
+        version: roster_clean(f[2], ROSTER_VERSION_MAX + 1),
+        variant: roster_clean(f[3], ROSTER_VARIANT_MAX + 1),
+        cron: roster_clean(f[4], CRON_STATUS_MAX + 1),
+    })
+}
+
+/// A configured peer's remote_* from its header, as the legacy h| / v| did.
+fn p2_peer_remote_note(state: &mut HubState, uuid: &str, h: &P2Hdr) {
+    let sane_start = h.started > 0 && h.started <= now();
+    let Some(pc) = state
+        .peers
+        .iter_mut()
+        .find(|p| !p.uuid.is_empty() && p.uuid == uuid)
+    else {
+        return;
+    };
+    let mut dirty = false;
+    if sane_start && pc.remote_started != h.started {
+        pc.remote_started = h.started;
+        dirty = true;
+    }
+    if pc.remote_version != h.version {
+        pc.remote_version = h.version.clone();
+        dirty = true;
+    }
+    if pc.remote_variant != h.variant {
+        pc.remote_variant = h.variant.clone();
+        dirty = true;
+    }
+    if dirty {
+        state.tree_dirty = true;
+    }
+}
+
+/// A direct peer's own h item, read when it arrives: its version gates the
+/// held sync, and the same refusals as its legacy header apply (C
+/// hub_roster_p2_peer_header; false: refused).
+pub fn p2_peer_header(state: &mut HubState, from: usize, body: &str) -> bool {
+    let Some(h) = p2_hdr_parse(body) else {
+        return true;
+    };
+    let uuid = upgrade::peer_uuid_of(state, from);
+    if uuid.is_empty() {
+        return true;
+    }
+    p2_peer_remote_note(state, &uuid, &h);
+    let ip = state.clients[from].ip.clone();
+    let name = &h.name;
+    let ver = &h.version;
+    if !ver.is_empty()
+        && crate::update::version_cmp(ver, MESH_MIN_VERSION) == std::cmp::Ordering::Less
+    {
+        crate::hlog_warning!(
+            "[MESH] Peer {name} ({ip}) runs {ver}: link refused; upgrade it by hand to {MESH_MIN_VERSION}\n"
+        );
+        state.clients[from].refused = true;
+        return false;
+    }
+    if !ver.is_empty() && !state.clients[from].link_offered {
+        crate::hlog_warning!(
+            "[MESH] Peer {name} ({ip}) runs {ver} but never offered the sequenced link framing (a frame stripped on the way?): link dropped\n"
+        );
+        state.clients[from].refused = true;
+        return false;
+    }
+    true
+}
+
+/// Presence v2 detail (C hub_roster_p2_detail): origin `rec` is current, so
+/// its items write the view the legacy round wrote (mesh map header and
+/// links, its bots' rows); the record still decides which bots it has
+/// (`p2_reconcile`).
+pub fn p2_detail(
+    state: &mut HubState,
+    rec: &crate::presence2::P2Rec,
+    items: &crate::presence2::P2Items,
+) {
+    if !state.hub_uuid.is_empty() && rec.origin == state.hub_uuid {
+        return;
+    }
+    let now_ts = now();
+    let mh = mesh_hub_get(state, &rec.origin);
+    if let Some(h) = items
+        .get(b'h', &rec.origin)
+        .and_then(|it| p2_hdr_parse(&it.body))
+    {
+        let sane_start = h.started > 0 && h.started <= now_ts;
+        if let Some(mi) = mh {
+            let m = &mut state.mesh_hubs[mi];
+            if m.name != h.name
+                || m.version != h.version
+                || m.variant != h.variant
+                || m.cron != h.cron
+                || (sane_start && m.started != h.started)
+            {
+                state.tree_dirty = true;
+            }
+            m.name = h.name.clone();
+            m.version = h.version.clone();
+            m.variant = h.variant.clone();
+            m.cron = h.cron.clone();
+            if sane_start {
+                m.started = h.started;
+            }
+            m.reported_at = now_ts;
+        }
+        p2_peer_remote_note(state, &rec.origin, &h);
+        upgrade::note_presence(state, &rec.origin, &h.version, "");
+    }
+    // Its peer links, in its configuration order (the l position field).
+    let mut order: Vec<(i64, usize)> = Vec::new();
+    for (i, it) in items.v.iter().enumerate() {
+        if it.op != b'l' || order.len() >= crate::presence2::P2_MAX_ITEMS {
+            continue;
+        }
+        let f = p2_body_fields(&it.body);
+        if f.len() < 3 {
+            continue;
+        }
+        let pos = p2_body_ll(f[2]);
+        if pos < 0 || pos > i64::from(i32::MAX) {
+            continue;
+        }
+        order.push((pos, i));
+    }
+    if let Some(mi) = mh.filter(|_| !order.is_empty()) {
+        order.sort();
+        let mut links: Vec<MeshLink> = Vec::new();
+        for &(_, i) in order.iter().take(MAX_PEERS) {
+            let it = &items.v[i];
+            let f = p2_body_fields(&it.body);
+            links.push(MeshLink {
+                uuid: roster_clean(&it.id, 64),
+                name: roster_clean(f[0], 64),
+                online: f[1] == "1",
+            });
+        }
+        let m = &mut state.mesh_hubs[mi];
+        if !m.have_links || m.links != links {
+            state.tree_dirty = true;
+        }
+        m.links = links;
+        m.have_links = true;
+        m.links_at = now_ts;
+    }
+    // Its bots: fields only, for the bots its record lists.
+    for b in &rec.bots {
+        let Some(bi) = items.get(b'b', &b.id) else {
+            continue;
+        };
+        let f = p2_body_fields(&bi.body);
+        if f.len() < 9 {
+            continue;
+        }
+        let started = p2_body_ll(f[3]);
+        let since = p2_body_ll(f[5]);
+        let ord = p2_body_ll(f[8]);
+        let mut e = BotRoster {
+            hub_uuid: rec.origin.clone(),
+            hub_name: match mh.map(|i| &state.mesh_hubs[i].name) {
+                Some(n) if !n.is_empty() => n.clone(),
+                _ => rec.origin.clone(),
+            },
+            bot_uuid: b.id.clone(),
+            nick: roster_clean(f[0], MAX_NICK),
+            version: roster_clean(f[1], ROSTER_VERSION_MAX + 1),
+            server: roster_clean(f[2], ROSTER_SERVER_MAX + 1),
+            connected_at: if started > 0 && started <= now_ts {
+                started
+            } else {
+                0
+            },
+            variant: roster_clean(f[4], ROSTER_VARIANT_MAX + 1),
+            link_since: if since > 0 && since <= now_ts {
+                since
+            } else {
+                0
+            },
+            ip: if !f[6].is_empty()
+                && f[6].len() <= ROSTER_IP_MAX
+                && f[6]
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() || c == b':' || c == b'.')
+            {
+                f[6].to_string()
+            } else {
+                String::new()
+            },
+            cron: roster_clean(f[7], CRON_STATUS_MAX + 1),
+            link_ord: if ord > 0 { ord as u64 } else { 0 },
+            // 10th field (2.5.5): the bot's IRC vhost, a literal or nothing
+            src: match f.get(9) {
+                Some(v) if !v.is_empty() => {
+                    crate::addr::ip_canon(v).map(|x| x.1).unwrap_or_default()
+                }
+                _ => String::new(),
+            },
+            src_set: f.len() >= 10,
+            reported_at: now_ts,
+            round: mh.map_or(0, |i| state.mesh_hubs[i].round),
+            ..Default::default()
+        };
+        if let Some(ii) = items.get(b'i', &b.id) {
+            let g = p2_body_fields(&ii.body);
+            use crate::pool_rec::{POOL_NET_NAME_MAX, POOL_UUID_LEN};
+            if g.len() >= 4
+                && crate::pool::link_word_ok(g[2])
+                && (g[1].is_empty() || g[1].len() == POOL_UUID_LEN)
+            {
+                e.irc_entry = roster_clean(g[1], POOL_UUID_LEN + 1);
+                e.irc_link = trunc_string(g[2], 12);
+                if !g[3].is_empty()
+                    && g[3].len() <= POOL_NET_NAME_MAX
+                    && crate::pool_rec::net_name_ok(g[3])
+                {
+                    e.irc_network = g[3].to_string();
+                }
+            }
+        }
+        if let Some(ji) = items.get(b'j', &b.id)
+            && ji.body.len() < CHAN_STATE_MAX
+            && crate::pool::chan_state_ok(&ji.body)
+        {
+            e.chan_state = ji.body.clone();
+        }
+        roster_upsert(state, e);
+    }
+}
+
 /// process_bot_presence(): this bot just told us what it is running.  Per
 /// connection and volatile.
 pub fn process_bot_presence(state: &mut HubState, ci: usize, payload: &str) {
@@ -439,7 +833,7 @@ pub fn process_bot_presence(state: &mut HubState, ci: usize, payload: &str) {
         || c.bot_link_ord != link_ord;
     c.bot_version = version.clone();
     c.bot_server = server.clone();
-    if held {
+    if held && state.clients[ci].hl_checked {
         crate::client::cfg_hold_release(state, ci);
     }
     let c = &mut state.clients[ci];
@@ -757,8 +1151,26 @@ fn roster_round(state: &HubState, round: i64, total: Option<usize>) -> Option<Ve
 
 /// Gossip the bots connected to THIS hub out to the peers, as one round: the
 /// receivers drop this hub's bots the round no longer lists (see roster_round_done).
+/// Test builds only: IRCHUB_TEST_LEGACY_ROSTER=off sends no legacy round, so
+/// a suite run proves presence v2 carries everything on its own (G1).
+fn roster_legacy_off() -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var("IRCHUB_TEST_LEGACY_ROSTER").is_ok_and(|v| v == "off")
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        false
+    }
+}
+
 fn gossip_bot_roster(state: &mut HubState) {
     if state.peers.is_empty() {
+        return;
+    }
+    if roster_legacy_off() {
+        state.last_presence_gossip = now();
+        state.presence_event_due = false;
         return;
     }
     let now_ts = now();
@@ -788,7 +1200,7 @@ pub fn roster_send_to_peer(state: &mut HubState, ci: usize) {
     let Some(c) = state.clients.get(ci) else {
         return;
     };
-    if c.typ != ClientType::Hub || !c.authenticated {
+    if c.typ != ClientType::Hub || !c.authenticated || roster_legacy_off() {
         return;
     }
     let round = (now() * 1000).max(state.roster_gen + 1);
@@ -904,6 +1316,10 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
         _ => None,
     };
     let first_chunk = matches!(g, Some((_, 0, _, _)));
+    // G1: an origin whose v2 detail is current writes the view from its items
+    // (`p2_detail`); its legacy round is still relayed for 2.5.4 hubs and
+    // still refuses a direct peer below the floor, but writes nothing.
+    let v2 = crate::presence2::detail_current(state, &origin);
     let mut links_reset = false;
     // The link list this frame replaces: re-rendering every bot's tree is
     // only worth it when the list really changed, not on every gossip round.
@@ -933,7 +1349,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             // The header doubles as the remote hub's uptime and version
             // beacon.  Clamp rather than trust: a peer's clock skew would
             // render as a negative uptime.
-            if let Some(mi) = mh
+            if let Some(mi) = mh.filter(|_| !v2)
                 && state.mesh_hubs[mi].uuid == hub_uuid
             {
                 let h = &mut state.mesh_hubs[mi];
@@ -953,7 +1369,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             if let Some(p) = state
                 .peers
                 .iter_mut()
-                .find(|p| !p.uuid.is_empty() && p.uuid == hub_uuid)
+                .find(|p| !v2 && !p.uuid.is_empty() && p.uuid == hub_uuid)
             {
                 let mut dirty = false;
                 if sane_start && p.remote_started != started {
@@ -1020,7 +1436,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
         if let Some(body) = line.strip_prefix("i|") {
             // Server pool: a bot's IRC link, right after its b| row (upserted
             // above).
-            if hub_uuid.is_empty() || hub_uuid == "-" {
+            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
                 continue;
             }
             use crate::admin::wire_field;
@@ -1051,7 +1467,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
         }
         if let Some(body) = line.strip_prefix("j|") {
             // bot show's channels line, right after its b| row
-            if hub_uuid.is_empty() || hub_uuid == "-" {
+            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
                 continue;
             }
             use crate::admin::wire_field;
@@ -1075,6 +1491,9 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
         }
         if let Some(v) = line.strip_prefix("c|") {
             // The production crontab line of the hub whose h| header opened it.
+            if v2 {
+                continue;
+            }
             let hc = roster_clean(v, CRON_STATUS_MAX + 1);
             if let Some(m) = state.mesh_hubs.iter_mut().find(|m| m.uuid == hub_uuid)
                 && m.cron != hc
@@ -1086,7 +1505,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
         }
         if let Some(v) = line.strip_prefix("v|") {
             // The code base of the hub whose h| header this frame opened with.
-            if hub_uuid.is_empty() || hub_uuid == "-" {
+            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
                 continue;
             }
             let hv = roster_clean(v, ROSTER_VARIANT_MAX + 1);
@@ -1112,7 +1531,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             // The origin's peer links, first chunk of a round only: the list
             // replaces what we had, so a link it dropped disappears.
             let Some(mi) = mh else { continue };
-            if !first_chunk || state.mesh_hubs[mi].uuid != hub_uuid {
+            if v2 || !first_chunk || state.mesh_hubs[mi].uuid != hub_uuid {
                 continue;
             }
             let h = &mut state.mesh_hubs[mi];
@@ -1138,7 +1557,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             });
             continue;
         }
-        let Some(body) = line.strip_prefix("b|") else {
+        let Some(body) = line.strip_prefix("b|").filter(|_| !v2) else {
             continue;
         };
         // A row before its header has no hub to hang off — ignore it rather
@@ -1237,10 +1656,13 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             irc_link: String::new(),
             irc_network: String::new(),
             chan_state: String::new(),
+            // legacy row: no IRC source (roster_upsert keeps the p2 one)
+            src: String::new(),
+            src_set: false,
         };
         roster_upsert(state, e);
     }
-    if let (Some((_, chunk, _, true)), Some(mi)) = (g, mh) {
+    if let (Some((_, chunk, _, true)), Some(mi), false) = (g, mh, v2) {
         roster_round_done(state, mi, chunk);
     }
 
@@ -1647,8 +2069,7 @@ fn build_tree_delta(oldt: &str, newt: &str, fnv: u64) -> Option<String> {
 /// I5), so a bot holding anything else pulls a full config.  Each part is
 /// left out when there is nothing to vouch for: not a bot, a frame of that
 /// kind still queued (pings jump the queue), or the bot not current; "" when
-/// both are.  2.5.3 bots read t| alone and ignore anything
-/// more, so they never get c|.  As C `hub_bot_ping_payload`.
+/// both are.  As C `hub_bot_ping_payload`.
 pub fn bot_ping_payload(state: &HubState, ci: usize) -> String {
     let c = &state.clients[ci];
     if c.typ != ClientType::Bot || !c.authenticated || c.superseded {

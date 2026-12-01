@@ -2621,7 +2621,25 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     }
     card(out, L, "version", &sb.p, RL_NORMAL);
     sb.reset();
+    // the 88-character key on one unbroken line, as the self card (D10)
+    if let Some(k) = r.rvs("key") {
+        card(out, L, "public key", k, RL_NORMAL);
+    }
     card(out, L, "key", r.rvs("fp").unwrap_or(b"(no key)"), RL_NORMAL);
+    if let Some(nid) = r.rvs("net_id") {
+        let sealed = r.rvs("net_state") == Some(b"sealed".as_slice());
+        let st: &[u8] = if sealed { b"sealed" } else { b"provisional" };
+        let v = cat(&[nid, b" ", glyph(ctx, G_DOT), b" ", st]);
+        card(out, L, "network id", &snp(512, v), RL_NORMAL);
+    } else {
+        card(
+            out,
+            L,
+            "network id",
+            b"not reported (it reports one on its link)",
+            RL_DIM,
+        );
+    }
     let since = r.rvi("since", 0);
     if r.rvb("up") {
         let a = when(since, ctx.now);
@@ -2694,6 +2712,9 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         "fp",
         "bots_list",
         "gossip",
+        "key",
+        "net_id",
+        "net_state",
     ];
     unknown_keys(ctx, out, r, KNOWN, L);
 }
@@ -2778,6 +2799,25 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
     );
     let v = cat(&[b"ssh-ed25519 ", h.rvs("ssh_fp").unwrap_or(b"?")]);
     card(out, L, "ssh host key", &snp(512, v), RL_NORMAL);
+    if let Some(nid) = h.rvs("net_id") {
+        // 2.5.5: sealed never changes; provisional waits on every hub
+        let sealed = h.rvs("net_state") == Some(b"sealed".as_slice());
+        let st: &[u8] = if sealed {
+            b"sealed"
+        } else {
+            b"provisional (seals once every linked hub agrees)"
+        };
+        let v = cat(&[nid, b" ", dot, b" ", st]);
+        card(out, L, "network id", &snp(512, v), RL_NORMAL);
+    } else {
+        card(
+            out,
+            L,
+            "network id",
+            b"none yet (set when the first bot or hub links)",
+            RL_DIM,
+        );
+    }
     // direct links (with the total only when some are down), then the mesh
     let (pu, pt) = (h.rvi("peers_up", 0), h.rvi("peers", 0));
     let mut v = if pu == pt {
@@ -2808,6 +2848,13 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         b" on the network",
     ]);
     card(out, L, "bots", &v, RL_NORMAL);
+    if h.rvi("bots_held", 0) > 0 {
+        let v = cat(&[
+            &num(h.rvi("bots_held", 0)),
+            b" here dial a hub this network does not know: config held",
+        ]);
+        card(out, L, "held", &v, RL_NORMAL);
+    }
     let ap = h.rvi("autopurge", 0);
     let v = if ap > 0 {
         cat(&[b"tombstones older than ", &num(ap), b" days, daily"])
@@ -2852,6 +2899,9 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         "key",
         "fp",
         "ssh_fp",
+        "net_id",
+        "net_state",
+        "bots_held",
         "peers_up",
         "peers",
         "hubs_up",
@@ -3505,7 +3555,12 @@ fn opname(op: u64) -> Option<&'static str> {
         0x9C => "CMD_ADMIN_BOT_MOVE",
         0x9D => "CMD_BOT_MOVE_REQ",
         0x9E => "CMD_BOT_MOVE_ANS",
+        0xA0 => "CMD_PEER_NETID",
+        0xA1 => "CMD_NET_ID",
+        0xA2 => "CMD_NET_HELD",
         0x9F => "CMD_ADMIN_ACL_UNBLOCK",
+        0xA3 => "CMD_ADMIN_NETWORK",
+        0xA4 => "CMD_BOT_IRC_SRC",
         _ => return None,
     })
 }
@@ -3740,6 +3795,7 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let sy = rep.r.iter().rfind(|x| x.is("sync"));
     let ld = rep.r.iter().rfind(|x| x.is("load"));
     let p2 = rep.r.iter().rfind(|x| x.is("p2"));
+    let p2d = rep.r.iter().rfind(|x| x.is("p2d"));
     let tr = rep.r.iter().rfind(|x| x.is("tree"));
     let pl = rep.r.iter().rfind(|x| x.is("pool"));
     let el = rep.r.iter().rfind(|x| x.is("elect"));
@@ -3747,12 +3803,7 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         let mut secs: Vec<SSec> = Vec::new();
         if let Some(cfg) = cfg {
             let mut s = SSec::new(b"Config pushes to bots");
-            let full = if cfg.rv("full").is_some() {
-                cfg.rvu("full")
-            } else {
-                cfg.rvu("sent")
-            };
-            s.count("full", full);
+            s.count("full", cfg.rvu("full"));
             s.count("delta", cfg.rvu("delta"));
             s.count("skipped", cfg.rvu("same"));
             s.count("lost", cfg.rvu("lost"));
@@ -3803,6 +3854,22 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             s.count("drops", p2.rvu("drops"));
             secs.push(s);
         }
+        if let Some(d) = p2d {
+            let mut s = SSec::new(b"Presence v2 detail");
+            s.count("items", d.rvu("items"));
+            s.count("applied", d.rvu("applied"));
+            s.count("relays", d.rvu("relays"));
+            s.count("snapshots", d.rvu("snaps"));
+            s.count("complete", d.rvu("complete"));
+            s.count("pulls", d.rvu("pulls"));
+            s.count("digests", d.rvu("digests"));
+            s.count("keys", d.rvu("keys"));
+            s.count("heals", d.rvu("heals"));
+            s.count("stale", d.rvu("stale"));
+            s.count("bad", d.rvu("bad"));
+            s.count("storms", d.rvu("storms"));
+            secs.push(s);
+        }
         if let Some(pl) = pl {
             let mut s = SSec::new(b"Server pool");
             s.count("servers", pl.rvu("servers"));
@@ -3838,14 +3905,8 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     } else {
         let mut b = Sb::default();
         if let Some(cfg) = cfg {
-            // A 2.5.3 hub answers sent= (all full) and no delta or pull.
             line(out, RL_HEAD, &[b" Config pushes to bots"]);
-            let full = if cfg.rv("full").is_some() {
-                cfg.rvu("full")
-            } else {
-                cfg.rvu("sent")
-            };
-            count_kv(&mut b, "  full", full, 0);
+            count_kv(&mut b, "  full", cfg.rvu("full"), 0);
             count_kv(&mut b, "delta", cfg.rvu("delta"), 24);
             count_kv(&mut b, "skipped (unchanged)", cfg.rvu("same"), 40);
             count_kv(&mut b, "lost", cfg.rvu("lost"), 72);
@@ -3903,6 +3964,24 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             count_kv(&mut b, "jumps", p2.rvu("jumps"), 40);
             count_kv(&mut b, "bad", p2.rvu("bad"), 60);
             count_kv(&mut b, "drops", p2.rvu("drops"), 80);
+            b.emit(out, RL_NORMAL);
+        }
+        if let Some(d) = p2d {
+            line(out, RL_HEAD, &[b" Presence v2 detail"]);
+            count_kv(&mut b, "  items", d.rvu("items"), 0);
+            count_kv(&mut b, "applied", d.rvu("applied"), 24);
+            count_kv(&mut b, "relays", d.rvu("relays"), 40);
+            count_kv(&mut b, "snapshots", d.rvu("snaps"), 60);
+            count_kv(&mut b, "complete", d.rvu("complete"), 80);
+            b.emit(out, RL_NORMAL);
+            count_kv(&mut b, "  pulls", d.rvu("pulls"), 0);
+            count_kv(&mut b, "digests", d.rvu("digests"), 24);
+            count_kv(&mut b, "keys", d.rvu("keys"), 40);
+            count_kv(&mut b, "heals", d.rvu("heals"), 60);
+            count_kv(&mut b, "stale", d.rvu("stale"), 80);
+            b.emit(out, RL_NORMAL);
+            count_kv(&mut b, "  bad", d.rvu("bad"), 0);
+            count_kv(&mut b, "storms", d.rvu("storms"), 24);
             b.emit(out, RL_NORMAL);
         }
         if let Some(pl) = pl {
@@ -6181,8 +6260,10 @@ fn pool_state_text(c: &Crec) -> Vec<u8> {
 fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
     let (count, usable, idle) = (r.rvi("count", 0), r.rvi("usable", 0), r.rvi("idle", 0));
+    let mph = r.rvi("maxperhost", 0);
+    let mphs = if mph != 0 { num(mph) } else { b"off".to_vec() };
     let right = snp(
-        160,
+        200,
         cat(&[
             &num(count),
             b" server",
@@ -6192,6 +6273,10 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             b" ",
             &num(usable),
             b" usable ",
+            glyph(ctx, G_DOT),
+            b" maxperhost ",
+            &mphs,
+            b" ",
             glyph(ctx, G_DOT),
             b" network ",
             if r.rvs("name").is_some() {
@@ -6212,12 +6297,13 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         return;
     }
     rows.sort_by(pool_row_cmp);
-    const COLS: [Col; 8] = [
+    const COLS: [Col; 9] = [
         col("HOST", b'L', 1),
         col("PORT", b'R', 1),
+        col("NETWORK", b'L', 1),
         col("STATE", b'L', 1),
         col("BOTS", b'R', 1),
-        col("FIRST", b'R', 1),
+        col("ASSIGNED", b'R', 1),
         col("WEIGHT", b'R', 2),
         col("MAX", b'R', 2),
         col("ADDED", b'L', 2),
@@ -6233,6 +6319,10 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             num(up)
         };
         let first = num(c.rvi("assigned", 0));
+        let netn: &[u8] = match c.rv("network") {
+            Some(v) if !v.is_empty() => v,
+            _ => glyph(ctx, G_DASH),
+        };
         let wt = num(c.rvi("weight", 1));
         let mx = if c.rvi("max", 0) != 0 {
             num(c.rvi("max", 0))
@@ -6241,13 +6331,15 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         };
         let when_s = when_ago(ctx, c.rvi("ts", 0), 64);
         let bad = c.rv("state").is_some_and(|x| x != b"ok");
+        let over = c.rvi("max", 0) > 0 && c.rvi("assigned", 0) > c.rvi("max", 0);
         t.row(
             ctx,
-            if bad { RL_WARN } else { RL_NORMAL },
+            if bad || over { RL_WARN } else { RL_NORMAL },
             None,
             &[
                 c.rv("host"),
                 Some(&port),
+                Some(netn),
                 Some(&st),
                 Some(&bots),
                 Some(&first),
@@ -6263,6 +6355,63 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             ctx,
             out,
             b"no usable server: bots that disconnect cannot reconnect",
+        );
+    }
+    // the caps (plan §12)
+    if r.rvi("over", 0) > 0 {
+        let w = snp(
+            160,
+            cat(&[
+                b"over capacity: ",
+                &num(r.rvi("orderbots", 0)),
+                b" bots, room for ",
+                &num(r.rvi("room", 0)),
+                b" (",
+                &num(r.rvi("over", 0)),
+                b" past a server's max)",
+            ]),
+        );
+        warn(ctx, out, &w);
+    }
+    for h in rep.r.iter().filter(|c| c.is("host")) {
+        let origin = h.rv("origin").unwrap_or(b"?");
+        let (hb, hs, hu) = (h.rvi("bots", 0), h.rvi("servers", 0), h.rvi("unplaced", 0));
+        let w = if hu != 0 {
+            snp(
+                400,
+                cat(&[
+                    b"host ",
+                    origin,
+                    b": ",
+                    &num(hu),
+                    b" of ",
+                    &num(hb),
+                    b" bots unplaced (maxperhost ",
+                    &num(mph),
+                    b" on every server)",
+                ]),
+            )
+        } else {
+            snp(
+                400,
+                cat(&[
+                    b"host ",
+                    origin,
+                    b": ",
+                    &num(hb),
+                    b" bots, ",
+                    &num(hs),
+                    b" server",
+                    pl(hs),
+                ]),
+            )
+        };
+        warn(ctx, out, &w);
+    }
+    if r.rvi("unplaced", 0) > 0 {
+        hint(
+            out,
+            b"server add <host[:port]>   or   server network set maxperhost=<n>",
         );
     }
     if idle > 0 {
@@ -6281,8 +6430,13 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
 
 fn render_pool_net(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
-    title(ctx, out, b"Network", Some(r.rv("net").unwrap_or(b"main")));
-    const L: i32 = 9;
+    title(
+        ctx,
+        out,
+        b"IRC network",
+        Some(r.rv("net").unwrap_or(b"main")),
+    );
+    const L: i32 = 10;
     let ircup = r.rvi("ircup", 0);
     let onpool = r.rvi("onpool", 0);
     let nm: Vec<u8> = if r.rvs("name").is_some() {
@@ -6331,6 +6485,26 @@ fn render_pool_net(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b"off".to_vec()
     };
     card_line(out, L, b"pace", Some(&v), RL_NORMAL);
+    let mph = r.rvi("maxperhost", 0);
+    let v = if mph != 0 {
+        snp(
+            96,
+            cat(&[
+                &num(mph),
+                b" bot",
+                pl(mph),
+                b" of one host per server",
+                if r.rvb("mph_set") {
+                    b""
+                } else {
+                    b" (not set yet: what places every bot)"
+                },
+            ]),
+        )
+    } else {
+        b"off".to_vec()
+    };
+    card_line(out, L, b"maxperhost", Some(&v), RL_NORMAL);
     let (usable, idle) = (r.rvi("usable", 0), r.rvi("idle", 0));
     let v = snp(96, cat(&[&num(usable), b" usable"]));
     card_line(
@@ -6393,9 +6567,13 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     ];
     let mut t = Tbl::new(&COLS, -1, 1, 1);
     for c in rows {
-        let first = match c.rvs("first") {
-            Some(f) => snp(300, cat(&[f, b":", &num(c.rvi("first_port", 0))])),
-            None => glyph(ctx, G_DASH).to_vec(),
+        let first = if c.rvb("unplaced") {
+            b"unplaced".to_vec()
+        } else {
+            match c.rvs("first") {
+                Some(f) => snp(300, cat(&[f, b":", &num(c.rvi("first_port", 0))])),
+                None => glyph(ctx, G_DASH).to_vec(),
+            }
         };
         let slot = if c.rvi("slots", 1) > 1 {
             snp(
@@ -6414,7 +6592,11 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         let nick: &[u8] = c.rvs("nick").unwrap_or(glyph(ctx, G_DASH));
         t.row(
             ctx,
-            if c.rvb("off") { RL_WARN } else { RL_NORMAL },
+            if c.rvb("off") || c.rvb("unplaced") {
+                RL_WARN
+            } else {
+                RL_NORMAL
+            },
             None,
             &[
                 Some(nick),
@@ -6432,17 +6614,34 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
     let st = r.rv("state").unwrap_or(b"");
     let (off, bots) = (r.rvi("off", 0), r.rvi("bots", 0));
-    let line = snp(
-        200,
-        cat(&[
-            &num(off),
-            b" of ",
-            &num(bots),
-            b" bot",
-            pl(bots),
-            b" off their first server",
-        ]),
-    );
+    let leave = r.rvi("leave", 0);
+    let line = if leave != 0 {
+        snp(
+            200,
+            cat(&[
+                &num(off),
+                b" of ",
+                &num(bots),
+                b" bot",
+                pl(bots),
+                b" off their first server (",
+                &num(leave),
+                b" unplaced: they leave IRC)",
+            ]),
+        )
+    } else {
+        snp(
+            200,
+            cat(&[
+                &num(off),
+                b" of ",
+                &num(bots),
+                b" bot",
+                pl(bots),
+                b" off their first server",
+            ]),
+        )
+    };
     if st == b"started" {
         ok(ctx, b"Rebalance started", Some(&line), out);
         effect(
@@ -6496,13 +6695,128 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     }
 }
 
+/// network show (2.5.5): this hub's network id, the known-hub set, held
+/// bots.  C `render_network_show`.
+fn render_network_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let r = &rep.res;
+    let st: &[u8] = r.rv("state").unwrap_or(b"none");
+    title(ctx, out, b"Network", Some(st));
+    const L: i32 = 10;
+    if let Some(id) = r.rvs("id") {
+        card_line(out, L, b"network id", Some(id), RL_NORMAL);
+        let when = when_ago(ctx, r.rvi("id_ts", 0), 64);
+        let v = if st == b"sealed" {
+            cat(&[b"sealed: it never changes (since ", &when, b")"])
+        } else {
+            b"provisional: it seals once every hub this one links to agrees".to_vec()
+        };
+        card_line(out, L, b"state", Some(&v), RL_NORMAL);
+    } else if let Some(j) = r.rvs("join") {
+        let when = when_ago(ctx, r.rvi("join_ts", 0), 64);
+        let v = cat(&[
+            j,
+            b": taken on the first link to one of its hubs (since ",
+            &when,
+            b")",
+        ]);
+        card_line(out, L, b"joining", Some(&v), RL_WARN);
+    } else {
+        card_line(
+            out,
+            L,
+            b"network id",
+            Some(b"none yet (set when the first bot or hub links)"),
+            RL_DIM,
+        );
+    }
+    let (peers, bots, held) = (r.rvi("peers", 0), r.rvi("bots", 0), r.rvi("held", 0));
+    // peers = the other hubs this one is configured with, bots = every bot in
+    // the network's store: the hub count includes this hub
+    let hubs = peers + 1;
+    let v = cat(&[
+        &num(hubs),
+        b" hub",
+        pl(hubs),
+        b", ",
+        &num(bots),
+        b" bot",
+        pl(bots),
+    ]);
+    card_line(out, L, b"links", Some(&v), RL_NORMAL);
+    if peers == 0 && bots == 0 && r.rvi("revoked", 0) == 0 {
+        card_line(
+            out,
+            L,
+            b"",
+            Some(b"empty: network join <netid> ... can move it"),
+            RL_DIM,
+        );
+    }
+    let v = cat(&[&num(held), b" bot", pl(held), b" held"]);
+    card_line(
+        out,
+        L,
+        b"held",
+        Some(&v),
+        if held != 0 { RL_WARN } else { RL_NORMAL },
+    );
+    if rep.r.iter().any(|x| x.typ == b"hub") {
+        const COLS: [Col; 4] = [
+            col("HUB", b'L', 1),
+            col("KEY", b'L', 1),
+            col("UUID", b'L', 2),
+            col("ANNOUNCED", b'L', 2),
+        ];
+        let mut t = Tbl::new(&COLS, -1, 1, 1);
+        for c in rep.r.iter().filter(|x| x.typ == b"hub") {
+            let nm = cat(&[
+                c.rvs("name").unwrap_or(b"?"),
+                if c.rvb("self") { b" (this hub)" } else { b"" },
+            ]);
+            let when = when_ago(ctx, c.rvi("ts", 0), 64);
+            let uuid: &[u8] = c.rvs("uuid").unwrap_or(glyph(ctx, G_DASH));
+            t.row(
+                ctx,
+                RL_NORMAL,
+                None,
+                &[Some(&nm), c.rv("fp"), Some(uuid), Some(&when)],
+            );
+        }
+        t.render(ctx, out);
+    }
+    for c in rep.r.iter().filter(|x| x.typ == b"held") {
+        let v = cat(&[
+            c.rv("who").unwrap_or(b"?"),
+            b": ",
+            c.rv("why").unwrap_or(b"?"),
+        ]);
+        warn(ctx, out, &v);
+    }
+}
+
+fn render_network_join(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let r = &rep.res;
+    let id = r.rv("id").unwrap_or(b"?");
+    let subj = cat(&[
+        &id[..id.len().min(8)],
+        b" through ",
+        r.rv("via").unwrap_or(b"?"),
+    ]);
+    ok(ctx, b"Joining network", Some(&subj), out);
+    effect(
+        ctx,
+        out,
+        b"synced config dropped; the network's arrives on the first link",
+    );
+}
+
 fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
     let code = rep.code.as_slice();
     if code == b"pool.netset" {
         ok(
             ctx,
-            b"Network set",
+            b"IRC network set",
             Some(if r.rvs("name").is_some() {
                 r.rv("name").unwrap_or(b"")
             } else {
@@ -6518,6 +6832,13 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             snp(80, cat(&[b"pace ", &num(pace), b" s"]))
         } else {
             b"pace off".to_vec()
+        };
+        effect(ctx, out, &pc);
+        let mph = r.rvi("maxperhost", 0);
+        let pc = if mph != 0 {
+            snp(80, cat(&[b"maxperhost ", &num(mph)]))
+        } else {
+            b"maxperhost off".to_vec()
         };
         effect(ctx, out, &pc);
         push_effects(ctx, r, out);
@@ -8527,6 +8848,10 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_upg_change(ctx, rep, out);
     } else if c == b"network.tree" {
         render_network_tree(ctx, rep, out);
+    } else if c == b"network.show" {
+        render_network_show(ctx, rep, out);
+    } else if c == b"network.join" {
+        render_network_join(ctx, rep, out);
     } else {
         render_generic(ctx, rep, out);
     }

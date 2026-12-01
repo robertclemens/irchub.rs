@@ -373,6 +373,12 @@ pub fn handle_bot_authentication(state: &mut HubState, ci: usize, data: &[u8]) -
         let ip = state.clients[ci].ip.clone();
         crate::ratelimit::known_ip_note(state, &ip);
         crate::client::link_offer(state, ci, None);
+        // 2.5.5: the network id goes ahead of any config; a stored hl| naming
+        // a hub this network never knew holds the bot from the start.
+        crate::netid::send_bot(state, ci);
+        if let Some(hl) = state.bot_entry(&id, "hl").map(str::to_string) {
+            crate::client::bot_foreign_check(state, ci, &hl);
+        }
 
         let seen = state.clients[ci].last_seen;
         storage::update_entry(state, &id, "seen", "", "", "", seen);

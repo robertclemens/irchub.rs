@@ -312,6 +312,7 @@ fn peer_handshake(state: &mut HubState, ci: usize, pi: usize) {
     hlog_info!("[PEER] Handshake complete with {}\n", state.clients[ci].ip);
     let peer_uuid = state.peers[pi].uuid.clone();
     irchub::client::link_offer(state, ci, Some(&peer_uuid));
+    irchub::netid::link_up(state, ci); // 2.5.5: our network id before any sync
     // presence2::link_up waits for the first frame back (peer_heard): a hub
     // that is frozen still accepts the TCP connect, and must not look linked.
     irchub::presence::roster_send_to_peer(state, ci); // our k|rollcall + bots, past the damping
@@ -502,6 +503,9 @@ fn maintenance(state: &mut HubState) {
 
     // This hub's public address: at start, then daily (never blocks).
     irchub::pubip::tick(state, t);
+
+    // 2.5.5 network id: seal, announce, known-hub set upkeep.
+    irchub::netid::tick(state, t);
 
     // Expired bans: one `del` per ban, self-throttled to BAN_SWEEP_INTERVAL.
     irchub::modes::bans_sweep(state, t);
@@ -813,18 +817,127 @@ fn setup_test_bind(ip: &str, port: i32) -> Result<(), String> {
     }
 }
 
+/// -setup "not the first hub": the network id and one hub of that network,
+/// one field per prompt, each asked again until it is valid; the hub is added
+/// through `admin::peer_add` (the console hub add's checks).  false = stdin
+/// ended (C setup_join_network).
+fn setup_join_network(state: &mut HubState) -> bool {
+    cli::note(
+        "Read these from a hub already on the network: ./irchub -id on its machine, or hub show <name> on the console of any hub of the network.",
+    );
+    let nid = loop {
+        let v = cli::ask("network id", 64).to_ascii_lowercase();
+        if cli::eof() {
+            return false;
+        }
+        if irchub::netid::valid(&v) {
+            break v;
+        }
+        cli::err("32 hex digits (the \"network id\" line of -id or hub show)");
+    };
+    cli::note("A hub of that network to link to:");
+    let canon = loop {
+        let v = cli::ask("address", 256);
+        if cli::eof() {
+            return false;
+        }
+        if let Some((_, c)) = irchub::addr::ip_canon(&v) {
+            break c;
+        }
+        cli::err("an IPv4 or IPv6 address (no host names: the hub never resolves them)");
+    };
+    let port = loop {
+        let v = cli::ask("port", 16);
+        if cli::eof() {
+            return false;
+        }
+        let (n, used) = irchub::cstr::strtoll(&v);
+        if !v.is_empty() && used == v.len() && (1..=65535).contains(&n) {
+            break n as i32;
+        }
+        cli::err("a port, 1-65535");
+    };
+    let uuid = loop {
+        let v = cli::ask("uuid", 64).to_ascii_lowercase();
+        if cli::eof() {
+            return false;
+        }
+        let ok = irchub::cstr::is_uuid(&v);
+        if ok && v != state.hub_uuid {
+            break v;
+        }
+        cli::err(if ok {
+            "that is this hub's own uuid"
+        } else {
+            "a uuid, 8-4-4-4-12 hex digits"
+        });
+    };
+    let mut name = loop {
+        let v = cli::ask("name", 64);
+        if cli::eof() {
+            return false;
+        }
+        if v.as_str() == "-" || name_valid(&v) {
+            break v.to_string();
+        }
+        cli::err("letters, digits, '.', '_' or '-' (or - for none)");
+    };
+    if name == "-" {
+        name.clear();
+    }
+    let key = loop {
+        let v = cli::ask("public key", COMBINED_KEY_B64 + 8);
+        if cli::eof() {
+            return false;
+        }
+        let raw = irchub::admin::peer_key_decode(&v);
+        let own = raw.is_some_and(|k| {
+            k[..ED25519_KEY_LEN] == state.hub_ed25519_pub
+                && k[ED25519_KEY_LEN..] == state.hub_x25519_pub
+        });
+        if raw.is_some() && !own {
+            break v.to_string();
+        }
+        cli::err(if own {
+            "that is this hub's own key"
+        } else {
+            "the 88-character public key (the \"public key\" line)"
+        });
+    };
+    if let Err(e) = irchub::admin::peer_add(state, &canon, port, &uuid, &name, &key) {
+        cli::err(&e.msg);
+        return false;
+    }
+    state.net_join = nid.clone();
+    state.net_join_ts = now();
+    cli::ok(&format!(
+        "joins network {nid} through {}",
+        if name.is_empty() { &canon } else { &name }
+    ));
+    true
+}
+
 fn run_setup(state: &mut HubState) -> i32 {
     cli::header("irchub", HUB_VERSION, "setup");
     cli::note(&format!(
         "No {HUB_CONFIG_FILE} here yet: these steps write one, encrypted with a config password."
     ));
     let (mut admin_name, mut pub_b64_keep, mut id_fp, mut sshfp);
+    let mut first_hub;
     loop {
         let mut step = 0;
         // a restart (no at the summary) begins from nothing
         state.user_records.clear();
         state.mask_records.clear();
+        state.peers.clear();
+        state.known_hubs.clear();
+        state.net_id.clear();
+        state.net_join.clear();
+        state.net_sealed = false;
+        state.net_id_ts = 0;
+        state.net_join_ts = 0;
         admin_name = String::new();
+        let mut admin_pub_b64 = String::new();
 
         step += 1;
         cli::step(step, "Listening");
@@ -986,74 +1099,106 @@ fn run_setup(state: &mut HubState) -> i32 {
         // have no password: the operator generates the admin's keypair on the
         // admin's own machine (keygen <name>) and imports only the PUBLIC key
         // here.  The hub never sees or prints a user's private key.
+        // 2.5.5: the network this hub belongs to.  The first hub of a new
+        // network seals an id now; any other hub names that id and one hub
+        // of the network, and takes the id, admins and config from it on
+        // its first link (net_join|, netid.rs).
         step += 1;
-        cli::step(step, "First admin");
+        cli::step(step, "Network");
         cli::note(
-            "The first named admin can log in to this hub's SSH console and command bots over IRC.  Admins sign in with a Curve25519 key, not a password: on the admin's own machine run ./keygen <name> (irchub/bin/keygen or ircbot/utils/keygen), keep the <ts>_<name>.private.b64 there (chmod 600) and give the <ts>_<name>.public.b64 here.",
+            "Every hub and bot of one network shares its network id; hubs of different networks never link.",
         );
-        while admin_name.is_empty() {
-            let n = cli::ask("name", 64);
-            if cli::eof() {
-                break;
-            }
-            if n.contains(' ') || n.contains('|') {
-                cli::err("a name with no spaces or '|' (e.g. admin)");
-                continue;
-            }
-            admin_name = n.to_string();
-        }
-        if admin_name.is_empty() {
-            cli::err("no admin name given: setup stopped");
+        first_hub = cli::ask_yes("Is this the first hub of a new network?", true);
+        if cli::eof() {
             return 1;
         }
-        let Some(admin_pub_b64) = setup_read_pubkey(&admin_name) else {
-            cli::err("no public key given: setup stopped");
+        if first_hub {
+            if !irchub::netid::setup_mint(state) {
+                cli::err("no random bytes for a network id");
+                return 1;
+            }
+            cli::ok(&format!("network id {} (sealed)", state.net_id));
+        } else if !setup_join_network(state) {
             return 1;
-        };
-        let Some(admin_uuid) = crypto::gen_uuid_v4() else {
-            cli::err("RNG failure");
-            return 1;
-        };
-        let t = now();
-        state.user_records.push(UserRecord {
-            uuid: admin_uuid.clone(),
-            name: admin_name.clone(),
-            pubkey_b64: admin_pub_b64.clone(),
-            has_pubkey: true,
-            typ: 'a',
-            is_active: true,
-            last_seen: 0,
-            timestamp: t,
-        });
+        }
 
-        cli::note(
-            "Usermasks the admin is known by on IRC (e.g. nick!*@*.example.com); an empty line ends the list, at least one.",
-        );
-        let mut masks_added = 0;
-        while state.mask_records.len() < MAX_HUB_USER_MASKS {
-            let mask = cli::ask(&format!("usermask {}", masks_added + 1), MAX_MASK_LEN);
-            if cli::eof() {
-                break;
-            }
-            if mask.is_empty() {
-                if masks_added == 0 {
-                    cli::err("at least one usermask");
+        if first_hub {
+            step += 1;
+            cli::step(step, "First admin");
+            cli::note(
+                "The first named admin can log in to this hub's SSH console and command bots over IRC.  Admins sign in with a Curve25519 key, not a password: on the admin's own machine run ./keygen <name> (irchub/bin/keygen or ircbot/utils/keygen), keep the <ts>_<name>.private.b64 there (chmod 600) and give the <ts>_<name>.public.b64 here.",
+            );
+            while admin_name.is_empty() {
+                let n = cli::ask("name", 64);
+                if cli::eof() {
+                    break;
+                }
+                if n.contains(' ') || n.contains('|') {
+                    cli::err("a name with no spaces or '|' (e.g. admin)");
                     continue;
                 }
-                break;
+                admin_name = n.to_string();
             }
-            if !mask.contains('!') || !mask.contains('@') {
-                cli::err("a usermask holds '!' and '@' (nick!user@host)");
-                continue;
+            if admin_name.is_empty() {
+                cli::err("no admin name given: setup stopped");
+                return 1;
             }
-            state.mask_records.push(MaskRecord {
+            let Some(apk) = setup_read_pubkey(&admin_name) else {
+                cli::err("no public key given: setup stopped");
+                return 1;
+            };
+            admin_pub_b64 = apk;
+            let Some(admin_uuid) = crypto::gen_uuid_v4() else {
+                cli::err("RNG failure");
+                return 1;
+            };
+            let t = now();
+            state.user_records.push(UserRecord {
                 uuid: admin_uuid.clone(),
-                mask: mask.to_string(),
+                name: admin_name.clone(),
+                pubkey_b64: admin_pub_b64.clone(),
+                has_pubkey: true,
+                typ: 'a',
                 is_active: true,
-                last_used: 0,
+                last_seen: 0,
                 timestamp: t,
             });
-            masks_added += 1;
+
+            cli::note(
+                "Usermasks the admin is known by on IRC (e.g. nick!*@*.example.com); an empty line ends the list, at least one.",
+            );
+            let mut masks_added = 0;
+            while state.mask_records.len() < MAX_HUB_USER_MASKS {
+                let mask = cli::ask(&format!("usermask {}", masks_added + 1), MAX_MASK_LEN);
+                if cli::eof() {
+                    break;
+                }
+                if mask.is_empty() {
+                    if masks_added == 0 {
+                        cli::err("at least one usermask");
+                        continue;
+                    }
+                    break;
+                }
+                if !mask.contains('!') || !mask.contains('@') {
+                    cli::err("a usermask holds '!' and '@' (nick!user@host)");
+                    continue;
+                }
+                state.mask_records.push(MaskRecord {
+                    uuid: admin_uuid.clone(),
+                    mask: mask.to_string(),
+                    is_active: true,
+                    last_used: 0,
+                    timestamp: t,
+                });
+                masks_added += 1;
+            }
+        } else {
+            step += 1;
+            cli::step(step, "Admins");
+            cli::note(
+                "None asked here: admins, users, channels and bans come from the network when this hub first links.",
+            );
         }
 
         // The summary: every answer, and what to paste elsewhere.
@@ -1082,25 +1227,68 @@ fn run_setup(state: &mut HubState) -> i32 {
         cli::skv("uuid", &state.hub_uuid);
         cli::skv("key", &id_fp);
         cli::skv("host key", &format!("ssh-ed25519 {sshfp}"));
-        let afp = crypto::pubkey_b64_decode(&admin_pub_b64)
-            .map(|r| crypto::key_fingerprint(&r))
-            .unwrap_or_else(|| "?".to_string());
-        cli::skv(
-            "admin",
-            &format!("{admin_name} {} key {afp}", cli::g(cli::Glyph::Dot)),
-        );
+        let dot = cli::g(cli::Glyph::Dot);
+        if first_hub {
+            cli::skv(
+                "network id",
+                &format!("{} {dot} sealed (new network)", state.net_id),
+            );
+        } else {
+            let jp = &state.peers[0];
+            let mut jk = [0u8; COMBINED_KEY_LEN];
+            jk[..ED25519_KEY_LEN].copy_from_slice(&jp.ed_pub);
+            jk[ED25519_KEY_LEN..].copy_from_slice(&jp.x25519_pub);
+            cli::skv(
+                "network id",
+                &format!("{} {dot} joins it on the first link", state.net_join),
+            );
+            cli::skv(
+                "links to",
+                &format!(
+                    "{} {dot} {} {dot} key {}",
+                    if jp.friendly_name.is_empty() {
+                        "-"
+                    } else {
+                        jp.friendly_name.as_str()
+                    },
+                    irchub::addr::hostport(&jp.ip, i64::from(jp.port)),
+                    crypto::key_fingerprint(&jk)
+                ),
+            );
+            cli::skv("its uuid", &jp.uuid);
+            cli::skv("admins", "from the network (none here until it links)");
+        }
+        if first_hub {
+            let afp = crypto::pubkey_b64_decode(&admin_pub_b64)
+                .map(|r| crypto::key_fingerprint(&r))
+                .unwrap_or_else(|| "?".to_string());
+            cli::skv("admin", &format!("{admin_name} {dot} key {afp}"));
+        }
         for (i, m) in state.mask_records.iter().enumerate() {
             cli::skv(if i == 0 { "usermasks" } else { "" }, &m.mask);
         }
-        cli::skv(
-            "admin login",
-            &format!(
-                "ssh -i <ts>_{admin_name}_ed25519 -p {} {admin_name}@{}",
-                state.port,
-                irchub::pubip::dial_address(state).unwrap_or("<this hub>")
-            ),
-        );
+        if first_hub {
+            cli::skv(
+                "admin login",
+                &format!(
+                    "ssh -i <ts>_{admin_name}_ed25519 -p {} {admin_name}@{}",
+                    state.port,
+                    irchub::pubip::dial_address(state).unwrap_or("<this hub>")
+                ),
+            );
+        }
         print_paste_lines(state, &pub_b64_keep);
+        if !first_hub {
+            let jp = &state.peers[0];
+            cli::note(&format!(
+                "Paste the hub add line above on the console of {}: that is the network's consent.  Until then this hub dials it and is refused.",
+                if jp.friendly_name.is_empty() {
+                    &jp.ip
+                } else {
+                    &jp.friendly_name
+                }
+            ));
+        }
         cli::rule();
         if cli::ask_yes(&format!("write {HUB_CONFIG_FILE}?"), true) {
             break;
@@ -1120,9 +1308,15 @@ fn run_setup(state: &mut HubState) -> i32 {
     println!();
     cli::ok(&format!("wrote {HUB_CONFIG_FILE} and hub_public.b64"));
     cli::kv("next", "./irchub -p, then ./irchub");
-    cli::note(&format!(
-        "-p writes a machine-bound password file, so the hub starts without typing the password; ./irchub alone asks for it.  The admin's SSH key is the <ts>_{admin_name}_ed25519 keygen wrote with the IRC key."
-    ));
+    if first_hub {
+        cli::note(&format!(
+            "-p writes a machine-bound password file, so the hub starts without typing the password; ./irchub alone asks for it.  The admin's SSH key is the <ts>_{admin_name}_ed25519 keygen wrote with the IRC key."
+        ));
+    } else {
+        cli::note(
+            "-p writes a machine-bound password file, so the hub starts without typing the password; ./irchub alone asks for it.  Once it links it takes the network's id, admins and config; the network's admins log in here with their own keys.",
+        );
+    }
     println!();
     state.hub_ed25519_priv.wipe();
     state.hub_x25519_priv.wipe();
@@ -1340,6 +1534,13 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
     if !state.hub_keys_loaded {
         hlog_error!("No Curve25519 keypair in config. Re-run -setup.\n");
         return 1;
+    }
+    irchub::netid::start(&mut state); // 2.5.5: network id + this hub's own key in the set
+    if !state.net_join.is_empty() {
+        hlog_info!(
+            "[NET] set up to join network {}: it links to its configured hub, then takes the network's id, admins and config; no console login until then\n",
+            &state.net_join[..8]
+        );
     }
 
     // Per-hub independent keypairs: peers without a registered pubkey are
@@ -1731,15 +1932,60 @@ fn identity(password: Zeroizing<String>) -> i32 {
             i64::from(state.port),
         ),
     );
-    // -id is offline and read-only: the address the running hub last looked up
-    cli::skv(
-        "public",
-        if state.public_ip.is_empty() {
-            "(not looked up yet)"
-        } else {
-            &state.public_ip
-        },
-    );
+    // -id stays read-only: a fresh lookup is shown (and used for the paste
+    // lines below) but never written; on failure, the address the running
+    // hub last looked up.
+    if let Some((ip, _src)) = irchub::pubip::lookup() {
+        state.public_ip = ip;
+        cli::skv("public", &format!("{} (looked up now)", state.public_ip));
+    } else if !state.public_ip.is_empty() && state.public_ip_at > 0 {
+        let when = jiff::Timestamp::from_second(state.public_ip_at)
+            .map(|t| {
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| "?".to_string());
+        cli::skv(
+            "public",
+            &format!("{} (lookup failed; last looked up {when})", state.public_ip),
+        );
+    } else if !state.public_ip.is_empty() {
+        cli::skv(
+            "public",
+            &format!("{} (lookup failed; stored)", state.public_ip),
+        );
+    } else {
+        cli::skv("public", "(lookup failed; none stored)");
+    }
+    if state.net_id.is_empty() && !state.net_join.is_empty() {
+        cli::skv(
+            "network id",
+            &format!(
+                "joining {} (on the first link to a hub of it)",
+                state.net_join
+            ),
+        );
+    } else if state.net_id.is_empty() {
+        cli::skv(
+            "network id",
+            "none yet (set when the first bot or hub links)",
+        );
+    } else {
+        cli::skv(
+            "network id",
+            &format!(
+                "{} {} {}",
+                state.net_id,
+                cli::g(cli::Glyph::Dot),
+                if state.net_sealed {
+                    "sealed"
+                } else {
+                    "provisional"
+                }
+            ),
+        );
+    }
     cli::skv("public key", &pub_b64);
     cli::skv("fingerprint", &crypto::key_fingerprint(&pub64));
     cli::skv(

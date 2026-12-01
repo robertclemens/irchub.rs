@@ -140,11 +140,39 @@ fn bot_hl_has(b: &BotConfig, ed_pub: &[u8]) -> bool {
         .any(|e| e.split_once('/').is_some_and(|(_, f)| f == fp))
 }
 
+/// bot move's target among every hub heard of, any hops: by uuid, or by name
+/// (case-insensitive).  The number of matches, (uuid, name) of the first.
+/// C `move_hub_find`.
+fn move_hub_find(state: &HubState, to: &str) -> (usize, Option<(String, String)>) {
+    let mut n = 0;
+    let mut first = None;
+    for m in &state.mesh_hubs {
+        let by_uuid = m.uuid == to;
+        if !by_uuid && !(!m.name.is_empty() && m.name.eq_ignore_ascii_case(to)) {
+            continue;
+        }
+        let shown = if m.name.is_empty() {
+            m.uuid.clone()
+        } else {
+            m.name.clone()
+        };
+        if by_uuid {
+            return (1, Some((m.uuid.clone(), shown)));
+        }
+        if n == 0 {
+            first = Some((m.uuid.clone(), shown));
+        }
+        n += 1;
+    }
+    (n, first)
+}
+
 /// bot move <bot> hub [<hub>] | server <server>: payload bot|kind|to.  The
 /// action runs on the bot's home hub; a console elsewhere asks it over the
 /// mesh (CMD_BOT_MOVE_REQ, plan H2).  hub <hub>: the target must be in the
-/// bot's own hl| list (a pinned key) and linked to the home hub; the bot is
-/// sent that hub's Ed25519 key (CMD_BOT_HUB_MOVE) and dials it next, its IRC
+/// bot's own hl| list (a pinned key) and reachable from the home hub over any
+/// hops (`move_hub_find` / `presence::p2_hub_key` / `presence2::hub_reachable`);
+/// the bot is sent that hub's Ed25519 key (CMD_BOT_HUB_MOVE) and dials it next, its IRC
 /// link kept.  hub with no target: its hub link is dropped and it dials a hub
 /// of its list (the old bot kick).  server: a usable pool entry; CMD_BOT_MOVE
 /// <bot>|<entry> moves its IRC link there now.  `by` names who asked (log).
@@ -185,47 +213,73 @@ fn bot_move_act(
             r.err("bot.move_refused", Some(&msg), None);
             return;
         }
-        let Some(pi) = peer_find(state, to) else {
-            let msg = format!(
-                "no hub {}: none with that uuid or name",
-                trunc_string(to, 65)
-            );
-            r.err("peer.not_found", Some(&msg), Some("hub list"));
-            return;
+        // Any hub of the mesh: a configured peer, else one heard of over any
+        // hops.  It must be reachable now, not linked here: the bot dials it
+        // itself, with the key it pinned.
+        let pi = peer_find(state, to);
+        let (tu, tn) = if let Some(pi) = pi {
+            let p = &state.peers[pi];
+            let tn = if p.friendly_name.is_empty() {
+                to.to_string()
+            } else {
+                p.friendly_name.clone()
+            };
+            (p.uuid.clone(), tn)
+        } else {
+            match move_hub_find(state, to) {
+                (0, _) => {
+                    let msg = format!(
+                        "no hub {} anywhere in the mesh: none with that uuid or name",
+                        trunc_string(to, 65)
+                    );
+                    r.err("peer.not_found", Some(&msg), Some("hub list"));
+                    return;
+                }
+                (1, Some(f)) => f,
+                _ => {
+                    let msg = format!("more than one hub is called {}", trunc_string(to, 65));
+                    r.err(
+                        "bot.move_refused",
+                        Some(&msg),
+                        Some("bot move <bot> hub <uuid>"),
+                    );
+                    return;
+                }
+            }
         };
-        let p = state.peers[pi].clone();
-        let why = if !p.has_pubkey {
-            Some("its hub holds no key for it")
-        } else if !bot_hl_has(&state.bots[bi], &p.ed_pub) {
+        let linked = pi.is_some_and(|pi| peer_client(state, &state.peers[pi]).is_some());
+        let reach = linked || crate::presence2::hub_reachable(state, &tu);
+        let key = match pi {
+            Some(pi) if state.peers[pi].has_pubkey => Some(state.peers[pi].ed_pub),
+            _ => crate::presence::p2_hub_key(state, &tu),
+        };
+        let why = if !reach {
+            Some("it is not reachable from the bot's hub")
+        } else if key.is_none() {
+            Some("the bot's hub holds no key for it (a hub before 2.5.5?)")
+        } else if !key.is_some_and(|k| bot_hl_has(&state.bots[bi], &k)) {
             Some("it is not in the bot's hub list")
-        } else if peer_client(state, &p).is_none() {
-            Some("it is not linked to the bot's hub")
         } else {
             None
         };
-        let name = if p.friendly_name.is_empty() {
-            p.uuid.clone()
-        } else {
-            p.friendly_name.clone()
-        };
-        if let Some(why) = why {
-            let shown = if p.friendly_name.is_empty() {
-                to
-            } else {
-                p.friendly_name.as_str()
-            };
-            let msg = format!("{w64} cannot move to {}: {why}", trunc_string(shown, 65));
+        let (Some(key), None) = (key, why) else {
+            let msg = format!(
+                "{w64} cannot move to {}: {}",
+                trunc_string(&tn, 65),
+                why.unwrap_or_default()
+            );
             r.err("bot.move_refused", Some(&msg), Some("hub list"));
             return;
-        }
-        let k = crypto::b64_encode(&p.ed_pub);
+        };
+        let k = crypto::b64_encode(&key);
         let sent = QueuedMsg::new(CMD_BOT_HUB_MOVE, Lane::Urgent, k.as_bytes())
             .is_some_and(|m| crate::queue::enqueue(&mut state.clients[bc], m));
         if !sent {
             r.err("bot.move_refused", Some("the bot's link is full"), None);
             return;
         }
-        crate::hlog_info!("[HUB] {by}: moving bot {who} to hub {name}\n");
+        let name = tn;
+        crate::hlog_info!("[HUB] {by}: moving bot {who} to {}\n", state.who('h', &tu));
         r.ok("bot.moved");
         r.kv("bot", who);
         r.kv("kind", "hub");
@@ -252,6 +306,19 @@ fn bot_move_act(
         r.err("bot.move_refused", Some(&msg), None);
         return;
     }
+    // maxperhost (plan §12): only a server its order names
+    if crate::pool::order_line(state, &c.id, true).is_some()
+        && crate::pool::order_place(state, &c.id, &s.uuid).is_none()
+    {
+        let msg = format!(
+            "{w64} cannot move to {}: that server has maxperhost ({}) bots from its host",
+            trunc_string(&s.host, 65),
+            crate::pool::maxperhost(state).0
+        );
+        r.err("bot.move_refused", Some(&msg), Some("server order"));
+        return;
+    }
+    let c = &state.clients[bc];
     let pl = format!("{}|{}", c.id, s.uuid);
     let sent = QueuedMsg::new(CMD_BOT_MOVE, Lane::Urgent, pl.as_bytes())
         .is_some_and(|m| crate::queue::enqueue(&mut state.clients[bc], m));
@@ -881,6 +948,25 @@ fn reply_peer(state: &HubState, r: &mut Reply, i: usize, detail: bool) {
         opt(r, "bots_list", &list);
         if p.last_mesh_report > 0 {
             r.kvi("gossip", p.last_mesh_report);
+        }
+        // what a new hub's -setup asks for: the whole key, and the network id
+        // this peer reported on its link (volatile: absent until it does)
+        if p.has_pubkey {
+            let mut k = [0u8; COMBINED_KEY_LEN];
+            k[..ED25519_KEY_LEN].copy_from_slice(&p.ed_pub);
+            k[ED25519_KEY_LEN..].copy_from_slice(&p.x25519_pub);
+            r.kv("key", &crypto::b64_encode(&k));
+        }
+        if !p.net_id.is_empty() {
+            r.kv("net_id", &p.net_id);
+            r.kv(
+                "net_state",
+                if p.net_flag == 'S' {
+                    "sealed"
+                } else {
+                    "provisional"
+                },
+            );
         }
     }
 }
@@ -1893,6 +1979,26 @@ fn hub_show(state: &mut HubState, ci: usize) -> bool {
     r.kv("key", &pub_b64);
     r.kv("fp", &fp);
     r.kv("ssh_fp", &ssh_fp);
+    if !state.net_id.is_empty() {
+        // 2.5.5 network id
+        r.kv("net_id", &state.net_id);
+        r.kv(
+            "net_state",
+            if state.net_sealed {
+                "sealed"
+            } else {
+                "provisional"
+            },
+        );
+    }
+    let held = state
+        .clients
+        .iter()
+        .filter(|c| c.typ == ClientType::Bot && (c.foreign_hold || c.net_mismatch))
+        .count();
+    if held > 0 {
+        r.kvi("bots_held", held as i64);
+    }
     r.kvi("peers_up", peers_up);
     r.kvi("peers", state.peers.len() as i64);
     if hubs > 0 {
@@ -2268,11 +2374,128 @@ fn create_bot(state: &mut HubState, ci: usize, payload: &str) -> bool {
 // Peers
 // ---------------------------------------------------------------------------
 
-fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    // Parse IP:PORT:UUID:NAME:PUBKEY_B64.  UUID and NAME may be empty;
-    // PUBKEY_B64 is required — the peer is authenticated by its HUBv3
-    // signature (there is no shared secret).  2.5.5 H4: an IPv6 address
-    // comes bracketed, "[v6]:PORT:UUID:NAME:KEY" (the console wraps it).
+/// Why `peer_add` refused a hub: the console's error code, message and hint.
+pub struct PeerAddErr {
+    pub code: &'static str,
+    pub msg: String,
+    pub hint: Option<&'static str>,
+}
+
+/// A 64-byte combined public key from its 88 base64 characters.
+pub fn peer_key_decode(b64: &str) -> Option<[u8; COMBINED_KEY_LEN]> {
+    if b64.is_empty() {
+        return None;
+    }
+    match crypto::b64_decode(b64) {
+        Some(mut dec) if dec.len() == COMBINED_KEY_LEN => {
+            let mut k = [0u8; COMBINED_KEY_LEN];
+            k.copy_from_slice(&dec);
+            dec.fill(0);
+            Some(k)
+        }
+        Some(mut dec) => {
+            dec.fill(0);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Check one hub's fields and append it to the peer table: what the
+/// console's hub add and -setup's "a hub of that network" both write.  uuid
+/// and name may be empty.  Err = refused, nothing added (C hub_peer_add).
+pub fn peer_add(
+    state: &mut HubState,
+    ip: &str,
+    port: i32,
+    uuid: &str,
+    name: &str,
+    key_b64: &str,
+) -> Result<(), PeerAddErr> {
+    const USAGE: &str = "hub add <ip> <port> <uuid> <name|-> <key>";
+    // An IP literal, v4 or v6, kept in canonical text: the dial never
+    // resolves names (it runs on the event loop).
+    let Some((_, canon)) = crate::addr::ip_canon(ip) else {
+        return Err(PeerAddErr {
+            code: "peer.bad_address",
+            msg: format!("{} is not an IPv4 or IPv6 address", trunc_string(ip, 65)),
+            hint: Some(USAGE),
+        });
+    };
+    if !(1..=65535).contains(&port) {
+        return Err(PeerAddErr {
+            code: "peer.bad_port",
+            msg: "port must be 1-65535".into(),
+            hint: None,
+        });
+    }
+    // A duplicate is named as such even on a full table: "max peers" would
+    // send the admin looking for a slot the add never needed.
+    if !uuid.is_empty()
+        && let Some(i) = state
+            .peers
+            .iter()
+            .position(|p| !p.uuid.is_empty() && p.uuid == uuid)
+    {
+        let p = &state.peers[i];
+        return Err(PeerAddErr {
+            code: "peer.exists",
+            msg: format!(
+                "a hub with that uuid is already linked (#{} {})",
+                i + 1,
+                trunc_string(
+                    if p.friendly_name.is_empty() {
+                        &p.ip
+                    } else {
+                        &p.friendly_name
+                    },
+                    64
+                )
+            ),
+            hint: Some("hub list"),
+        });
+    }
+    if state.peers.len() >= MAX_PEERS {
+        return Err(PeerAddErr {
+            code: "peer.full",
+            msg: format!("hub table full (MAX_PEERS = {MAX_PEERS})"),
+            hint: Some("hub del to make room"),
+        });
+    }
+    if key_b64.is_empty() {
+        return Err(PeerAddErr {
+            code: "peer.no_key",
+            msg: "a hub needs its public key".into(),
+            hint: Some("the 88-character key from that hub's hub show"),
+        });
+    }
+    let Some(key) = peer_key_decode(key_b64) else {
+        return Err(PeerAddErr {
+            code: "peer.bad_key",
+            msg: "the key must be 88 base64 characters of a 64-byte public key".into(),
+            hint: Some("the key from that hub's hub show"),
+        });
+    };
+    let mut np = PeerConfig {
+        ip: trunc_string(&canon, 64),
+        port,
+        fd: -1,
+        ..Default::default()
+    };
+    np.uuid = uuid.to_string();
+    np.friendly_name = name.to_string();
+    np.ed_pub.copy_from_slice(&key[..ED25519_KEY_LEN]);
+    np.x25519_pub.copy_from_slice(&key[ED25519_KEY_LEN..]);
+    np.has_pubkey = true;
+    state.peers.push(np);
+    state.config_dirty = true;
+    crate::netid::peers_changed(state);
+    Ok(())
+}
+
+/// A hub add payload, IP:PORT:UUID:NAME:PUBKEY_B64 ("[v6]:PORT:..." for an
+/// IPv6 address); UUID and NAME may be empty.  None = no address or port.
+fn peer_payload_parse(payload: &str) -> Option<(String, i32, String, String, String)> {
     let mut ip = String::new();
     let mut rest: Option<&str> = None; // PORT:UUID:NAME:KEY
     if let Some(inner) = payload.strip_prefix('[') {
@@ -2320,13 +2543,7 @@ fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
         }
     }
     if args < 2 {
-        return admin_err(
-            state,
-            ci,
-            "peer.usage",
-            "hub add needs an address and a port",
-            Some("hub add <ip> <port> <uuid> <name|-> <key>"),
-        );
+        return None;
     }
     // sscanf stops at an empty field: "ip:port::name:key" leaves the uuid
     // unread, so a missing one is read again field by field
@@ -2341,88 +2558,31 @@ fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
         name = fld(2, 64);
         pubkey_b64 = fld(3, 128);
     }
-    // An IP literal, v4 or v6, kept in canonical text: the dial never
-    // resolves names (it runs on the event loop).
-    let Some((_, canon)) = crate::addr::ip_canon(&ip) else {
-        let m = format!("{} is not an IPv4 or IPv6 address", trunc_string(&ip, 65));
+    Some((ip, port, uuid, name, pubkey_b64))
+}
+
+fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    // Parse IP:PORT:UUID:NAME:PUBKEY_B64.  UUID and NAME may be empty;
+    // PUBKEY_B64 is required — the peer is authenticated by its HUBv3
+    // signature (there is no shared secret).  2.5.5 H4: an IPv6 address
+    // comes bracketed, "[v6]:PORT:UUID:NAME:KEY" (the console wraps it).
+    let Some((ip, port, uuid, name, pubkey_b64)) = peer_payload_parse(payload) else {
         return admin_err(
             state,
             ci,
-            "peer.bad_address",
-            &m,
+            "peer.usage",
+            "hub add needs an address and a port",
             Some("hub add <ip> <port> <uuid> <name|-> <key>"),
         );
     };
-    let ip = canon;
-    if !(1..=65535).contains(&port) {
-        return admin_err(state, ci, "peer.bad_port", "port must be 1-65535", None);
+    if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &pubkey_b64) {
+        return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
-    // A duplicate is named as such even on a full table: "max peers" would
-    // send the admin looking for a slot the add never needed.
-    if !uuid.is_empty()
-        && let Some(i) = state
-            .peers
-            .iter()
-            .position(|p| !p.uuid.is_empty() && p.uuid == uuid)
-    {
-        let p = &state.peers[i];
-        let m = format!(
-            "a hub with that uuid is already linked (#{} {})",
-            i + 1,
-            trunc_string(
-                if p.friendly_name.is_empty() {
-                    &p.ip
-                } else {
-                    &p.friendly_name
-                },
-                64
-            )
-        );
-        return admin_err(state, ci, "peer.exists", &m, Some("hub list"));
-    }
-    if state.peers.len() >= MAX_PEERS {
-        let m = format!("hub table full (MAX_PEERS = {MAX_PEERS})");
-        return admin_err(state, ci, "peer.full", &m, Some("hub del to make room"));
-    }
-    if pubkey_b64.is_empty() {
-        return admin_err(
-            state,
-            ci,
-            "peer.no_key",
-            "a hub needs its public key",
-            Some("the 88-character key from that hub's hub show"),
-        );
-    }
-    let key: [u8; COMBINED_KEY_LEN] = match crypto::b64_decode(&pubkey_b64) {
-        Some(dec) if dec.len() == COMBINED_KEY_LEN => {
-            let mut k = [0u8; COMBINED_KEY_LEN];
-            k.copy_from_slice(&dec);
-            k
-        }
-        _ => {
-            return admin_err(
-                state,
-                ci,
-                "peer.bad_key",
-                "the key must be 88 base64 characters of a 64-byte public key",
-                Some("the key from that hub's hub show"),
-            );
-        }
-    };
-    let mut np = PeerConfig {
-        ip: trunc_string(&ip, 64),
-        port,
-        fd: -1,
-        ..Default::default()
-    };
-    np.uuid = uuid.clone();
-    np.friendly_name = name.clone();
-    np.ed_pub.copy_from_slice(&key[..ED25519_KEY_LEN]);
-    np.x25519_pub.copy_from_slice(&key[ED25519_KEY_LEN..]);
-    np.has_pubkey = true;
+    let np = &state.peers[state.peers.len() - 1];
     let nip = np.ip.clone();
-    state.peers.push(np);
-    state.config_dirty = true;
+    let mut key = [0u8; COMBINED_KEY_LEN];
+    key[..ED25519_KEY_LEN].copy_from_slice(&np.ed_pub);
+    key[ED25519_KEY_LEN..].copy_from_slice(&np.x25519_pub);
     let mut r = Reply::new();
     r.ok("peer.added");
     r.kvi("n", state.peers.len() as i64);
@@ -2463,6 +2623,11 @@ fn del_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
     state.peers.remove(target);
     state.config_dirty = true;
+    crate::netid::peers_changed(state);
+    // its key leaves the known-hub set (unless a hub still peers with it)
+    if gone.has_pubkey {
+        crate::netid::key_gone(state, &gone.ed_pub, &gone.uuid);
+    }
     let Some(ci) = refind(state, admin_fd) else {
         return false;
     };
@@ -2512,7 +2677,9 @@ fn set_peer_pubkey(state: &mut HubState, ci: usize, payload: &str) -> bool {
             );
         }
     };
-    let old_fp = if state.peers[pi].has_pubkey {
+    let had_key = state.peers[pi].has_pubkey;
+    let old_ed = state.peers[pi].ed_pub;
+    let old_fp = if had_key {
         peer_key_fp(&state.peers[pi])
     } else {
         String::new()
@@ -2525,6 +2692,12 @@ fn set_peer_pubkey(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
     let fp = peer_key_fp(&state.peers[pi]);
     state.config_dirty = true;
+    crate::netid::peers_changed(state);
+    // the old key leaves the known-hub set (unless a hub still uses it)
+    if had_key && old_ed != state.peers[pi].ed_pub {
+        let u = state.peers[pi].uuid.clone();
+        crate::netid::key_gone(state, &old_ed, &u);
+    }
     let p = state.peers[pi].clone();
     crate::hlog_info!(
         "[HUB] {} pubkey set by {}\n",
@@ -4349,6 +4522,150 @@ fn pool_effects(state: &mut HubState, ci: usize, r: &mut Reply) -> bool {
 }
 
 /// server list/add/set/del/clear, network show/set (C `admin_pool`).
+/// console `network show` / `network join` (CMD_ADMIN_NETWORK, 2.5.5 plan
+/// §6): hub_logic.c admin_network.
+fn admin_network(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    let mut r = Reply::new();
+    if payload.is_empty() || payload == "show" {
+        r.ok("network.show");
+        r.kv("id", &state.net_id.clone());
+        let st = if !state.net_id.is_empty() {
+            if state.net_sealed {
+                "sealed"
+            } else {
+                "provisional"
+            }
+        } else if !state.net_join.is_empty() {
+            "joining"
+        } else {
+            "none"
+        };
+        r.kv("state", st);
+        r.kvi("id_ts", state.net_id_ts);
+        if !state.net_join.is_empty() {
+            r.kv("join", &state.net_join.clone());
+            r.kvi("join_ts", state.net_join_ts);
+        }
+        r.kvi("peers", state.peers.len() as i64);
+        r.kvi("bots", state.bots.len() as i64);
+        r.kvi("revoked", state.revoked.len() as i64);
+        r.kvi("users", state.user_records.len() as i64);
+        let held: Vec<usize> = (0..state.clients.len())
+            .filter(|&i| {
+                let c = &state.clients[i];
+                c.typ == ClientType::Bot && c.authenticated && (c.foreign_hold || c.net_mismatch)
+            })
+            .collect();
+        r.kvi("held", held.len() as i64);
+        let live = state.known_hubs.iter().filter(|k| !k.gone).count();
+        r.kvi("known", live as i64); // before the records
+        let t = now();
+        for k in state.known_hubs.iter().filter(|k| !k.gone) {
+            // a removed key (hub del or a key change) is left out
+            r.rec("hub");
+            r.kv("fp", &k.fp);
+            r.kv("uuid", &k.uuid);
+            if !k.uuid.is_empty()
+                && let (_, Some(nm)) = state.who_name('h', &k.uuid)
+            {
+                r.kv("name", nm);
+            }
+            r.kvb("self", k.uuid == state.hub_uuid);
+            r.kvi("ts", k.ts);
+            r.kvi("expires", k.ts + KNOWN_HUB_TTL - t);
+        }
+        for i in held {
+            let who = state.who_client(i);
+            let why = if state.clients[i].net_mismatch {
+                "other network"
+            } else {
+                "unknown hub"
+            };
+            r.rec("held");
+            r.kv("who", &who);
+            r.kv("why", why);
+        }
+        return send_reply(state, ci, &mut r);
+    }
+    let Some(rest) = payload.strip_prefix("join|") else {
+        return admin_err(
+            state,
+            ci,
+            "network.usage",
+            "network show or network join",
+            Some("help network"),
+        );
+    };
+    let bad_id = |state: &mut HubState| {
+        admin_err(
+            state,
+            ci,
+            "network.bad_id",
+            "a network id is 32 hex digits",
+            Some("network show on a hub of that network"),
+        )
+    };
+    let Some((hex, peer)) = rest.split_once('|') else {
+        return bad_id(state);
+    };
+    let hex = hex.to_ascii_lowercase();
+    if hex.len() != NETID_HEX_LEN || !crate::netid::valid(&hex) {
+        return bad_id(state);
+    }
+    if hex == state.net_id {
+        return admin_err(
+            state,
+            ci,
+            "network.same",
+            "this hub is already in that network",
+            None,
+        );
+    }
+    let (np, nb, nr) = (state.peers.len(), state.bots.len(), state.revoked.len());
+    if np > 0 || nb > 0 || nr > 0 {
+        let m = format!(
+            "this hub has {np} hub{} and {nb} bot{} ({nr} revoked): only an empty hub \
+             joins; re-create it (-setup) to join another network",
+            if np == 1 { "" } else { "s" },
+            if nb == 1 { "" } else { "s" }
+        );
+        return admin_err(state, ci, "network.not_empty", &m, Some("network show"));
+    }
+    let Some((ip, port, uuid, name, key)) = peer_payload_parse(peer) else {
+        return admin_err(
+            state,
+            ci,
+            "peer.usage",
+            "network join needs a hub's address and port",
+            Some("network join <netid> <ip> <port> <uuid> <name|-> <key>"),
+        );
+    };
+    if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &key) {
+        return admin_err(state, ci, e.code, &e.msg, e.hint);
+    }
+    // the synced store goes: what the network holds replaces it on the
+    // first full sync, and nothing made here leaks into it
+    state.global_entries.clear();
+    crate::storage::global_reindex(state);
+    state.chan_learned.clear();
+    state.user_records.clear();
+    state.mask_records.clear();
+    state.uflag_records.clear();
+    state.uchan_records.clear();
+    state.cron_recs.clear();
+    state.opt_flags.clear();
+    state.opt_flags_ts = 0;
+    state.bot_cron_ts = 0;
+    state.hub_cron_ts = 0;
+    crate::netid::join_reset(state, &hex);
+    crate::config::write(state);
+    r.ok("network.join");
+    r.kv("id", &hex);
+    r.kv("via", if name.is_empty() { &ip } else { &name });
+    r.kvi("port", i64::from(port));
+    send_reply(state, ci, &mut r)
+}
+
 fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
     use crate::pool_rec::{
         POOL_DEFAULT_NET, POOL_HOST_MAX, POOL_MAX_MAX, POOL_NET_ALIASES_MAX, POOL_NET_NAME_MAX,
@@ -4378,6 +4695,15 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             storage::pool_eligible_count(state, POOL_DEFAULT_NET) as i64,
         );
         r.kvi("idle", crate::pool::idle_bots(state) as i64);
+        // the caps (plan §12): before the records
+        let (mph, mph_set) = crate::pool::maxperhost(state);
+        let cp = crate::pool::caps(state).clone();
+        r.kvi("maxperhost", i64::from(mph));
+        r.kvb("mph_set", mph_set);
+        r.kvi("orderbots", cp.bots);
+        r.kvi("room", cp.room);
+        r.kvi("over", cp.over);
+        r.kvi("unplaced", cp.unplaced);
         let rows: Vec<(PoolSrv, i64)> = state
             .global_entries
             .iter()
@@ -4386,6 +4712,13 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             .filter(|(s, _)| !s.deleted)
             .collect();
         r.kvi("count", rows.len() as i64); // before the records: a kv after one lands in it
+        for h in &cp.hosts {
+            r.rec("host");
+            r.kv("origin", &h.origin);
+            r.kvi("bots", h.bots);
+            r.kvi("unplaced", h.unplaced);
+            r.kvi("servers", h.servers);
+        }
         for (s, ts) in &rows {
             let needle = format!("E|{}|", s.uuid);
             let (mut up, mut conn) = (0i64, 0i64);
@@ -4407,6 +4740,11 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             r.kvi("up", up);
             r.kvi("connecting", conn);
             r.kvi("assigned", crate::pool::order_first_count(state, &s.uuid));
+            // NETWORK column: the name of the network this server is in
+            let (sn, _) = crate::pool::net_get(state, &s.net_id);
+            if !sn.name.is_empty() {
+                r.kv("network", &sn.name);
+            }
             r.kvi("ts", *ts);
         }
         return send_reply(state, ci, &mut r);
@@ -4418,6 +4756,9 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
         r.kv("name", &net.name);
         r.kv("aliases", &net.aliases);
         r.kvi("pace", i64::from(net.pace_gap));
+        let (mph, mph_set) = crate::pool::maxperhost(state);
+        r.kvi("maxperhost", i64::from(mph));
+        r.kvb("mph_set", mph_set);
         r.kvi(
             "usable",
             storage::pool_eligible_count(state, POOL_DEFAULT_NET) as i64,
@@ -4432,15 +4773,36 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
 
     if sub == "netset" {
         let k = what.as_str(); // netset|<k=v,...>
-        if k.is_empty() || !pool_kv_known(k, "name alias pace") {
+        if k.is_empty() || !pool_kv_known(k, "name alias pace maxperhost") {
             return admin_err(
                 state,
                 ci,
                 "pool.usage",
-                "network set name=<NETWORK>, alias=<a,b,...> or pace=<0-600>",
-                Some("help network set"),
+                "server network set name=<NETWORK>, alias=<a,b,...>, pace=<0-600> or \
+                 maxperhost=<0-100>",
+                Some("help server network set"),
             );
         }
+        // maxperhost= rides hs| (a mesh-wide setting), not N|: 2.5.4 reads N|
+        // by its exact field count.
+        let mut mph = None;
+        if let Some(mv) = pool_kv(k, "maxperhost", 16) {
+            match pool_num(&mv, 0, crate::pool_rec::POOL_MAX_MAX) {
+                Some(n) => mph = Some(n),
+                None => {
+                    return admin_err(
+                        state,
+                        ci,
+                        "pool.bad_value",
+                        "maxperhost is 0 to 100 bots of one host on one server (0 = no cap)",
+                        None,
+                    );
+                }
+            }
+        }
+        let net_change = pool_kv(k, "name", 16).is_some()
+            || pool_kv(k, "alias", 16).is_some()
+            || pool_kv(k, "pace", 16).is_some();
         if let Some(nv) = pool_kv(k, "name", POOL_NET_NAME_MAX + 2) {
             if !crate::pool_rec::net_name_ok(&nv) {
                 return admin_err(
@@ -4485,7 +4847,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
         }
         net.deleted = false;
-        if !crate::pool::net_put(state, &net) {
+        if net_change && !crate::pool::net_put(state, &net) {
             return admin_err(
                 state,
                 ci,
@@ -4494,11 +4856,20 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 None,
             );
         }
+        if let Some(n) = mph {
+            crate::revoke::gsetting_set(state, "maxperhost", n);
+            if let Some(line) = crate::revoke::gsetting_format(state, "maxperhost") {
+                mesh::broadcast_sync_to_peers(state, &line, -1);
+            }
+            let who = state.who_client(ci);
+            crate::hlog_info!("[POOL] maxperhost set to {n} by {who}\n");
+        }
         r.ok("pool.netset");
         r.kv("net", &net.net_id);
         r.kv("name", &net.name);
         r.kv("aliases", &net.aliases);
         r.kvi("pace", i64::from(net.pace_gap));
+        r.kvi("maxperhost", i64::from(crate::pool::maxperhost(state).0));
         return pool_effects(state, ci, &mut r);
     }
 
@@ -4520,7 +4891,11 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 continue;
             };
             let (w, cur) = crate::pool::bot_link(state, u);
-            let fs = crate::pool::srv_get(state, &first);
+            let fs = if first.is_empty() {
+                None
+            } else {
+                crate::pool::srv_get(state, &first)
+            };
             let cs = if cur.is_empty() {
                 None
             } else {
@@ -4533,6 +4908,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 r.kv("first", &fs.host);
                 r.kvi("first_port", i64::from(fs.port));
             }
+            r.kvb("unplaced", first.is_empty());
             r.kvi("slot", i64::from(slot));
             r.kvi("slots", i64::from(slots));
             r.kv("link", &w);
@@ -4542,7 +4918,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
             r.kvi(
                 "off",
-                i64::from(w == "up" && !cur.is_empty() && cur != first),
+                i64::from(w == "up" && !cur.is_empty() && !first.is_empty() && cur != first),
             );
             shown += 1;
         }
@@ -4565,6 +4941,13 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
         let off = ids
             .iter()
             .filter(|u| crate::pool::rebalance_off_first(state, u))
+            .count() as i64;
+        let leave = ids
+            .iter()
+            .filter(|u| {
+                crate::pool::rebalance_off_first(state, u)
+                    && crate::pool::order_first(state, u).is_some_and(|f| f.0.is_empty())
+            })
             .count() as i64;
         if what == "stop" {
             let was = state.rebalance.active;
@@ -4614,6 +4997,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             );
         }
         r.kvi("off", off);
+        r.kvi("leave", leave);
         r.kvi("bots", n);
         r.kvi("pace", i64::from(net.pace_gap));
         if state.rebalance.active {
@@ -5099,6 +5483,7 @@ fn mf_payload_mutates(cmd: u8, payload: &str) -> bool {
                 && payload != "rebalance|"
         }
         CMD_ADMIN_NET_SET => !payload.is_empty(),
+        CMD_ADMIN_NETWORK => payload.starts_with("join|"),
         _ => true,
     }
 }
@@ -5178,6 +5563,7 @@ fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str
             mf_payload_mutates(cmd, payload).then_some('c')
         }
         CMD_ADMIN_POOL => mf_payload_mutates(cmd, payload).then_some('s'),
+        CMD_ADMIN_NETWORK => payload.starts_with("join|").then_some('a'),
         CMD_ADMIN_UPGRADE_NET => Some('u'),
         CMD_ADMIN_UPGRADE_STATUS => (payload == "abort"
             || payload == "forget"
@@ -5481,6 +5867,7 @@ pub fn console_admin_op(cmd: u8) -> bool {
             | CMD_ADMIN_BAN
             | CMD_ADMIN_NET_SET
             | CMD_ADMIN_POOL
+            | CMD_ADMIN_NETWORK
             | CMD_ADMIN_SET_SSH
             | CMD_ADMIN_UPGRADE_NET
             | CMD_ADMIN_UPGRADE_STATUS
@@ -5692,6 +6079,21 @@ fn stats_load(state: &HubState, r: &mut Reply) {
         r.kvu("heals", p.c_heals);
         r.kvu("jumps", p.c_jumps);
         r.kvu("drops", p.c_purges);
+        r.rec("p2d"); // G1 detail
+        r.kvu("items", p.c_items);
+        r.kvu("applied", p.c_dapplied);
+        r.kvu("relays", p.c_drelays);
+        r.kvu("snaps", p.c_dsnaps);
+        r.kvu("complete", p.c_dsnap_ok);
+        r.kvu("pulls", p.c_dpulls);
+        r.kvu("digests", p.c_ddigests);
+        r.kvu("keys", p.c_keys);
+        r.kvu("heals", p.c_dheals);
+        r.kvu("dups", p.c_ddups);
+        r.kvu("stale", p.c_dstale);
+        r.kvu("bad", p.c_dbad);
+        r.kvu("storms", p.c_dstorms);
+        r.kvu("views", p.c_dviews);
     }
     let t = now();
     let (mut bots, mut peers, mut consoles, mut authing) = (0i64, 0i64, 0i64, 0i64);
@@ -6246,6 +6648,7 @@ pub fn handle_admin_command(
         CMD_ADMIN_CHAN_SET => admin_chan_set(state, ci, payload),
         CMD_ADMIN_BAN => admin_ban(state, ci, payload),
         CMD_ADMIN_POOL => admin_pool(state, ci, payload),
+        CMD_ADMIN_NETWORK => admin_network(state, ci, payload),
         CMD_ADMIN_NET_SET => admin_net_set(state, ci, payload),
         CMD_ADMIN_SET_SSH => admin_set_ssh(state, ci, payload),
 

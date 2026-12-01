@@ -9,7 +9,9 @@
 //!   R: <gen 8 hex>|<slot>|<slots>|<pace_gap s>|<uuid>,<uuid>,...
 //!      slot (0-based) of slots = the bots of one origin with this first
 //!      server; with slots > 1 a dial waits for a second t where
-//!      t % (slots * pace_gap) == slot * pace_gap (one host, one clock)
+//!      t % (slots * pace_gap) == slot * pace_gap (one host, one clock);
+//!      no uuids (2.5.5) = unplaced: no server has room under maxperhost,
+//!      the bot stays off IRC until a new order
 //!      a bot's server order, computed by the hubs (never stored on a hub,
 //!      cached by the bot; server order plan 2026-11-24)
 //!
@@ -115,7 +117,7 @@ pub struct PoolOrder {
     pub slots: i32,
     /// the network's pace gap
     pub gap: i32,
-    /// 1..POOL_ORDER_MAX server uuids
+    /// 0..POOL_ORDER_MAX server uuids (0 = unplaced)
     pub ids: Vec<String>,
 }
 
@@ -456,8 +458,7 @@ fn uuid_shape(s: &[u8]) -> bool {
 
 /// "<slot>|<slots>|<gap>|<ids>" of an order; None when it is not a valid one.
 fn order_body(o: &PoolOrder) -> Option<String> {
-    if o.ids.is_empty()
-        || o.ids.len() > POOL_ORDER_MAX
+    if o.ids.len() > POOL_ORDER_MAX
         || !(1..=POOL_ORDER_SLOTS_MAX).contains(&o.slots)
         || !(0..o.slots).contains(&o.slot)
         || !(0..=POOL_PACE_GAP_MAX).contains(&o.gap)
@@ -486,8 +487,8 @@ pub fn order_format(o: &mut PoolOrder) -> Option<String> {
     (v.len() < POOL_R_LINE_MAX).then_some(v)
 }
 
-/// Parse an R| value: None on a gen that does not match, a repeated or
-/// malformed id, or an empty order.
+/// Parse an R| value: None on a gen that does not match or a repeated or
+/// malformed id.  No ids (2.5.5) = unplaced under maxperhost.
 pub fn order_parse(value: &str) -> Option<PoolOrder> {
     let f = split_fields(value, 5, POOL_R_LINE_MAX)?;
     let g = f[0].as_bytes();
@@ -516,9 +517,7 @@ pub fn order_parse(value: &str) -> Option<PoolOrder> {
             ids.push(p.to_string());
         }
     }
-    if ids.is_empty() {
-        return None;
-    }
+    // no ids: unplaced (2.5.5), no server under maxperhost
     let o = PoolOrder {
         generation,
         slot,
@@ -606,7 +605,17 @@ mod tests {
         );
         assert!(order_parse("00000000|0|1|0|60be3bd3-8d40-8411-81ac-96a777cd8710").is_none());
         assert!(order_parse("a9850126|0|1|0|60be3bd3-8d40-8411-81ac-96a777cd8710,").is_none());
-        assert!(order_parse("a9850126|0|1|0|").is_none());
+        assert!(order_parse("a9850126|0|1|0|").is_none()); // gen of another body
+        // 2.5.5: no ids = unplaced, and it round-trips
+        let mut unplaced = PoolOrder {
+            generation: 0,
+            slot: 0,
+            slots: 1,
+            gap: 15,
+            ids: Vec::new(),
+        };
+        let line = order_format(&mut unplaced).expect("an empty order formats");
+        assert!(order_parse(&line).is_some_and(|o| o.ids.is_empty()));
         assert!(order_parse("x").is_none());
         let mut bad = one.clone();
         bad.slot = 1; // slot < slots

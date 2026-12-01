@@ -551,6 +551,36 @@ pub const CMD_BOT_MOVE_REQ: u8 = 0x9D;
 pub const CMD_BOT_MOVE_ANS: u8 = 0x9E;
 /// console: acl unblock <ip> (2.5.5)
 pub const CMD_ADMIN_ACL_UNBLOCK: u8 = 0x9F;
+/// 2.5.5 network id (docs/plans/2026-11-28_network_id_plan.md in irchub,
+/// netid.rs).  CMD_PEER_NETID: "<hex>|<P|S>|<fp>/<uuid>/<ts>,..." -- the first
+/// frame both ends of a peer link send, and again on any change.  CMD_NET_ID:
+/// "<hex>|<P|S>" to a bot, the first frame after its auth ACK.  A 2.5.4 node
+/// ignores both.
+pub const CMD_PEER_NETID: u8 = 0xA0;
+pub const CMD_NET_ID: u8 = 0xA1;
+/// Hub -> Bot: "<addr>/<fp>,..." -- this bot's config is held because its hub
+/// list names hub keys the network does not know; "" = the hold is lifted.
+/// Sent only on a change of the hold; a 2.5.4 bot ignores it.
+pub const CMD_NET_HELD: u8 = 0xA2;
+/// Bot -> Hub (2.5.5): "<ip>|-" -- the address the bot dials IRC from, its
+/// vhost, or "-" = the address its link comes from.  Sent after CMD_NET_ID
+/// (so never to a 2.5.4 hub); volatile (`HubClient.bot_irc_src`, the
+/// presence 'b' item's 10th field): maxperhost counts bots of one source as
+/// one host (server order plan §12).
+pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
+/// console: "show" -- this hub's network id, state, known hubs, held bots;
+/// "join|<hex>|<hub add payload>" -- an empty hub (no peers, no bots, no
+/// revoked bots) drops its synced store and joins that network (§6).
+pub const CMD_ADMIN_NETWORK: u8 = 0xA3;
+pub const NETID_HEX_LEN: usize = 32;
+/// s every peer agreed, nothing changed
+pub const NETID_SEAL_HOLD: i64 = 300;
+/// the known-hub set (fp of each hub key)
+pub const MAX_KNOWN_HUBS: usize = 64;
+/// an entry nobody re-announced
+pub const KNOWN_HUB_TTL: i64 = 7 * 86400;
+/// each hub re-announces its set
+pub const KNOWN_HUB_RESTAMP: i64 = 6 * 3600;
 pub const BOT_MOVE_MIN_HUB: &str = "2.5.5";
 /// s the console waits for the home hub.
 pub const BOT_MOVE_WAIT: i64 = 15;
@@ -1091,7 +1121,10 @@ pub const UHIST_LINE_MAX: usize = 6144 + MAX_UPGRADE_NODES * UHIST_NODE_MAX;
 pub const UHIST_MIN_PREFIX: usize = 4;
 // One upgrade history record must fit a peer frame (hub.h _Static_assert).
 const _: () = assert!(UHIST_LINE_MAX + 16 <= MAX_SYNC_PAYLOAD);
+/// net_id| + every hubkey| line (`netid::format`).
+pub const HUB_NETID_LINES_MAX: usize = 64 + MAX_KNOWN_HUBS * (8 + HL_FP_LEN + 64 + 24);
 pub const HUB_CONFIG_FIXED_MAX: usize = 8192
+    + HUB_NETID_LINES_MAX
     + MAX_UPGRADE_HISTORY * UHIST_LINE_MAX
     + ROLLUP_LINE_MAX
     + PLAN_LINE_MAX

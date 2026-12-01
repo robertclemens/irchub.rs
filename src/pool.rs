@@ -261,7 +261,7 @@ fn report_apply(
         if !linked_noted(state, uuid, network) {
             crate::hlog_warning!(
                 "[POOL] Server {} ({uuid}) says NETWORK={network}, but {who} proved it linked to {}; \
-                 to accept that name: network set alias={}{}{network}\n",
+                 to accept that name: server network set alias={}{}{network}\n",
                 s.host,
                 net.name,
                 net.aliases,
@@ -383,6 +383,36 @@ pub fn link_word_ok(w: &str) -> bool {
 
 /// hub_pool_irc_link(): CMD_BOT_IRC_LINK, `<net_id>|<entry_uuid>|<link>|<vs>`:
 /// store the bot's link state; true when it changed.
+/// hub_pool_irc_src(): CMD_BOT_IRC_SRC -- store the bot's IRC source (its
+/// vhost, canonical; "-" = none); true when it changed.
+pub fn irc_src(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    let c = &state.clients[ci];
+    if c.typ != ClientType::Bot || !c.authenticated {
+        return false;
+    }
+    // "-" = none; anything else must be an IPv4/IPv6 literal
+    let src = if payload == "-" {
+        String::new()
+    } else {
+        match (payload.len() < HUB_IP_INPUT_MAX)
+            .then(|| crate::addr::ip_canon(payload))
+            .flatten()
+        {
+            Some((_, t)) => t,
+            None => {
+                let who = state.who_client(ci);
+                crate::hlog_debug!("[POOL] Malformed IRC source from {who} dropped\n");
+                return false;
+            }
+        }
+    };
+    if state.clients[ci].bot_irc_src == src {
+        return false;
+    }
+    state.clients[ci].bot_irc_src = src;
+    true
+}
+
 pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let c = &state.clients[ci];
     if c.typ != ClientType::Bot || !c.authenticated {
@@ -686,7 +716,8 @@ fn view_build(state: &HubState) -> Option<String> {
 //         a server is a bot's best with odds in proportion to its weight.
 //  first  bots in uuid order take their best server that no earlier bot of
 //         the same origin took first and that is under its share
-//         (ceil(bots * w / W), capped by max); a sibling-free server beats
+//         (floor(bots * w / W), capped by max, plus one more on as many
+//         servers as bots are left over, first come); a sibling-free server beats
 //         one under its share.
 //  rest   position by position: the best server not yet in the order that
 //         no earlier sibling holds at that position, so siblings that lose
@@ -699,12 +730,58 @@ fn view_build(state: &HubState) -> Option<String> {
 
 /// s an input must hold still before a recompute.
 const ORDER_DEBOUNCE: i64 = 2;
+/// s up before an unset maxperhost is written.
+const MPH_SETTLE: i64 = 300;
+/// hosts kept for the console / the log.
+const MPH_HOSTS_MAX: usize = 16;
+/// s after unplaced bots left IRC before the next rebalance wave (2.5.5):
+/// the recompute (2 s) and the push.
+pub const ORDER_SETTLE_AFTER_LEAVE: i64 = 6;
+
+/// One bot's computed order (C `ord_out_t`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderOut {
+    pub uuid: String,
+    /// to a 2.5.5 bot: the servers it may dial now (no ids: unplaced, or
+    /// every server of its order full of its host for now)
+    pub line: String,
+    /// to a 2.5.4 bot: never empty
+    pub legacy: String,
+    /// its computed first ("" = unplaced)
+    pub first: String,
+}
+
+/// One host in the caps (C `hub_pool_cap_host_t`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapHost {
+    pub origin: String,
+    pub bots: i64,
+    pub unplaced: i64,
+    pub servers: i64,
+}
+
+/// The caps as the last recompute saw them (C `hub_pool_caps_t`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub mph: i32,
+    pub mph_set: bool,
+    pub need: i32,
+    pub servers: i64,
+    pub bots: i64,
+    /// sum of max, -1 when a server has none
+    pub room: i64,
+    pub over: i64,
+    pub unplaced: i64,
+    pub unplaced_nohost: i64,
+    pub hosts: Vec<CapHost>,
+}
 
 /// The orders this hub computed and the debounce state (C's file statics).
 #[derive(Clone, Debug, Default)]
 pub struct OrderState {
-    /// (bot uuid, R| value) in bot uuid order.
-    pub orders: Vec<(String, String)>,
+    /// one per bot, in bot uuid order.
+    pub orders: Vec<OrderOut>,
+    pub caps: Caps,
     input: u64,
     input_at: i64,
     /// C `g_order_dirty` inverted (a fresh state is dirty).
@@ -721,8 +798,16 @@ struct OrdSrv {
 struct OrdBot {
     uuid: String,
     origin: String,
-    first: usize,
-    n: usize,
+    /// the address it dials IRC from (vhost, else its link's), IPv6 as its
+    /// /64; "" = unknown
+    src: String,
+    /// server it is on now
+    seat: Option<usize>,
+    /// None = unplaced
+    first: Option<usize>,
+    /// rank order, best first
+    rk: Vec<usize>,
+    /// the order
     pos: Vec<usize>,
 }
 
@@ -754,20 +839,132 @@ fn ord_hash(bot: &str, srv: &str, k: i32) -> u64 {
     v
 }
 
-/// The host of a "nick!ident@host" mask, lower-cased; "" without one.
+/// The origin of a "nick!ident@host" mask: "" without a host; an IPv6
+/// address as its /64 ("2001:db8:1:2::/64"), anything else lower-cased (an
+/// IPv4 address is its own /32).  What an ircd counts clones by.
 fn ord_origin(mask: &str) -> String {
     match mask.rfind('@') {
         Some(at) if at + 1 < mask.len() => {
-            let h = &mask.as_bytes()[at + 1..];
-            let h = &h[..h.len().min(MAX_MASK_LEN - 1)];
+            let host = &mask[at + 1..];
+            if host.contains(':')
+                && let Ok(a6) = host.parse::<std::net::Ipv6Addr>()
+            {
+                let s = a6.segments();
+                return format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]);
+            }
+            let h = &host.as_bytes()[..host.len().min(MAX_MASK_LEN - 1)];
             String::from_utf8_lossy(&h.to_ascii_lowercase()).into_owned()
         }
         _ => String::new(),
     }
 }
 
-/// The inputs, sorted; (servers, bots, gap, digest).
-fn ord_inputs(state: &HubState) -> (Vec<OrdSrv>, Vec<OrdBot>, i32, u64) {
+/// Two bots of one host: the same IRC-visible host (h| mask), or the same
+/// address they dial IRC from (vhost, else their link's address: known
+/// before a new bot's first connect).  Bots with different vhosts on one
+/// machine differ in both.  A bot with neither is its own.
+fn ord_siblings(a: &OrdBot, b: &OrdBot) -> bool {
+    (!a.origin.is_empty() && a.origin == b.origin) || (!a.src.is_empty() && a.src == b.src)
+}
+
+/// An address as maxperhost counts it: IPv6 as its /64, IPv4 as is; "" for
+/// anything else.
+fn ord_addr_key(ip: &str) -> String {
+    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+        return ip.to_string();
+    }
+    match ip.parse::<std::net::Ipv6Addr>() {
+        Ok(a6) => {
+            let s = a6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// The address a bot dials IRC from, as maxperhost counts it: its reported
+/// vhost (CMD_BOT_IRC_SRC), else the address its hub link comes from; its
+/// own link here first, else the newest roster row.  Known before the bot's
+/// first IRC connect, unlike its h| mask.
+fn ord_src(state: &HubState, bot_uuid: &str) -> String {
+    if let Some(c) = state
+        .clients
+        .iter()
+        .find(|c| c.typ == ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid)
+    {
+        return ord_addr_key(if c.bot_irc_src.is_empty() {
+            &c.ip
+        } else {
+            &c.bot_irc_src
+        });
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for r in &state.roster {
+        if r.bot_uuid != bot_uuid || r.reported_at < at {
+            continue;
+        }
+        at = r.reported_at;
+        out = ord_addr_key(if r.src.is_empty() { &r.ip } else { &r.src });
+    }
+    out
+}
+
+/// The maxperhost an unset network gets: the least that places every bot,
+/// the most bots of one origin over the usable servers rounded up, 1 at
+/// least.
+fn ord_need(bots: &[OrdBot], ns: usize) -> i32 {
+    let mut need = 1usize;
+    if ns == 0 {
+        return 1;
+    }
+    for b in 0..bots.len() {
+        // counted at the first bot of its origin
+        if (0..b).any(|o| ord_siblings(&bots[o], &bots[b])) {
+            continue;
+        }
+        let c = (0..bots.len())
+            .filter(|&o| o == b || ord_siblings(&bots[o], &bots[b]))
+            .count();
+        need = need.max(c.div_ceil(ns));
+    }
+    need.min(pool_rec::POOL_MAX_MAX as usize) as i32
+}
+
+/// The hub's maxperhost: (value, set) - set when hs|maxperhost is stamped;
+/// unset, the test hook's value, else `need`.  0 = off.
+fn ord_mph(state: &HubState, need: i32) -> (i32, bool) {
+    if state.maxperhost_ts > 0 {
+        return (state.maxperhost_setting, true);
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        // A testnet has every bot on one host: tests that add bots later
+        // would find them unplaced.  test_64 sets maxperhost itself.
+        if let Ok(v) = std::env::var("IRCHUB_TEST_POOL_MPH")
+            && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            let n = crate::cstr::atoi(&v);
+            if n <= pool_rec::POOL_MAX_MAX {
+                return (n, false);
+            }
+        }
+    }
+    (need, false)
+}
+
+struct OrdIn {
+    srv: Vec<OrdSrv>,
+    bots: Vec<OrdBot>,
+    gap: i32,
+    mph: i32,
+    mph_set: bool,
+    need: i32,
+    digest: u64,
+}
+
+/// The inputs, sorted, and their digest.
+fn ord_inputs(state: &HubState) -> OrdIn {
     let mut srv: Vec<OrdSrv> = Vec::new();
     for e in &state.global_entries {
         if srv.len() >= MAX_POOL_SERVERS {
@@ -803,33 +1000,91 @@ fn ord_inputs(state: &HubState) -> (Vec<OrdSrv>, Vec<OrdBot>, i32, u64) {
             .rfind(|e| e.key == "h")
             .map(|e| ord_origin(&e.value))
             .unwrap_or_default();
+        // its seat: up on IRC on a usable entry
+        let (w, ent) = bot_link(state, &b.uuid);
+        let seat = if w == "up" && !ent.is_empty() {
+            srv.iter().position(|s| s.uuid == ent)
+        } else {
+            None
+        };
         bots.push(OrdBot {
             uuid: trunc_string(&b.uuid, 64),
             origin,
-            first: 0,
-            n: 0,
+            src: ord_src(state, &b.uuid),
+            seat,
+            first: None,
+            rk: Vec::new(),
             pos: Vec::new(),
         });
     }
     bots.sort_by(|a, b| a.uuid.cmp(&b.uuid));
     let gap = net_get(state, POOL_DEFAULT_NET).0.pace_gap;
+    let need = ord_need(&bots, srv.len());
+    let (mph, mph_set) = ord_mph(state, need);
     let mut h: u64 = 14695981039346656037;
-    h = fnv64(h, &format!("g{gap}\n"));
+    h = fnv64(h, &format!("g{gap}|m{mph}\n"));
     for s in &srv {
         h = fnv64(fnv64(h, &s.uuid), &format!("|{}|{}\n", s.weight, s.max));
     }
     for b in &bots {
-        h = fnv64(fnv64(fnv64(h, &b.uuid), "|"), &b.origin);
+        let seat = b.seat.map_or(-1, |s| s as i64);
+        h = fnv64(
+            fnv64(
+                fnv64(fnv64(fnv64(fnv64(h, &b.uuid), "|"), &b.origin), "|"),
+                &b.src,
+            ),
+            &format!("|{seat}\n"),
+        );
     }
-    (srv, bots, gap, h)
+    OrdIn {
+        srv,
+        bots,
+        gap,
+        mph,
+        mph_set,
+        need,
+        digest: h,
+    }
 }
 
-/// Two bots of one origin.  A bot with no published mask is its own.
-fn ord_siblings(a: &OrdBot, b: &OrdBot) -> bool {
-    !a.origin.is_empty() && a.origin == b.origin
+/// Bot b may have server s under maxperhost: its siblings' firsts there (of
+/// the bots before b while firsts are being given, of all of them after)
+/// stay under mph.  mph 0 = no cap.  Config only: where bots sit now filters
+/// the order a bot is sent (ord_seat_ok), never the order itself.
+fn ord_hard_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32, all_firsts: bool) -> bool {
+    if mph <= 0 {
+        return true;
+    }
+    let n = (0..bots.len())
+        .filter(|&o| {
+            o != b
+                && ord_siblings(&bots[o], &bots[b])
+                && (all_firsts || o < b)
+                && bots[o].first == Some(s)
+        })
+        .count();
+    (n as i64) < i64::from(mph)
 }
 
-fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot]) {
+/// Bot b may dial server s now: its siblings on s, plus those off IRC that
+/// have s first (they go there next), stay under mph.  A connected bot does
+/// not move, so one off its first, or over a cap lowered under it, holds its
+/// server until it leaves.
+fn ord_seat_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32) -> bool {
+    if mph <= 0 {
+        return true;
+    }
+    let n = (0..bots.len())
+        .filter(|&o| {
+            o != b
+                && ord_siblings(&bots[o], &bots[b])
+                && (bots[o].seat == Some(s) || (bots[o].seat.is_none() && bots[o].first == Some(s)))
+        })
+        .count();
+    (n as i64) < i64::from(mph)
+}
+
+fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
     let ns = srv.len();
     let nb = bots.len();
     // rank: each bot's servers by score, best first (ties: server uuid).
@@ -854,78 +1109,112 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot]) {
             }
             rank[j] = s;
         }
-        b.pos = rank;
-        b.n = 0;
+        b.rk = rank;
+        b.first = None;
+        b.pos = Vec::new();
     }
     let wsum: i64 = srv.iter().map(|s| i64::from(s.weight)).sum();
     let mut load = vec![0i64; ns];
-    let cap: Vec<i64> = srv
+    // the share: floor(nb * w / W) each (capped by max), and the bots that
+    // leave over (`extra`, fewer than the servers) one more on as many
+    // servers, first come: equal weights land within one of even (7 on 3:
+    // 3,2,2, never 3,3,1).  A new order moves no connected bot, so a tight
+    // bound costs nothing.
+    let base: Vec<i64> = srv
         .iter()
         .map(|s| {
-            // the exact share ceil(nb * w / W), at least 1: a new order moves
-            // no connected bot, so a tight bound costs nothing
             let mut c = if wsum > 0 {
-                (nb as i64 * i64::from(s.weight) + wsum - 1) / wsum
+                nb as i64 * i64::from(s.weight) / wsum
             } else {
                 nb as i64
             };
-            if c < 1 {
-                c = 1;
-            }
             if s.max > 0 && c > i64::from(s.max) {
                 c = i64::from(s.max);
             }
             c
         })
         .collect();
-    // first: rank order, preferring (no sibling, under cap) > (no sibling) >
-    // (under cap) > best.
+    let given: i64 = base.iter().sum();
+    let mut extra = (nb as i64 - given).max(0);
+    // first: rank order within maxperhost, by class (see the top).
     for b in 0..nb {
-        let mut pick: [Option<usize>; 4] = [None; 4];
+        let mut pick: [Option<usize>; 5] = [None; 5];
         for r in 0..ns {
-            let s = bots[b].pos[r];
-            let sib = (0..b).any(|o| ord_siblings(&bots[o], &bots[b]) && bots[o].first == s);
-            let under = load[s] < cap[s];
+            let s = bots[b].rk[r];
+            if !ord_hard_ok(bots, b, s, mph, false) {
+                continue;
+            }
+            let sib = (0..b).any(|o| ord_siblings(&bots[o], &bots[b]) && bots[o].first == Some(s));
+            let max = i64::from(srv[s].max);
+            let room = srv[s].max <= 0 || load[s] < max;
+            let under = load[s] < base[s] || (load[s] == base[s] && extra > 0 && room);
             let cls = if !sib && under {
                 0
-            } else if !sib {
+            } else if !sib && room {
                 1
             } else if under {
                 2
-            } else {
+            } else if room {
                 3
+            } else {
+                4
             };
+            if cls == 4
+                && let Some(q) = pick[4]
+            {
+                // least over its max for its weight: (over + 1) / weight
+                let a = (load[s] - max + 1) * i64::from(srv[q].weight);
+                let c = (load[q] - i64::from(srv[q].max) + 1) * i64::from(srv[s].weight);
+                if a < c {
+                    pick[4] = Some(s);
+                }
+                continue;
+            }
             if pick[cls].is_none() {
                 pick[cls] = Some(s);
             }
         }
-        let f = pick.iter().flatten().next().copied().unwrap_or(0);
+        let f = pick.iter().flatten().next().copied();
         bots[b].first = f;
+        let Some(f) = f else {
+            continue; // unplaced
+        };
+        if load[f] >= base[f] && extra > 0 {
+            extra -= 1;
+        }
         load[f] += 1;
     }
     // the order: first, then position by position
     for b in 0..nb {
+        let Some(f) = bots[b].first else {
+            continue;
+        };
         let mut out: Vec<usize> = Vec::with_capacity(ns);
         let mut used = vec![false; ns];
-        let f = bots[b].first;
         out.push(f);
         used[f] = true;
-        for p in 1..ns {
-            // free of every earlier sibling at p > free of the siblings that
-            // share this bot's order so far (they lose their servers
-            // together) > any
-            let (mut take, mut mid, mut any) = (None, None, None);
+        for r in 0..ns {
+            let s = bots[b].rk[r];
+            if !used[s] && !ord_hard_ok(bots, b, s, mph, true) {
+                used[s] = true; // over maxperhost: never in its order
+            }
+        }
+        for p in out.len()..ns {
+            // tiers: free of every earlier sibling at p > free of the
+            // siblings that share this bot's order so far (they lose their
+            // servers together) > any; under max before over it within each
+            let mut tier: [Option<usize>; 6] = [None; 6];
             for r in 0..ns {
-                let s = bots[b].pos[r];
+                let s = bots[b].rk[r];
                 if used[s] {
                     continue;
                 }
-                if any.is_none() {
-                    any = Some(s);
-                }
                 let (mut held, mut close) = (false, false);
                 for o in 0..b {
-                    if !ord_siblings(&bots[o], &bots[b]) || bots[o].n <= p || bots[o].pos[p] != s {
+                    if !ord_siblings(&bots[o], &bots[b])
+                        || bots[o].pos.len() <= p
+                        || bots[o].pos[p] != s
+                    {
                         continue;
                     }
                     held = true;
@@ -933,31 +1222,177 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot]) {
                         close = true;
                     }
                 }
-                if !held {
-                    take = Some(s);
-                    break;
-                } else if !close && mid.is_none() {
-                    mid = Some(s);
+                let full = srv[s].max > 0 && load[s] >= i64::from(srv[s].max);
+                let t = (if !held {
+                    0
+                } else if !close {
+                    2
+                } else {
+                    4
+                }) + usize::from(full);
+                if tier[t].is_none() {
+                    tier[t] = Some(s);
                 }
             }
-            let t = take.or(mid).or(any).unwrap_or(0);
-            out.push(t);
-            used[t] = true;
+            let Some(take) = tier.iter().flatten().next().copied() else {
+                break;
+            };
+            out.push(take);
+            used[take] = true;
         }
-        // pos is reused as the final order (earlier bots' finals are read
-        // above through n > p)
+        // pos is the final order (earlier bots' finals are read above
+        // through len > p)
         bots[b].pos = out;
-        bots[b].n = ns;
+    }
+}
+
+/// One bot's R| line from `order`.
+fn ord_line(srv: &[OrdSrv], order: &[usize], slot: i32, slots: i32, gap: i32) -> Option<String> {
+    let slots = slots.clamp(1, pool_rec::POOL_ORDER_SLOTS_MAX);
+    let n = order.len().min(pool_rec::POOL_ORDER_MAX);
+    let mut o = pool_rec::PoolOrder {
+        generation: 0,
+        slot: slot.min(slots - 1),
+        slots,
+        gap,
+        ids: order[..n].iter().map(|&i| srv[i].uuid.clone()).collect(),
+    };
+    pool_rec::order_format(&mut o)
+}
+
+/// The caps after a recompute: overflow past max, unplaced bots, the hosts
+/// that force maxperhost above 1; logged once when each starts and ends.
+fn ord_caps(state: &mut HubState, inp: &OrdIn) {
+    let (srv, bots) = (&inp.srv, &inp.bots);
+    let ns = srv.len();
+    let mut c = Caps {
+        mph: inp.mph,
+        mph_set: inp.mph_set,
+        need: inp.need,
+        servers: ns as i64,
+        bots: bots.len() as i64,
+        ..Caps::default()
+    };
+    let mut load = vec![0i64; ns];
+    for b in bots {
+        if let Some(f) = b.first {
+            load[f] += 1;
+        }
+    }
+    for (s, sv) in srv.iter().enumerate() {
+        if sv.max <= 0 {
+            c.room = -1;
+        } else if c.room >= 0 {
+            c.room += i64::from(sv.max);
+        }
+        if sv.max > 0 && load[s] > i64::from(sv.max) {
+            c.over += load[s] - i64::from(sv.max);
+        }
+    }
+    for b in 0..bots.len() {
+        if (0..b).any(|o| ord_siblings(&bots[o], &bots[b])) {
+            continue; // counted at its first bot
+        }
+        let group: Vec<usize> = (0..bots.len())
+            .filter(|&o| o == b || ord_siblings(&bots[o], &bots[b]))
+            .collect();
+        let cnt = group.len() as i64;
+        let unpl = group.iter().filter(|&&o| bots[o].first.is_none()).count() as i64;
+        c.unplaced += unpl;
+        // named by its IRC-visible host, else the address it dials from
+        let label = if bots[b].origin.is_empty() {
+            &bots[b].src
+        } else {
+            &bots[b].origin
+        };
+        if (cnt > ns as i64 || unpl > 0) && c.hosts.len() < MPH_HOSTS_MAX && !label.is_empty() {
+            c.hosts.push(CapHost {
+                origin: label.clone(),
+                bots: cnt,
+                unplaced: unpl,
+                servers: ns as i64,
+            });
+        } else if unpl > 0 && label.is_empty() {
+            c.unplaced_nohost += unpl;
+        }
+    }
+    let prev = &state.pool_order.caps;
+    if c.over > 0 && prev.over == 0 {
+        crate::hlog_warning!(
+            "[POOL] Every server is at its max: {} bot{} over (room for {} of {})\n",
+            c.over,
+            if c.over == 1 { "" } else { "s" },
+            c.room,
+            c.bots
+        );
+    } else if c.over == 0 && prev.over > 0 {
+        crate::hlog_info!("[POOL] No server is over its max any more\n");
+    }
+    if c.unplaced > prev.unplaced {
+        // as C: "<origin> (<n>)" joined while it fits in 256 bytes
+        let mut hl = String::new();
+        for h in c.hosts.iter().filter(|h| h.unplaced > 0) {
+            let part = format!(
+                "{}{} ({})",
+                if hl.is_empty() { "" } else { ", " },
+                h.origin,
+                h.unplaced
+            );
+            if hl.len() + part.len() >= 256 {
+                break;
+            }
+            hl.push_str(&part);
+        }
+        crate::hlog_warning!(
+            "[POOL] {} bot{} unplaced: maxperhost {} on every server; host{} {}\n",
+            c.unplaced,
+            if c.unplaced == 1 { "" } else { "s" },
+            c.mph,
+            if c.hosts.len() == 1 { "" } else { "s" },
+            if hl.is_empty() { "-" } else { hl.as_str() }
+        );
+    } else if c.unplaced == 0 && prev.unplaced > 0 {
+        crate::hlog_info!(
+            "[POOL] Every bot has a server again (maxperhost {})\n",
+            c.mph
+        );
+    }
+    state.pool_order.caps = c;
+}
+
+/// An unset maxperhost, once this hub has been up MPH_SETTLE (its config has
+/// synced): stamped at the value that places every bot now, so later bots
+/// do not raise it.  Every hub computes the same value from the same input;
+/// a tie keeps the greater.
+fn ord_mph_settle(state: &mut HubState, now: i64, ns: usize, nb: usize, need: i32) {
+    if state.maxperhost_ts > 0 || ns == 0 || nb == 0 || now - state.hub_started < MPH_SETTLE {
+        return;
+    }
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("IRCHUB_TEST_POOL_MPH").is_some() {
+        return;
+    }
+    crate::revoke::gsetting_set(state, "maxperhost", need);
+    if let Some(line) = crate::revoke::gsetting_format(state, "maxperhost") {
+        crate::mesh::broadcast_sync_to_peers(state, &line, -1);
+    }
+    if need > 1 {
+        crate::hlog_warning!(
+            "[POOL] maxperhost set to {need}: a host has more bots than there are servers \
+             (server list names it; add servers or set maxperhost=1)\n"
+        );
+    } else {
+        crate::hlog_info!("[POOL] maxperhost set to 1: every host has a server per bot\n");
     }
 }
 
 /// Recompute when the inputs changed and held still; true when any order
 /// changed (the caller pushes configs).
 fn ord_refresh(state: &mut HubState, now: i64) -> bool {
-    let (srv, mut bots, gap, digest) = ord_inputs(state);
+    let mut inp = ord_inputs(state);
     let os = &mut state.pool_order;
-    if digest != os.input {
-        os.input = digest;
+    if inp.digest != os.input {
+        os.input = inp.digest;
         os.input_at = now;
         os.clean = false;
         return false;
@@ -966,36 +1401,56 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
         return false;
     }
     os.clean = true;
-    let ns = srv.len();
-    let mut next: Vec<(String, String)> = Vec::new();
+    let ns = inp.srv.len();
+    let mut next: Vec<OrderOut> = Vec::new();
     if ns > 0 {
-        ord_compute(&srv, &mut bots);
+        ord_compute(&inp.srv, &mut inp.bots, inp.mph);
+        let (srv, bots) = (&inp.srv, &inp.bots);
         let nb = bots.len();
         for b in 0..nb {
             let (mut slot, mut slots) = (0i32, 0i32);
-            for x in 0..nb {
-                let same = x == b
-                    || (ord_siblings(&bots[x], &bots[b]) && bots[x].pos[0] == bots[b].pos[0]);
-                slots += i32::from(same);
-                slot += i32::from(same && x < b);
+            if bots[b].first.is_some() {
+                for x in 0..nb {
+                    let same = x == b
+                        || (ord_siblings(&bots[x], &bots[b]) && bots[x].first == bots[b].first);
+                    slots += i32::from(same);
+                    slot += i32::from(same && x < b);
+                }
             }
-            let slots = slots.min(pool_rec::POOL_ORDER_SLOTS_MAX);
-            let slot = slot.min(slots - 1);
-            let n = bots[b].n.min(pool_rec::POOL_ORDER_MAX);
-            let mut o = pool_rec::PoolOrder {
-                generation: 0,
-                slot,
-                slots,
-                gap,
-                ids: bots[b].pos[..n]
-                    .iter()
-                    .map(|&i| srv[i].uuid.clone())
-                    .collect(),
+            // the order as sent to a 2.5.5 bot: the servers it may dial now
+            let now_order: Vec<usize> = bots[b]
+                .pos
+                .iter()
+                .copied()
+                .filter(|&s| ord_seat_ok(bots, b, s, inp.mph))
+                .collect();
+            let Some(line) = ord_line(srv, &now_order, slot, slots, inp.gap) else {
+                continue;
             };
-            if let Some(line) = pool_rec::order_format(&mut o) {
-                next.push((bots[b].uuid.clone(), line));
-            }
+            // a 2.5.4 bot dials what its order leaves out anyway and cannot
+            // take an empty one: the whole order, its rank order when unplaced
+            let legacy = if bots[b].pos.is_empty() {
+                ord_line(srv, &bots[b].rk, 0, 1, inp.gap)
+            } else {
+                ord_line(srv, &bots[b].pos, slot, slots, inp.gap)
+            };
+            let Some(legacy) = legacy else {
+                continue;
+            };
+            next.push(OrderOut {
+                uuid: bots[b].uuid.clone(),
+                line,
+                legacy,
+                first: bots[b]
+                    .first
+                    .map(|f| srv[f].uuid.clone())
+                    .unwrap_or_default(),
+            });
         }
+        ord_caps(state, &inp);
+        ord_mph_settle(state, now, ns, inp.bots.len(), inp.need);
+    } else {
+        state.pool_order.caps = Caps::default();
     }
     let os = &mut state.pool_order;
     let changed = next != os.orders;
@@ -1043,20 +1498,44 @@ pub fn default_pace() -> i32 {
     pool_rec::POOL_PACE_GAP_DEFAULT
 }
 
-/// hub_pool_order_line(): the R| value of a bot, None when it has none.
-pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a str> {
-    state
-        .pool_order
-        .orders
-        .iter()
-        .find(|(u, _)| u == bot_uuid)
-        .map(|(_, l)| l.as_str())
+fn order_out<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a OrderOut> {
+    state.pool_order.orders.iter().find(|o| o.uuid == bot_uuid)
 }
 
-/// hub_pool_order_first(): a bot's first server and its slot of slots.
+/// hub_pool_order_line(): the R| value of a bot, None when it has none.
+/// capped: the order a 2.5.5 bot keeps to (empty when unplaced); else the
+/// one for a 2.5.4 bot, which dials unnamed entries anyway.
+pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str, capped: bool) -> Option<&'a str> {
+    order_out(state, bot_uuid).map(|o| {
+        if capped {
+            o.line.as_str()
+        } else {
+            o.legacy.as_str()
+        }
+    })
+}
+
+/// hub_pool_order_first(): a bot's first server ("" = unplaced) and its slot
+/// of slots.
 pub fn order_first(state: &HubState, bot_uuid: &str) -> Option<(String, i32, i32)> {
-    let o = pool_rec::order_parse(order_line(state, bot_uuid)?)?;
-    Some((o.ids[0].clone(), o.slot, o.slots))
+    let out = order_out(state, bot_uuid)?;
+    let o = pool_rec::order_parse(&out.legacy)?;
+    Some((out.first.clone(), o.slot, o.slots))
+}
+
+/// hub_pool_caps(): the caps as the last order recompute saw them.
+pub fn caps(state: &HubState) -> &Caps {
+    &state.pool_order.caps
+}
+
+/// hub_pool_maxperhost(): maxperhost in force and whether it is stamped.
+pub fn maxperhost(state: &HubState) -> (i32, bool) {
+    let need = if state.pool_order.caps.need > 0 {
+        state.pool_order.caps.need
+    } else {
+        1
+    };
+    ord_mph(state, need)
 }
 
 /// hub_pool_order_place(): where a pool entry sits in a bot's computed order:
@@ -1066,23 +1545,19 @@ pub fn order_place(state: &HubState, bot_uuid: &str, entry: &str) -> Option<(i64
     if entry.is_empty() {
         return None;
     }
-    let o = pool_rec::order_parse(order_line(state, bot_uuid)?)?;
+    let o = pool_rec::order_parse(order_line(state, bot_uuid, true)?)?;
     let k = o.ids.iter().position(|x| x == entry)?;
     Some((k as i64 + 1, o.ids.len() as i64))
 }
 
-/// hub_pool_order_first_count(): how many bots have this server first.
+/// hub_pool_order_first_count(): how many bots have this server first (their
+/// order, not where they are).
 pub fn order_first_count(state: &HubState, srv_uuid: &str) -> i64 {
     state
         .pool_order
         .orders
         .iter()
-        .filter(|(_, l)| {
-            // "<gen>|<slot>|<slots>|<gap>|<first>,..."
-            l.splitn(5, '|')
-                .nth(4)
-                .is_some_and(|rest| rest.as_bytes().starts_with(srv_uuid.as_bytes()))
-        })
+        .filter(|o| !o.first.is_empty() && o.first == srv_uuid)
         .count() as i64
 }
 
@@ -1093,7 +1568,7 @@ pub fn order_bots(state: &HubState) -> Vec<String> {
         .orders
         .iter()
         .take(MAX_BOTS)
-        .map(|(u, _)| u.clone())
+        .map(|o| o.uuid.clone())
         .collect()
 }
 
@@ -1145,6 +1620,8 @@ pub struct Rebalance {
     pub by: String,
     /// moved once already: never again this run
     pub done: Vec<String>,
+    /// the wave took unplaced bots off IRC (plan §12)
+    pub leave_wave: bool,
 }
 
 /// CMD_BOT_MOVE to our bot `uuid` (a pool bot): true when it was ours.
@@ -1214,13 +1691,22 @@ pub fn peer_bot_move(state: &mut HubState, ci: usize, payload: &str) {
     }
 }
 
-/// A bot up on IRC on an entry that is not its first.
+/// A bot up on IRC on an entry that is not its first.  An unplaced bot (no
+/// server under maxperhost, plan §12) up on IRC is off too, with first "":
+/// force takes it off IRC.
 pub fn rebalance_off_first(state: &HubState, uuid: &str) -> bool {
     let Some((first, _, _)) = order_first(state, uuid) else {
         return false;
     };
     let (w, cur) = bot_link(state, uuid);
+    if first.is_empty() {
+        return w == "up";
+    }
     w == "up" && !cur.is_empty() && cur != first
+}
+
+fn order_unplaced(state: &HubState, uuid: &str) -> bool {
+    order_first(state, uuid).is_some_and(|f| f.0.is_empty())
 }
 
 fn rebalance_up_count(state: &HubState) -> usize {
@@ -1241,14 +1727,19 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
     }
     let gap = net_get(state, POOL_DEFAULT_NET).0.pace_gap;
     if !state.rebalance.wave.is_empty() {
-        // back = up on its first server again
-        let back = state
-            .rebalance
-            .wave
-            .iter()
-            .all(|u| !rebalance_off_first(state, u) && bot_link(state, u).0 == "up");
+        // back = up on its first server again (an unplaced bot: off IRC)
+        let back = state.rebalance.wave.iter().all(|u| {
+            !rebalance_off_first(state, u)
+                && (bot_link(state, u).0 == "up" || order_unplaced(state, u))
+        });
         let since = now - state.rebalance.wave_at;
-        if since < i64::from(gap) || since < 2 || (!back && since < REBALANCE_WAVE_WAIT) {
+        // after bots left, the orders that open up need a recompute and a push
+        let settle = if state.rebalance.leave_wave {
+            ORDER_SETTLE_AFTER_LEAVE
+        } else {
+            2
+        };
+        if since < i64::from(gap) || since < settle || (!back && since < REBALANCE_WAVE_WAIT) {
             return;
         }
         state.rebalance.wave.clear();
@@ -1257,23 +1748,32 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
     let size = (rebalance_up_count(state) / 4).clamp(1, REBALANCE_WAVE_MAX);
     let mut origins: Vec<String> = Vec::new();
     let mut wave: Vec<String> = Vec::new();
-    for u in &ids {
-        if wave.len() >= size {
+    // unplaced bots leave first (they free the room the others move into;
+    // leaving is no connect burst, so any number per host); then the moves
+    state.rebalance.leave_wave = false;
+    for pass in 0..2 {
+        if !wave.is_empty() {
             break;
         }
-        if !rebalance_off_first(state, u) {
-            continue;
+        for u in &ids {
+            if wave.len() >= size {
+                break;
+            }
+            if !rebalance_off_first(state, u) || (pass == 0) != order_unplaced(state, u) {
+                continue;
+            }
+            // moved once and still off: its first is not taking it
+            if state.rebalance.done.contains(u) {
+                continue;
+            }
+            let org = bot_origin(state, u);
+            if pass == 1 && !org.is_empty() && origins.contains(&org) {
+                continue;
+            }
+            origins.push(org);
+            wave.push(u.clone());
+            state.rebalance.leave_wave = pass == 0;
         }
-        // moved once and still off: its first is not taking it
-        if state.rebalance.done.contains(u) {
-            continue;
-        }
-        let org = bot_origin(state, u);
-        if !org.is_empty() && origins.contains(&org) {
-            continue;
-        }
-        origins.push(org);
-        wave.push(u.clone());
     }
     if wave.is_empty() {
         let rb = &state.rebalance;
@@ -1290,10 +1790,17 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
     }
     for u in &wave {
         let who = state.who('b', u);
-        crate::hlog_info!(
-            "[POOL] Rebalance wave {}: moving {who} to its first server\n",
-            state.rebalance.waves + 1
-        );
+        if state.rebalance.leave_wave {
+            crate::hlog_info!(
+                "[POOL] Rebalance wave {}: taking {who} off IRC (unplaced under maxperhost)\n",
+                state.rebalance.waves + 1
+            );
+        } else {
+            crate::hlog_info!(
+                "[POOL] Rebalance wave {}: moving {who} to its first server\n",
+                state.rebalance.waves + 1
+            );
+        }
         bot_move(state, u);
         if state.rebalance.done.len() < MAX_BOTS {
             state.rebalance.done.push(u.clone());
@@ -1453,21 +1960,9 @@ mod tests {
         ("c0000000-0000-4000-8000-000000000007", ""),
     ];
 
-    #[test]
-    fn order_compute_matches_c() {
-        // expected from hub_pool.c's ord_compute (a C harness), which the
-        // Python mirror (scratchpad sim/order.py) agrees with: (slot, order)
-        let want: [(usize, [usize; 3]); 9] = [
-            (0, [1, 2, 0]),
-            (0, [2, 1, 0]),
-            (0, [0, 1, 2]),
-            (1, [1, 0, 2]),
-            (2, [1, 2, 0]),
-            (0, [1, 2, 0]),
-            (0, [0, 1, 2]),
-            (0, [1, 0, 2]),
-            (0, [0, 2, 1]),
-        ];
+    /// (slot, order) per VEC_BOTS bot from hub_pool.c's ord_compute (a C
+    /// harness built from the file, 2026-11-30), at maxperhost `mph`.
+    fn order_vs_c(mph: i32, want: &[(usize, &[usize])]) {
         let srv: Vec<OrdSrv> = VEC_SRV
             .iter()
             .map(|(u, w, m)| OrdSrv {
@@ -1481,22 +1976,62 @@ mod tests {
             .map(|(u, o)| OrdBot {
                 uuid: (*u).into(),
                 origin: (*o).into(),
-                first: 0,
-                n: 0,
+                src: String::new(),
+                seat: None,
+                first: None,
+                rk: Vec::new(),
                 pos: Vec::new(),
             })
             .collect();
-        ord_compute(&srv, &mut bots);
+        ord_compute(&srv, &mut bots, mph);
         for (b, (slot, order)) in want.iter().enumerate() {
             let got = (0..b)
-                .filter(|&x| ord_siblings(&bots[x], &bots[b]) && bots[x].pos[0] == bots[b].pos[0])
+                .filter(|&x| {
+                    bots[b].first.is_some()
+                        && ord_siblings(&bots[x], &bots[b])
+                        && bots[x].first == bots[b].first
+                })
                 .count();
             assert_eq!(
                 (got, bots[b].pos.as_slice()),
-                (*slot, &order[..]),
-                "bot {b}"
+                (*slot, *order),
+                "bot {b} at maxperhost {mph}"
             );
         }
+    }
+
+    #[test]
+    fn order_compute_matches_c() {
+        order_vs_c(
+            0,
+            &[
+                (0, &[1, 0, 2]),
+                (0, &[2, 1, 0]),
+                (0, &[0, 2, 1]),
+                (1, &[1, 2, 0]),
+                (2, &[1, 0, 2]),
+                (0, &[1, 0, 2]),
+                (0, &[0, 1, 2]),
+                (0, &[1, 0, 2]),
+                (0, &[0, 1, 2]),
+            ],
+        );
+        // maxperhost 1: host-a's five bots on three servers, two unplaced;
+        // a placed bot's order holds no server another of its host has first
+        order_vs_c(
+            1,
+            &[
+                (0, &[1]),
+                (0, &[2]),
+                (0, &[0]),
+                (0, &[]),
+                (0, &[]),
+                (0, &[1, 2]),
+                (0, &[0, 2]),
+                (0, &[1, 0, 2]),
+                (0, &[1, 0, 2]),
+            ],
+        );
     }
 
     #[test]
@@ -1545,11 +2080,109 @@ mod tests {
         let firsts: i64 = su.iter().map(|u| order_first_count(&s, u)).sum();
         assert_eq!(firsts, 5);
         let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
-        assert!(p.contains(&format!("R|{}|0\n", order_line(&s, VEC_BOTS[0].0).unwrap())));
+        assert!(p.contains(&format!(
+            "R|{}|0\n",
+            order_line(&s, VEC_BOTS[0].0, false).unwrap()
+        )));
         // same input: no recompute counts as a change
         s.bot_config_pending = false;
         order_tick(&mut s, 1010);
         assert!(!s.bot_config_pending);
+    }
+
+    #[test]
+    fn origin_v4_v6_name() {
+        assert_eq!(ord_origin("a!b@1.2.3.4"), "1.2.3.4");
+        assert_eq!(ord_origin("a!b@2001:DB8:1:2:3::9"), "2001:db8:1:2::/64");
+        assert_eq!(ord_origin("a!b@Host.Example"), "host.example");
+        assert_eq!(ord_origin("a!b"), "");
+        // the IRC source: IPv4 as is, IPv6 as its /64, else nothing
+        assert_eq!(ord_addr_key("10.0.0.7"), "10.0.0.7");
+        assert_eq!(ord_addr_key("2001:db8:1:2::77"), "2001:db8:1:2::/64");
+        assert_eq!(ord_addr_key("host.example"), "");
+        // siblings by the address they dial IRC from, before any h| mask
+        let mk = |o: &str, s: &str| OrdBot {
+            uuid: String::new(),
+            origin: o.into(),
+            src: s.into(),
+            seat: None,
+            first: None,
+            rk: Vec::new(),
+            pos: Vec::new(),
+        };
+        assert!(ord_siblings(
+            &mk("", "10.0.0.7"),
+            &mk("h.example", "10.0.0.7")
+        ));
+        assert!(ord_siblings(
+            &mk("h.example", "10.0.0.7"),
+            &mk("h.example", "10.0.0.8")
+        ));
+        assert!(!ord_siblings(
+            &mk("a.example", "10.0.0.7"),
+            &mk("b.example", "10.0.0.8")
+        ));
+        assert!(!ord_siblings(&mk("", ""), &mk("", "")));
+    }
+
+    #[test]
+    fn maxperhost_caps_firsts_and_orders() {
+        let srv: Vec<OrdSrv> = VEC_SRV
+            .iter()
+            .map(|(u, _, _)| OrdSrv {
+                uuid: (*u).into(),
+                weight: 1,
+                max: 0,
+            })
+            .collect();
+        let mk = |n: usize| -> Vec<OrdBot> {
+            VEC_BOTS[..n]
+                .iter()
+                .map(|(u, _)| OrdBot {
+                    uuid: (*u).into(),
+                    origin: "1.2.3.4".into(),
+                    src: String::new(),
+                    seat: None,
+                    first: None,
+                    rk: Vec::new(),
+                    pos: Vec::new(),
+                })
+                .collect()
+        };
+        // five bots of one host on three servers, maxperhost 1: three placed
+        // on three different servers, two unplaced with empty orders
+        let mut bots = mk(5);
+        ord_compute(&srv, &mut bots, 1);
+        let firsts: Vec<usize> = bots.iter().filter_map(|b| b.first).collect();
+        assert_eq!(firsts.len(), 3);
+        let mut d = firsts.clone();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), 3);
+        assert!(
+            bots.iter()
+                .filter(|b| b.first.is_none())
+                .all(|b| b.pos.is_empty())
+        );
+        // each placed bot's order holds its first only: the others are full
+        for b in bots.iter().filter(|b| b.first.is_some()) {
+            assert_eq!(b.pos.len(), 1);
+        }
+        assert_eq!(ord_need(&bots, 3), 2);
+        // maxperhost 2: everyone placed, no server first of more than two
+        let mut bots = mk(5);
+        ord_compute(&srv, &mut bots, 2);
+        assert!(bots.iter().all(|b| b.first.is_some()));
+        for s in 0..3 {
+            assert!(bots.iter().filter(|b| b.first == Some(s)).count() <= 2);
+        }
+        // a sibling seated on a bot's first keeps it out of what it may dial
+        let mut bots = mk(2);
+        ord_compute(&srv, &mut bots, 1);
+        let f0 = bots[0].first.unwrap();
+        bots[1].seat = Some(f0);
+        assert!(!ord_seat_ok(&bots, 0, f0, 1));
+        assert!(ord_seat_ok(&bots, 0, f0, 0));
     }
 
     #[test]

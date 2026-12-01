@@ -252,7 +252,9 @@ impl H {
         let mut want = [0u8; 32];
         let mut known = false;
         let mut owner = String::new();
+        let mut ncreds = usize::MAX;
         if let Ok(p) = self.ctx.shared.lock() {
+            ncreds = p.creds.len();
             for c in &p.creds {
                 if !known && c.name == user {
                     want = c.ed_pub;
@@ -285,6 +287,13 @@ impl H {
             self.refuse_note(
                 Refuse::WrongKey,
                 "the key offered is not this admin's".into(),
+            );
+        } else if ncreds == 0 {
+            // a hub set up to join a network has none until it first links
+            self.refuse_note(
+                Refuse::Unknown,
+                "this hub has no admins yet (it takes them from its network when it first links)"
+                    .into(),
             );
         } else {
             self.refuse_note(

@@ -217,11 +217,17 @@ fn hex32(h: &[u8; 32]) -> String {
 /// PULL, `bot resync`).  Plan §4.3a: the one queued frame always has base S;
 /// S moves only when a frame is written (`queue::cfg_frame_written`).
 pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
-    // The first config of a link waits for the bot's version (CFG_FIRST_HOLD):
-    // released by its presence or by flush_bot_config.
+    // 2.5.5: nothing to a bot held for a hub this network never knew, or
+    // sealed into another network.
+    if state.clients[ci].foreign_hold || state.clients[ci].net_mismatch {
+        return;
+    }
+    // The first config of a link waits for the bot's version and for its hl|
+    // to be looked at (stored, or its first push; 2.5.5), CFG_FIRST_HOLD at
+    // most: released by its presence / push or by flush_bot_config.
     if !state.clients[ci].cfg_hold_done {
         let c = &mut state.clients[ci];
-        if c.bot_version.is_empty() {
+        if c.bot_version.is_empty() || !c.hl_checked {
             if c.cfg_hold_at == 0 {
                 c.cfg_hold_at = crate::cstr::now();
                 state.cfg_holds += 1;
@@ -629,6 +635,92 @@ fn push_proto(payload: &str) -> i64 {
         .unwrap_or(-1)
 }
 
+/// The value of a push's hl| line; None when it has none (or one too long to
+/// be valid).
+fn push_hl(payload: &str) -> Option<&str> {
+    payload
+        .split('\n')
+        .find_map(|l| l.strip_prefix("hl|"))
+        .filter(|v| v.len() <= HL_VALUE_MAX)
+}
+
+/// Store a bot's hl| (when it changed) and pass it to the peers.
+fn bot_hl_store(state: &mut HubState, ci: usize, v: &str) {
+    // opt 'F': the store holds still for a held bot too (only n| / h| move)
+    if upgrade::config_frozen(state) {
+        return;
+    }
+    let id = state.clients[ci].id.clone();
+    let fd = state.clients[ci].fd;
+    let Some(b) = state.bots.iter().find(|b| b.uuid == id) else {
+        return;
+    };
+    let cur = b
+        .entries
+        .iter()
+        .find(|e| e.key == "hl")
+        .map(|e| (e.value.clone(), e.timestamp));
+    if !storage::hublist_valid(v) || cur.as_ref().is_some_and(|(cv, _)| cv == v) {
+        return;
+    }
+    let ts = crate::state::lww_next_ts(cur.map_or(0, |(_, t)| t));
+    if !storage::update_entry(state, &id, "hl", v, "", "", ts) {
+        return;
+    }
+    let line = format!("b|{id}|hl|{v}|{ts}\n");
+    if line.len() < HL_LINE_MAX + 8 {
+        crate::mesh::broadcast_sync_to_peers(state, &line, fd);
+    }
+    state.config_dirty = true;
+}
+
+/// 2.5.5: hold a bot whose hl| names a hub key this network never knew
+/// (`netid::hl_unknown`), lift the hold once it no longer does.  A held bot
+/// gives nothing to the store and gets no config.
+pub fn bot_foreign_check(state: &mut HubState, ci: usize, hl: &str) {
+    let bad = crate::netid::hl_unknown(state, hl);
+    state.clients[ci].hl_checked = true;
+    match bad {
+        Some(bad) if !state.clients[ci].foreign_hold => {
+            state.clients[ci].foreign_hold = true;
+            if !state.clients[ci].hold_logged {
+                state.clients[ci].hold_logged = true;
+                crate::hlog_warning!(
+                    "[NET] {} dials hub {bad}, which this network does not know: \
+                     its config is held (nothing taken from it, none sent)\n",
+                    state.who_client(ci)
+                );
+            }
+            // tell the bot which hubs, so its log says what to fix
+            client_send(&mut state.clients[ci], CMD_NET_HELD, &bad);
+        }
+        None if state.clients[ci].foreign_hold => {
+            state.clients[ci].foreign_hold = false;
+            state.clients[ci].hold_logged = false;
+            crate::hlog_info!(
+                "[NET] {}: every hub it dials is known now, config hold lifted\n",
+                state.who_client(ci)
+            );
+            client_send(&mut state.clients[ci], CMD_NET_HELD, "");
+            send_config_to_bot(state, ci, true);
+        }
+        _ => {}
+    }
+}
+
+pub fn bot_foreign_recheck(state: &mut HubState) {
+    for ci in 0..state.clients.len() {
+        let c = &state.clients[ci];
+        if c.typ != ClientType::Bot || !c.authenticated || c.retiring {
+            continue;
+        }
+        let id = c.id.clone();
+        if let Some(hl) = state.bot_entry(&id, "hl").map(str::to_string) {
+            bot_foreign_check(state, ci, &hl);
+        }
+    }
+}
+
 fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
     if state.clients[ci].typ != ClientType::Bot || !state.clients[ci].authenticated {
         crate::hlog_warning!("[HUB] Rejected config push from non-bot client\n");
@@ -689,6 +781,42 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
         );
         state.clients[ci].refused = true;
         return;
+    }
+
+    // 2.5.5 network id: a bot sealed into another network is refused, and one
+    // whose hl| names a hub this network never knew is held -- only its hl|
+    // is taken (bot_hl_store), so the console can say why.
+    if state.clients[ci].net_mismatch {
+        return;
+    }
+    // A bot sends one ni| and one hl|; the hold and network checks read only
+    // the first, so a second (a clean one, then a foreign one) is refused.
+    let count = |pfx: &str| payload.split('\n').filter(|l| l.starts_with(pfx)).count();
+    if count("ni|") > 1 || count("hl|") > 1 {
+        crate::hlog_warning!(
+            "[NET] {} pushed more than one ni|/hl| line: push ignored\n",
+            state.who_client(ci)
+        );
+        return;
+    }
+    if !crate::netid::bot_ok(state, ci, payload) {
+        state.clients[ci].net_mismatch = true;
+        crate::netid::send_bot(state, ci); // again: it drops the link on it
+        return;
+    }
+    {
+        let hl = push_hl(payload);
+        if let Some(v) = hl {
+            bot_foreign_check(state, ci, v);
+        }
+        state.clients[ci].hl_checked = true;
+        if state.clients[ci].foreign_hold {
+            if let Some(v) = hl {
+                bot_hl_store(state, ci, v);
+            }
+            state.clients[ci].pushed = true;
+            return;
+        }
     }
 
     let work_buf = trunc_string(payload, MAX_BUFFER);
@@ -1115,6 +1243,21 @@ fn process_bot_delta(state: &mut HubState, ci: usize, payload: &str) {
         ts = now();
     }
 
+    // 2.5.5 network id: an hl| delta is looked at first; a held bot's other
+    // deltas are not taken.
+    if key == "hl" {
+        bot_foreign_check(state, ci, &val);
+    }
+    if state.clients[ci].net_mismatch {
+        return;
+    }
+    if state.clients[ci].foreign_hold {
+        if key == "hl" {
+            bot_hl_store(state, ci, &val);
+        }
+        return;
+    }
+
     // Change 3 — opt 'h' (OPT_HUB_ONLY_MUTATIONS): the delta path bypasses
     // the reject-list that process_bot_config_push enforces, letting a
     // compromised bot mutate hub-authoritative records (a/o/m/c/p) that the
@@ -1392,6 +1535,12 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
         }
         CMD_BOT_PRESENCE => presence::process_bot_presence(state, ci, payload),
         CMD_SERVER_REPORT => crate::pool::server_report(state, ci, payload),
+        CMD_BOT_IRC_SRC => {
+            if crate::pool::irc_src(state, ci, payload) {
+                presence::roster_mark_dirty(state, true);
+                presence::presence_event(state);
+            }
+        }
         CMD_BOT_IRC_LINK => {
             if crate::pool::irc_link(state, ci, payload) {
                 presence::roster_mark_dirty(state, true);
@@ -1650,6 +1799,7 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
 
     state.clients[ci].peer_heard = true; // its signed hello was the first frame
     link_offer(state, ci, Some(&peer_uuid));
+    crate::netid::link_up(state, ci); // 2.5.5: our id before any sync
     crate::presence2::link_up(state, ci);
     crate::presence::roster_send_to_peer(state, ci);
 
@@ -1728,6 +1878,11 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         }
         CMD_PEER_SYNC => mesh::process_peer_sync(state, payload, fd, false),
         CMD_PEER_BCAST => mesh::process_peer_sync(state, payload, fd, true),
+        CMD_PEER_NETID => {
+            if !crate::netid::peer_rx(state, ci, payload) {
+                state.clients[ci].refused = true; // the dispatch drops the link
+            }
+        }
         CMD_SERVER_REPORT => crate::pool::peer_report(state, ci, payload),
         CMD_MESH_STATE => mesh::process_mesh_state(state, ci, payload),
         CMD_BOT_ROSTER => {
@@ -1746,7 +1901,13 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         CMD_BOT_MOVE_REQ => crate::admin::peer_bot_move_req(state, ci, payload),
         CMD_BOT_MOVE_ANS => crate::admin::peer_bot_move_ans(state, ci, payload),
         CMD_SYNC_DIGEST => mesh::process_sync_digest(state, ci, payload),
-        CMD_PRESENCE2 => crate::presence2::rx(state, ci, payload),
+        CMD_PRESENCE2 => {
+            crate::presence2::rx(state, ci, payload);
+            // its own h item names a version below the floor: refused
+            if !state.clients[ci].refused {
+                mesh::peer_sync_release(state, ci);
+            }
+        }
         CMD_HUB_ROLLCALL => crate::rollcall::peer_rollcall(state, ci, payload),
         CMD_HUB_ROLLCALL_ACK => crate::rollcall::peer_rollcall_ack(state, ci, payload),
         CMD_CHAN_FWD_REPLY => opflow::process_forward_chan_reply(state, ci, payload),

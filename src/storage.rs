@@ -748,7 +748,19 @@ pub fn generate_bot_payload(state: &HubState, uuid: &str) -> String {
         out.push_str(&format!("N|{d}|{d}|||0|{pace}|add|0\n"));
     }
     // R|: this bot's server order (pool.rs), stamp 0: computed, not stored.
-    if let Some(ord) = crate::pool::order_line(state, uuid) {
+    // a 2.5.5 bot keeps to its order (an empty one = unplaced); a 2.5.4 bot
+    // dials entries the order leaves out, and cannot take an empty one
+    let capped = state
+        .clients
+        .iter()
+        .rfind(|c| {
+            c.typ == crate::state::ClientType::Bot
+                && c.authenticated
+                && c.id == uuid
+                && !c.bot_version.is_empty()
+        })
+        .is_some_and(|c| crate::update::version_cmp(&c.bot_version, "2.5.5").is_ge());
+    if let Some(ord) = crate::pool::order_line(state, uuid, capped) {
         out.push_str(&format!("R|{ord}|0\n"));
     }
     // K|: what the bots saw on IRC, after the c| lines it hangs off.

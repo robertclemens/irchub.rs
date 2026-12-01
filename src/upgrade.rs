@@ -99,6 +99,7 @@ pub fn admin_cmd_mutates_config(cmd: u8) -> bool {
             | CMD_ADMIN_BAN
             | CMD_ADMIN_NET_SET
             | CMD_ADMIN_POOL
+            | CMD_ADMIN_NETWORK
     )
 }
 

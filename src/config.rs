@@ -198,6 +198,8 @@ pub fn write(state: &mut HubState) {
         "trust_loopback|{}\n",
         i32::from(state.trust_loopback)
     ));
+    // 2.5.5 network id + known-hub set (netid.rs)
+    buf.push_str(&crate::netid::format(state));
 
     // Network opt flags: opt|<letters>|<timestamp>.  Written whenever the
     // value has a timestamp, including a clear (opt||<ts>): without it a
@@ -783,6 +785,10 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
         let k = &line[..sep];
         let v = &line[sep + 1..];
 
+        // net_id| / hubkey| (2.5.5)
+        if crate::netid::load_line(state, k, v) {
+            continue;
+        }
         match k {
             "port" => state.port = crate::cstr::atoi(v),
             "bind_ip" => state.bind_ip = trunc_string(v, 64),
