@@ -376,6 +376,15 @@ pub fn peer_report(state: &mut HubState, ci: usize, payload: &str) {
     report_apply(state, fd, false, f[0], &who, f[1], f[2], f[3], f[4]);
 }
 
+/// hub_pool_link_why_ok(): CMD_BOT_IRC_LINK field 5 (2.5.5), the words a
+/// bot sends for an up link off its order's first server.
+pub fn link_why_ok(w: &str) -> bool {
+    matches!(
+        w,
+        "order" | "banned" | "throttled" | "wrongnet" | "failed" | "paced" | "jump" | "move"
+    )
+}
+
 /// hub_pool_link_word_ok().
 pub fn link_word_ok(w: &str) -> bool {
     matches!(w, "connecting" | "up" | "down" | "idle")
@@ -421,7 +430,7 @@ pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     if payload.len() >= POOL_NET_ID_MAX + POOL_UUID_LEN + POOL_LINK_WORD_MAX + 1100 {
         return false;
     }
-    let f: Vec<&str> = payload.splitn(4, '|').collect();
+    let f: Vec<&str> = payload.splitn(5, '|').collect();
     if f.len() < 3
         || !pool_rec::net_id_ok(f[0])
         || !link_word_ok(f[2])
@@ -437,14 +446,25 @@ pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
     // 4th field (2.5.4): the server's NETWORK=, "-" while unknown; a bad one
     // reads as unknown, the rest of the report still counts.
-    let net = if f.len() == 4 && f[3] != "-" && pool_rec::net_name_ok(f[3]) {
+    let net = if f.len() >= 4 && f[3] != "-" && pool_rec::net_name_ok(f[3]) {
         f[3]
     } else {
         ""
     };
     let ent = if f[1] == "-" { "" } else { f[1] };
+    // 5th field (2.5.5): why an up link is off its order's first; an unknown
+    // word reads as none
+    let why = if f.len() == 5 && link_why_ok(f[4]) {
+        f[4]
+    } else {
+        ""
+    };
     let c = &mut state.clients[ci];
-    let changed = c.bot_irc_entry != ent || c.bot_irc_link != f[2] || c.bot_irc_network != net;
+    let changed = c.bot_irc_entry != ent
+        || c.bot_irc_link != f[2]
+        || c.bot_irc_network != net
+        || c.bot_irc_why != why;
+    c.bot_irc_why = why.to_string();
     c.bot_irc_entry = ent.to_string();
     c.bot_irc_link = f[2].to_string();
     c.bot_irc_network = net.to_string();
@@ -1069,9 +1089,14 @@ fn ord_hard_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32, all_firsts: bool) 
 /// Bot b may dial server s now: its siblings on s, plus those off IRC that
 /// have s first (they go there next), stay under mph.  A connected bot does
 /// not move, so one off its first, or over a cap lowered under it, holds its
-/// server until it leaves.
+/// server until it leaves.  A bot already on its own first keeps it: a
+/// sibling still sitting there is the one leaving (it was sent an empty
+/// order for ~70 s after maxperhost=1, fixshort 2026-12-01).
 fn ord_seat_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32) -> bool {
     if mph <= 0 {
+        return true;
+    }
+    if bots[b].seat == Some(s) && bots[b].first == Some(s) {
         return true;
     }
     let n = (0..bots.len())
@@ -1523,6 +1548,23 @@ pub fn order_first(state: &HubState, bot_uuid: &str) -> Option<(String, i32, i32
     Some((out.first.clone(), o.slot, o.slots))
 }
 
+/// hub_pool_order_list(): a bot's whole order as computed (the 2.5.4 form:
+/// its rank order when unplaced) and, per entry, whether the order a 2.5.5
+/// bot is sent now keeps it (left out = its host at maxperhost there).  For
+/// `server order <bot>`: nothing beyond what every hub already holds.
+pub fn order_list(state: &HubState, bot_uuid: &str) -> Option<Vec<(String, bool)>> {
+    let out = order_out(state, bot_uuid)?;
+    let whole = pool_rec::order_parse(&out.legacy)?;
+    let line = pool_rec::order_parse(&out.line)?;
+    Some(
+        whole
+            .ids
+            .iter()
+            .map(|id| (id.clone(), line.ids.contains(id)))
+            .collect(),
+    )
+}
+
 /// hub_pool_caps(): the caps as the last order recompute saw them.
 pub fn caps(state: &HubState) -> &Caps {
     &state.pool_order.caps
@@ -1574,6 +1616,29 @@ pub fn order_bots(state: &HubState) -> Vec<String> {
 
 /// hub_pool_bot_link(): a bot's IRC link as this hub knows it (its own bot,
 /// else the roster): (link word, "" = unknown; the entry it is on).
+/// hub_pool_bot_link_why(): why a bot's up link is off its order's first,
+/// as the bot said (2.5.5 CMD_BOT_IRC_LINK field 5): its own link here,
+/// else the newest roster row -- the same one bot_link reads.  "" = none.
+pub fn bot_link_why(state: &HubState, bot_uuid: &str) -> String {
+    if let Some(c) = state
+        .clients
+        .iter()
+        .find(|c| c.typ == ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid)
+    {
+        return c.bot_irc_why.clone();
+    }
+    let mut why = String::new();
+    let mut at = 0;
+    for r in &state.roster {
+        if r.bot_uuid != bot_uuid || r.reported_at < at {
+            continue;
+        }
+        at = r.reported_at;
+        why = r.irc_why.clone();
+    }
+    why
+}
+
 pub fn bot_link(state: &HubState, bot_uuid: &str) -> (String, String) {
     if let Some(c) = state
         .clients

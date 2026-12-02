@@ -6524,7 +6524,7 @@ fn render_pool_net(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     );
 }
 
-/// server order: one row per bot, its first server and where it is now.
+/// server order: one row per bot, its assigned server and where it is now.
 fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let rows: Vec<&Crec> = rep.r.iter().filter(|c| c.is("order")).collect();
     let nr = rows.len() as i64;
@@ -6540,7 +6540,7 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         glyph(ctx, G_DOT),
         b" ",
         &offs,
-        b" off their first ",
+        b" off their assigned ",
         glyph(ctx, G_DOT),
     ]);
     if pace > 0 {
@@ -6560,7 +6560,7 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     }
     const COLS: [Col; 5] = [
         col("BOT", b'L', 1),
-        col("FIRST", b'L', 1),
+        col("ASSIGNED", b'L', 1),
         col("SLOT", b'R', 2),
         col("NOW ON", b'L', 1),
         col("UUID", b'L', 3),
@@ -6584,11 +6584,14 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             glyph(ctx, G_DASH).to_vec()
         };
         let link = c.rv("link").unwrap_or(b"");
-        let on = match c.rvs("on") {
+        let mut on = match c.rvs("on") {
             Some(o) if link == b"up" => snp(300, cat(&[o, b":", &num(c.rvi("on_port", 0))])),
             _ if !link.is_empty() => link.to_vec(),
             _ => b"not linked here".to_vec(),
         };
+        if let Some(why) = order_why_text(c.rv("why")) {
+            on = snp(300, cat(&[&on, b" (", why, b")"]));
+        }
         let nick: &[u8] = c.rvs("nick").unwrap_or(glyph(ctx, G_DASH));
         t.row(
             ctx,
@@ -6608,6 +6611,113 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         );
     }
     t.render(ctx, out);
+    render_pool_order_list(ctx, rep, out);
+}
+
+/// server order: why a bot is off its assigned server, from the record's
+/// why word (the bot's CMD_BOT_IRC_LINK field 5, or the hub's maxperhost).
+fn order_why_text(w: Option<&[u8]>) -> Option<&'static [u8]> {
+    match w? {
+        b"order" => Some(b"order changed"),
+        b"banned" => Some(b"assigned banned"),
+        b"throttled" => Some(b"assigned throttled"),
+        b"wrongnet" => Some(b"assigned wrong network"),
+        b"failed" => Some(b"assigned failed"),
+        b"paced" => Some(b"assigned paced"),
+        b"jump" => Some(b"jump"),
+        b"move" => Some(b"bot move"),
+        b"maxperhost" => Some(b"maxperhost"),
+        _ => None,
+    }
+}
+
+/// server order <bot>: its whole order after its row ("oent" records), and
+/// which of it the bot is sent now: a 2.5.5 bot is not sent a server where
+/// its host is at maxperhost; a 2.5.4 bot is sent all of it.
+fn render_pool_order_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let Some(row) = rep.r.iter().find(|c| c.is("order")) else {
+        return;
+    };
+    let ents: Vec<&Crec> = rep.r.iter().filter(|c| c.is("oent")).collect();
+    if ents.is_empty() {
+        return;
+    }
+    let n = ents.len() as i64;
+    let sent = ents.iter().filter(|c| c.rvb("sent")).count() as i64;
+    let who: &[u8] = row.rvs("nick").or(row.rv("uuid")).unwrap_or(b"?");
+    let ttl = snp(160, cat(&[b"Order of ", who]));
+    let (ns, ss) = (num(n), num(sent));
+    let right = if row.rvb("capped") {
+        snp(
+            160,
+            cat(&[
+                &ns,
+                b" server",
+                pl(n),
+                b" ",
+                glyph(ctx, G_DOT),
+                b" ",
+                &ss,
+                b" sent to the bot",
+            ]),
+        )
+    } else {
+        snp(
+            160,
+            cat(&[
+                &ns,
+                b" server",
+                pl(n),
+                b" ",
+                glyph(ctx, G_DOT),
+                b" a 2.5.4 bot: sent all of them",
+            ]),
+        )
+    };
+    title(ctx, out, &ttl, Some(&right));
+    const COLS: [Col; 4] = [
+        col("#", b'R', 1),
+        col("SERVER", b'L', 1),
+        col("SENT", b'L', 1),
+        col("NOTE", b'L', 2),
+    ];
+    let mut t = Tbl::new(&COLS, -1, 1, 1);
+    for c in ents {
+        let rank = num(c.rvi("rank", 0));
+        let srv = snp(
+            300,
+            cat(&[c.rv("host").unwrap_or(b"?"), b":", &num(c.rvi("port", 0))]),
+        );
+        let mut note: Vec<u8> = Vec::new();
+        if c.rvb("assigned") {
+            note.extend_from_slice(b"assigned");
+        }
+        if c.rvb("now") {
+            if !note.is_empty() {
+                note.push(b' ');
+                note.extend_from_slice(glyph(ctx, G_DOT));
+                note.push(b' ');
+            }
+            note.extend_from_slice(b"now on");
+        }
+        if c.rvb("held") {
+            if !note.is_empty() {
+                note.extend_from_slice(b", ");
+            }
+            note.extend_from_slice(b"host at maxperhost here");
+        }
+        if note.is_empty() {
+            note.extend_from_slice(glyph(ctx, G_DASH));
+        }
+        let sent: &[u8] = if c.rvb("sent") { b"yes" } else { b"no" };
+        t.row(
+            ctx,
+            if c.rvb("held") { RL_DIM } else { RL_NORMAL },
+            None,
+            &[Some(&rank), Some(&srv), Some(sent), Some(&note)],
+        );
+    }
+    t.render(ctx, out);
 }
 
 fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
@@ -6624,7 +6734,7 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 &num(bots),
                 b" bot",
                 pl(bots),
-                b" off their first server (",
+                b" off their assigned server (",
                 &num(leave),
                 b" unplaced: they leave IRC)",
             ]),
@@ -6638,7 +6748,7 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 &num(bots),
                 b" bot",
                 pl(bots),
-                b" off their first server",
+                b" off their assigned server",
             ]),
         )
     };
@@ -6653,7 +6763,7 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         ok(
             ctx,
             b"Nothing to move",
-            Some(b"every bot up is on its first server"),
+            Some(b"every bot up is on its assigned server"),
             out,
         );
     } else if st == b"stopped" {

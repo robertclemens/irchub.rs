@@ -4874,7 +4874,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
 
     if sub == "order" {
-        // order|[nick|uuid]: every bot's order (first server, delay), or one's
+        // order|[nick|uuid]: every bot's order (assigned server, slot), or one's: then its whole order too
         let ids = crate::pool::order_bots(state);
         r.ok("pool.order");
         r.kvi("pace", i64::from(net.pace_gap));
@@ -4916,11 +4916,50 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 r.kv("on", &cs.host);
                 r.kvi("on_port", i64::from(cs.port));
             }
-            r.kvi(
-                "off",
-                i64::from(w == "up" && !cur.is_empty() && !first.is_empty() && cur != first),
-            );
+            let off = w == "up" && !cur.is_empty() && !first.is_empty() && cur != first;
+            r.kvi("off", i64::from(off));
+            // the whole order, and which of it the bot is sent now (a 2.5.4
+            // bot is sent all of it)
+            let list = crate::pool::order_list(state, u);
+            let ver = pool_bot_version(state, u);
+            let capped = ver.is_empty() || crate::update::version_cmp(&ver, "2.5.5").is_ge();
+            if off {
+                // why it is off its assigned server: its host fills that one
+                // under maxperhost (this hub sees it), else what the bot said
+                let mut why = crate::pool::bot_link_why(state, u);
+                if capped
+                    && list
+                        .as_ref()
+                        .is_some_and(|l| l.iter().any(|(id, sent)| *id == first && !*sent))
+                {
+                    why = "maxperhost".to_string();
+                }
+                if !why.is_empty() {
+                    r.kv("why", &why);
+                }
+            }
             shown += 1;
+            if what.is_empty() {
+                continue;
+            }
+            // one bot named: records "oent" after its row
+            let Some(list) = list else {
+                continue;
+            };
+            r.kvb("capped", capped);
+            for (k, (id, sent)) in list.iter().enumerate() {
+                let Some(os) = crate::pool::srv_get(state, id) else {
+                    continue;
+                };
+                r.rec("oent");
+                r.kvi("rank", k as i64 + 1);
+                r.kv("host", &os.host);
+                r.kvi("port", i64::from(os.port));
+                r.kvb("sent", !capped || *sent);
+                r.kvb("held", capped && !*sent);
+                r.kvb("assigned", !first.is_empty() && *id == first);
+                r.kvb("now", w == "up" && !cur.is_empty() && *id == cur);
+            }
         }
         if !what.is_empty() && shown == 0 {
             return admin_err(
@@ -4970,7 +5009,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 state.rebalance.active = true;
                 state.rebalance.by = mf_admin_name(state, ci);
                 crate::hlog_info!(
-                    "[POOL] Rebalance started by {}: {off} bot{} off their first server\n",
+                    "[POOL] Rebalance started by {}: {off} bot{} off their assigned server\n",
                     state.rebalance.by,
                     if off == 1 { "" } else { "s" }
                 );
@@ -7198,6 +7237,23 @@ pub fn handle_admin_command(
 
         _ => admin_err(state, ci, "admin.unknown", "unknown admin command", None),
     }
+}
+
+/// pool_bot_version(): a bot's version as this hub knows it: its own link,
+/// else the newest roster row; "" = unknown.
+fn pool_bot_version(state: &HubState, bot_uuid: &str) -> String {
+    if let Some(c) = state.clients.iter().find(|c| {
+        c.typ == crate::state::ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid
+    }) {
+        return c.bot_version.clone();
+    }
+    state
+        .roster
+        .iter()
+        .filter(|e| e.bot_uuid == bot_uuid)
+        .max_by_key(|e| e.reported_at)
+        .map(|e| e.version.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1067,6 +1067,8 @@ pub struct BotRoster {
     pub irc_link: String,
     /// i| field 4: the server's NETWORK= ("" = unknown)
     pub irc_network: String,
+    /// p2 i field 5 (2.5.5): why its up link is off its order's first
+    pub irc_why: String,
     /// j|: the bot's channels (bot show), "" = none
     pub chan_state: String,
 }
@@ -1348,6 +1350,9 @@ pub struct HubClient {
     pub bot_irc_link: String,
     /// 005 NETWORK= (IRC_LINK 4th field), "" = unknown.
     pub bot_irc_network: String,
+    /// IRC_LINK 5th field (2.5.5): why its up link is off its order's
+    /// first, "" = none.
+    pub bot_irc_why: String,
     /// CMD_BOT_IRC_SRC: its vhost, canonical; "" = none.
     pub bot_irc_src: String,
     /// A malformed server report was logged (once a link).
@@ -1504,6 +1509,7 @@ impl HubClient {
             bot_irc_entry: String::new(),
             bot_irc_link: String::new(),
             bot_irc_network: String::new(),
+            bot_irc_why: String::new(),
             bot_irc_src: String::new(),
             pool_report_bad_noted: false,
             bot_chan_state: String::new(),

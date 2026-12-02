@@ -453,6 +453,7 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
             p2_body_add(&mut body, &c.bot_irc_entry);
             p2_body_add(&mut body, &c.bot_irc_link);
             p2_body_add(&mut body, &c.bot_irc_network);
+            p2_body_add(&mut body, &c.bot_irc_why); // 2.5.5: off its first, why
             let _ = out.set(b'i', &c.id, &body);
         }
         if !c.bot_chan_state.is_empty() {
@@ -737,6 +738,10 @@ pub fn p2_detail(
                     && crate::pool_rec::net_name_ok(g[3])
                 {
                     e.irc_network = g[3].to_string();
+                }
+                // field 5 (2.5.5): why off its first; absent or unknown = none
+                if g.len() >= 5 && crate::pool::link_why_ok(g[4]) {
+                    e.irc_why = g[4].to_string();
                 }
             }
         }
@@ -1655,6 +1660,7 @@ pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
             irc_entry: String::new(),
             irc_link: String::new(),
             irc_network: String::new(),
+            irc_why: String::new(),
             chan_state: String::new(),
             // legacy row: no IRC source (roster_upsert keeps the p2 one)
             src: String::new(),
