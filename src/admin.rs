@@ -1418,6 +1418,20 @@ fn reply_chan(state: &HubState, r: &mut Reply, value: &str, ts: i64) -> bool {
 
 /// A channel name the bots can JOIN: # or & first, no blank, comma, BEL or
 /// control character, at most MAX_CHAN - 1 bytes.
+/// "nick|#chan" of channel op / invite (C `admin_nick_chan`), as channel
+/// kick reads its first two fields: each one wire field (a '|' never lands
+/// inside the channel, which goes out again in CMD_CHAN_PROBE), a valid
+/// channel name, a nick with no space or control byte.  Fields after the
+/// channel are ignored.
+fn admin_nick_chan(payload: &str) -> Option<(String, String)> {
+    let nick = wire_field(payload, 0, MAX_NICK)?;
+    let chan = wire_field(payload, 1, MAX_CHAN)?;
+    if nick.is_empty() || !chan_name_valid(&chan) || nick.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some((nick, chan))
+}
+
 fn chan_name_valid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 2 || b.len() >= MAX_CHAN || (b[0] != b'#' && b[0] != b'&') {
@@ -6385,29 +6399,10 @@ pub fn handle_admin_command(
     raw: &[u8],
     raw_len: usize,
 ) -> bool {
-    // Task 6: an upgrade run holds the config still.  One gate here covers
-    // every mutator rather than a check inside each; queries and the opt-flag
-    // command itself stay available (the latter is how a stuck freeze is
-    // lifted by hand).
-    if upgrade::config_frozen(state)
-        && upgrade::admin_cmd_mutates_config(cmd)
-        && mf_payload_mutates(cmd, payload)
-    {
-        crate::hlog_warning!(
-            "[UPGRADE] Refused admin command 0x{:02x}: config frozen\n",
-            cmd
-        );
-        return admin_err(
-            state,
-            ci,
-            "config.frozen",
-            "the config is frozen while an upgrade runs",
-            Some("upgrade status; a stale freeze is lifted with option set"),
-        );
-    }
-
     // Admin flags (plan R4): checked here for every opcode, whatever the
-    // console already checked.  An admin whose record is gone runs views only.
+    // console already checked, and first (as the C hub: an admin without the
+    // flag is told so whatever the config's state).  An admin whose record is
+    // gone runs views only.
     let me = admin_of_client(state, ci);
     if let Some(need) = admin_flag_needed(state, me, cmd, payload)
         && !me.is_some_and(|m| access::user_has_flag(state, &state.user_records[m].uuid, need))
@@ -6429,6 +6424,27 @@ pub fn handle_admin_command(
             } else {
                 "ask a full admin (+a) for the flag"
             }),
+        );
+    }
+
+    // Task 6: an upgrade run holds the config still.  One gate here covers
+    // every mutator rather than a check inside each; queries and the opt-flag
+    // command itself stay available (the latter is how a stuck freeze is
+    // lifted by hand).
+    if upgrade::config_frozen(state)
+        && upgrade::admin_cmd_mutates_config(cmd)
+        && mf_payload_mutates(cmd, payload)
+    {
+        crate::hlog_warning!(
+            "[UPGRADE] Refused admin command 0x{:02x}: config frozen\n",
+            cmd
+        );
+        return admin_err(
+            state,
+            ci,
+            "config.frozen",
+            "the config is frozen while an upgrade runs",
+            Some("upgrade status; a stale freeze is lifted with option set"),
         );
     }
 
@@ -6692,10 +6708,7 @@ pub fn handle_admin_command(
         CMD_ADMIN_SET_SSH => admin_set_ssh(state, ci, payload),
 
         CMD_ADMIN_OP_USER => {
-            // sscanf("%63[^|]|%63s") != 2
-            let f = split_fields(payload, 2);
-            let chan = f.get(1).and_then(|c| scan_word(c, 63));
-            if f.len() < 2 || !scan_ok(f[0], 63) || chan.is_none() {
+            let Some((nick, channel)) = admin_nick_chan(payload) else {
                 return admin_err(
                     state,
                     ci,
@@ -6703,9 +6716,7 @@ pub fn handle_admin_command(
                     "say which channel and nick",
                     Some("channel op <#chan> <nick>"),
                 );
-            }
-            let nick = f[0].to_string();
-            let channel = chan.unwrap_or_default();
+            };
             let admin_fd = state.clients[ci].fd;
             // One bot does it (CMD_CHAN_PROBE); the answer goes out when the
             // election ends.
@@ -6844,15 +6855,7 @@ pub fn handle_admin_command(
         }
 
         CMD_ADMIN_INVITE_USER => {
-            // sscanf("%63[^|]|%63s") != 2, and a channel name
-            let f = split_fields(payload, 2);
-            let chan = f.get(1).and_then(|c| scan_word(c, 63));
-            if f.len() < 2
-                || !scan_ok(f[0], 63)
-                || !chan
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with('#') || c.starts_with('&'))
-            {
+            let Some((nick, channel)) = admin_nick_chan(payload) else {
                 return admin_err(
                     state,
                     ci,
@@ -6860,9 +6863,7 @@ pub fn handle_admin_command(
                     "say which channel and nick",
                     Some("channel invite <#chan> <nick>"),
                 );
-            }
-            let nick = f[0].to_string();
-            let channel = chan.unwrap_or_default();
+            };
             let admin_fd = state.clients[ci].fd;
             if crate::elect::start(
                 state,

@@ -2259,7 +2259,7 @@ pub fn presence_tick(state: &mut HubState, now_ts: i64) {
     // for every forwarder's split horizon (`mesh::sync_send_to_peers`):
     // gossip it now rather than on the next interval.
     let mut mask = 0u32;
-    for (p, peer) in state.peers.iter().enumerate().take(32) {
+    for (p, peer) in state.peers.iter().enumerate().take(MAX_PEERS) {
         if peer_is_linked(state, peer) {
             mask |= 1 << p;
         }

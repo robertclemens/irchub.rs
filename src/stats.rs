@@ -95,6 +95,56 @@ static STATS: Stats = Stats {
     el_ended: AtomicU64::new(0),
 };
 
+/// Every counter back to 0: the testnet's fuzz replays (feature
+/// `test-hooks`) run many inputs in one process, each from a fresh hub.
+#[cfg(feature = "test-hooks")]
+pub fn test_reset() {
+    for a in [
+        &STATS.rx_frames,
+        &STATS.rx_bytes,
+        &STATS.tx_frames,
+        &STATS.tx_bytes,
+    ] {
+        for c in a {
+            c.store(0, Relaxed);
+        }
+    }
+    for c in [
+        &STATS.cfg_full,
+        &STATS.cfg_full_bytes,
+        &STATS.cfg_delta,
+        &STATS.cfg_delta_bytes,
+        &STATS.cfg_delta_of,
+        &STATS.cfg_same,
+        &STATS.cfg_lost,
+        &STATS.cfg_pull,
+        &STATS.tree_full,
+        &STATS.tree_full_bytes,
+        &STATS.tree_delta,
+        &STATS.tree_delta_bytes,
+        &STATS.tree_delta_of,
+        &STATS.tree_pull,
+        &STATS.pool_reports,
+        &STATS.pool_flagged,
+        &STATS.pool_orders,
+        &STATS.sync_frames,
+        &STATS.sync_noop,
+        &STATS.sync_records,
+        &STATS.sync_applied,
+        &STATS.sd_tx,
+        &STATS.sd_rx,
+        &STATS.sd_match,
+        &STATS.sd_kinds,
+        &STATS.sd_full,
+        &STATS.el_started,
+        &STATS.el_batched,
+        &STATS.el_refused,
+        &STATS.el_ended,
+    ] {
+        c.store(0, Relaxed);
+    }
+}
+
 /// An authenticated frame this hub decrypted (`wire_len` includes the
 /// 4-byte length prefix).
 pub fn rx(cmd: u8, wire_len: usize) {

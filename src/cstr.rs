@@ -11,8 +11,44 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A settable clock for the testnet's fuzz harnesses (feature `test-hooks`
+/// only: never in a release, mkreleases refuses a hooked binary).  Set, it
+/// is the one clock every reader here uses -- [`now`], and the millisecond
+/// clocks built on [`testclock::ms`] -- so a Rust replay runs on the same
+/// virtual time as the C harness's objcopy clock seam and the two can be
+/// compared byte for byte.  Unset (the default) nothing changes.
+#[cfg(feature = "test-hooks")]
+pub mod testclock {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// Milliseconds since the Unix epoch; i64::MIN = off (the real clock).
+    static MS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+    /// Pin the clock at `ms` milliseconds since the epoch.
+    pub fn set_ms(ms: i64) {
+        MS.store(ms, Ordering::Relaxed);
+    }
+
+    /// Back to the real clock.
+    pub fn off() {
+        MS.store(i64::MIN, Ordering::Relaxed);
+    }
+
+    /// The pinned time in milliseconds, if the clock is pinned.
+    pub fn ms() -> Option<i64> {
+        match MS.load(Ordering::Relaxed) {
+            i64::MIN => None,
+            v => Some(v),
+        }
+    }
+}
+
 /// time(NULL).
 pub fn now() -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = testclock::ms() {
+        return ms.div_euclid(1000);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))

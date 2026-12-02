@@ -616,6 +616,13 @@ fn open_console(state: &mut HubState, stream: UnixStream, name: String, ip: Stri
     }
 }
 
+/// The testnet's hublink fuzz replay (feature `test-hooks`): a logged-in
+/// console exactly as the console thread's Open message makes one.
+#[cfg(feature = "test-hooks")]
+pub fn test_open(state: &mut HubState, stream: UnixStream, name: &str, ip: &str) {
+    open_console(state, stream, name.to_string(), ip.to_string());
+}
+
 /// The wake socket is readable: logins, refusals, audit lines.
 pub fn on_wake(state: &mut HubState) {
     let mut msgs = Vec::new();

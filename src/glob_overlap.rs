@@ -1,5 +1,5 @@
-//! Glob pattern overlap (glob_overlap.c).  The ircbot / ircbot.rs copies are
-//! the same helper (docs/modes.md §6.2).
+//! Glob pattern overlap (glob_overlap.c).  Byte-identical in ircbot.rs and
+//! irchub.rs (docs/modes.md §6.2), and the same rules as the C copies.
 
 /// Longest pattern [`glob_overlap`] examines.  A longer one is reported as
 /// overlapping (fail closed: it is only ever used to REFUSE a ban).
