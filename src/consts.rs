@@ -42,8 +42,9 @@ pub const BOT_PROTO_USER_FLAGS: i32 = 3;
 /// 2.5.4 to 2.5.3: every node speaks the sequenced link framing, presence v2
 /// and the hub roll call, and every bot takes tree deltas; 2.5.5 to 2.5.4:
 /// every node speaks the server pool, sync digests, config deltas and
-/// request-id channel requests.
-pub const MESH_MIN_VERSION: &str = "2.5.4";
+/// request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
+/// detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5.
+pub const MESH_MIN_VERSION: &str = "2.5.5";
 pub const KEY_FP_LEN: usize = 19; // "ab12:cd34:ef56:7890"
 pub const HUB_PID_FILE: &str = ".irchub.pid";
 pub const HUB_PASS_FILE: &str = ".irchub.pass";
@@ -143,7 +144,7 @@ pub const HIDEPINGPONG: bool = true;
 /// the bots tree and the one every upgrade comparison is made against.
 pub const HUB_VERSION: &str = match option_env!("IRCHUB_VERSION") {
     Some(v) => v,
-    None => "2.5.5",
+    None => "2.5.6",
 };
 
 /// Signed-release channel for the hub (irchub-releases).  Same Ed25519 key
@@ -317,6 +318,7 @@ pub const CMD_ADMIN_SET_USERKEY: u8 = 0x55;
 /// connected to IT, peers hold that in memory only, and an entry nobody has
 /// refreshed within BOT_ROSTER_TTL is simply dropped.
 pub const CMD_BOT_PRESENCE: u8 = 0x56;
+/// Retired 2.5.6 (presence v2 carries it, G1): read as a no-op; reserve in 2.5.7.
 pub const CMD_BOT_ROSTER: u8 = 0x57;
 pub const CMD_BOT_TREE: u8 = 0x58;
 
@@ -392,7 +394,7 @@ pub const CHAN_WHO_MAX: usize = 32768;
 //   <entry_uuid>|<kind>|<network>|<server>   kind ok / wrongnet / unverified
 // pool.rs: ok names an unlearned network; wrongnet/unverified from
 // POOL_STRIKES_NEEDED distinct bots (or the only bot) flags the entry.  Hub ->
-// hub (2.5.4 peers only) a new strike is forwarded and passed on:
+// hub a new strike is forwarded and passed on:
 //   <bot_uuid>|<entry_uuid>|<kind>|<network>|<server>
 pub const CMD_SERVER_REPORT: u8 = 0x86;
 // Bot -> hub, volatile, gated like CMD_SERVER_REPORT:
@@ -498,11 +500,8 @@ pub const CMD_CRON_SET: u8 = 0x8B;
 // missing.  An unanswered ACK can only make the gate refuse, never pass it.
 //   ROLLCALL      hub->hub  rid|origin_uuid|origin_ts
 //   ROLLCALL_ACK  hub->hub  rid|hub_uuid
-// Hub <-> hub only.  A hub that can answer says so with a k|rollcall line in
-// its roster gossip (older hubs skip a line they do not know).  While any hub
-// known here has not said so, the gate keeps to the gossip it used before: an
-// older hub neither answers nor passes the probe on, and refusing every start
-// would leave the mesh unable to upgrade it.  Mirrors irchub/hub.h.
+// Hub <-> hub only.  Every hub the mesh admits answers (MESH_MIN_VERSION
+// 2.5.3 and later), so no hub announces it.  Mirrors irchub/hub.h.
 pub const CMD_HUB_ROLLCALL: u8 = 0x8C;
 pub const CMD_HUB_ROLLCALL_ACK: u8 = 0x8D;
 /// Presence v2 (docs/plans/2026-11-14_presence_v2_plan.md, phase 1): one
@@ -560,11 +559,11 @@ pub const CMD_PEER_NETID: u8 = 0xA0;
 pub const CMD_NET_ID: u8 = 0xA1;
 /// Hub -> Bot: "<addr>/<fp>,..." -- this bot's config is held because its hub
 /// list names hub keys the network does not know; "" = the hold is lifted.
-/// Sent only on a change of the hold; a 2.5.4 bot ignores it.
+/// Sent only on a change of the hold.
 pub const CMD_NET_HELD: u8 = 0xA2;
 /// Bot -> Hub (2.5.5): "<ip>|-" -- the address the bot dials IRC from, its
-/// vhost, or "-" = the address its link comes from.  Sent after CMD_NET_ID
-/// (so never to a 2.5.4 hub); volatile (`HubClient.bot_irc_src`, the
+/// vhost, or "-" = the address its link comes from.  Sent after
+/// CMD_NET_ID; volatile (`HubClient.bot_irc_src`, the
 /// presence 'b' item's 10th field): maxperhost counts bots of one source as
 /// one host (server order plan §12).
 pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
@@ -581,7 +580,6 @@ pub const MAX_KNOWN_HUBS: usize = 64;
 pub const KNOWN_HUB_TTL: i64 = 7 * 86400;
 /// each hub re-announces its set
 pub const KNOWN_HUB_RESTAMP: i64 = 6 * 3600;
-pub const BOT_MOVE_MIN_HUB: &str = "2.5.5";
 /// s the console waits for the home hub.
 pub const BOT_MOVE_WAIT: i64 = 15;
 /// remote moves in flight on one hub.
@@ -731,8 +729,7 @@ pub const UPGRADE_FORGET_TTL: i64 = 60;
 /// peer the sender is linked to right now already has the frame first hand,
 /// so the forwarder skips it (the split horizon in `mesh`).  Point-to-point
 /// syncs (the reply to CMD_SYNC_REQUEST, the sync a new link opens with) stay
-/// CMD_PEER_SYNC.  Sent only to a peer whose roster gossip carries l| lines;
-/// an older peer gets CMD_PEER_SYNC as before.
+/// CMD_PEER_SYNC.  Every hub the mesh admits knows it.
 pub const CMD_PEER_BCAST: u8 = 0x67;
 
 /// Admin -> Hub: this hub's traffic counters since it started (read-only,
@@ -1151,6 +1148,7 @@ pub const MAX_BULK_PAYLOAD: usize = if MAX_CONFIG_PAYLOAD > MAX_SYNC_PAYLOAD {
 // Same macro-derived discipline as the ceilings above: every bound below
 // follows from MAX_BOTS / MAX_PEERS, so raising either retracks the buffers
 // automatically.  None of this touches the config store.
+/// Presence view refresh (P2_DOVERLAY_MS).
 pub const BOT_PRESENCE_INTERVAL: i64 = 60;
 // Every bot (MESH_MIN_VERSION 2.5.3) applies CMD_BOT_TREE_DELTA and checks
 // the tree hash a keepalive PING carries ("t|<fnv64hex>").
@@ -1186,7 +1184,6 @@ pub const BOT_PRESENCE_MAX: usize = ROSTER_VERSION_MAX
 pub const ROSTER_SERVER_MAX: usize = 63;
 /// INET6_ADDRSTRLEN - 1: a bot's address in a roster row.
 pub const ROSTER_IP_MAX: usize = 45;
-pub const ROSTER_FRAME_BUDGET: usize = 8192;
 pub const TREE_ROW_MAX: usize = 256;
 /// One entry per (reporting hub, bot).  A hub only ever reports bots
 /// connected to itself, so the mesh-wide worst case is every hub carrying
@@ -1194,27 +1191,17 @@ pub const TREE_ROW_MAX: usize = 256;
 pub const MAX_BOT_ROSTER: usize = (MAX_PEERS + 1) * MAX_BOTS;
 /// Tree rows: every hub node, every bot beneath one, plus the disconnected
 /// tail (bounded by the bots the config knows about).
-/// Hubs the tree can know mesh-wide, direct peers or not.  Each hub's roster
-/// gossip is relayed hop by hop (see CMD_BOT_ROSTER), so a chain or a star
-/// still draws every hub; this bounds the per-origin relay bookkeeping.
+/// Hubs the tree can know mesh-wide, direct peers or not.  Presence v2
+/// floods each hub's record hop by hop, so a chain or a star still draws
+/// every hub; this bounds the per-origin bookkeeping.
 pub const MAX_MESH_HUBS: usize = 64;
-/// Hops a relayed roster frame may still travel when its origin sends it.
-pub const ROSTER_RELAY_HOPS: i32 = 16;
 /// Hub rows are hung no deeper than this; the bots render up to depth 32.
 pub const MAX_TREE_DEPTH: i32 = 30;
 /// A forwarder trusts a sender's reported links (for the sync split horizon)
-/// only while the report is this fresh: past one missed gossip round it
-/// forwards to everyone, as a hub that never reported links is.
+/// only while the report is this fresh: past two missed view refreshes
+/// (P2_DOVERLAY_MS) it forwards to everyone, as a hub that never reported
+/// links is.
 pub const SYNC_SPLIT_HORIZON_FRESH: i64 = 2 * BOT_PRESENCE_INTERVAL + 10;
-/// Presence events (a bot linked or left, a peer link came up or went down) gossip
-/// at once; a burst is damped: each event gossip within PRESENCE_FLAP_WINDOW of the
-/// last doubles the hold before the next (1, 2, 4 ... PRESENCE_HOLD_MAX s), and a
-/// quiet window resets it.  Events inside a hold coalesce into one round.  A link
-/// that comes up gossips again PRESENCE_LINK_REGOSSIP later: the first round can be
-/// lost to the duplicate-link race (both ends dial, one link closes).
-pub const PRESENCE_FLAP_WINDOW: i64 = 30;
-pub const PRESENCE_HOLD_MAX: i64 = 30;
-pub const PRESENCE_LINK_REGOSSIP: i64 = 3;
 pub const MAX_TREE_ROWS: usize = MAX_MESH_HUBS + MAX_PEERS + 1 + MAX_BOT_ROSTER + MAX_BOTS;
 pub const MAX_TREE_PAYLOAD: usize = MAX_TREE_ROWS * TREE_ROW_MAX + PAYLOAD_SLACK;
 

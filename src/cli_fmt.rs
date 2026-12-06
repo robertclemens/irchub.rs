@@ -16,7 +16,7 @@
 //!    mode          hub-managed · 2 hubs
 //! ```
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,17 +162,10 @@ pub fn err(text: &str) {
 
 /// One line, its ending dropped, cut to `cap`-1 bytes (C fgets + drain).
 fn read_line(cap: usize) -> Zeroizing<String> {
-    let mut line = Zeroizing::new(String::with_capacity(4096));
-    if io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
+    crate::secret::stdin_line(cap).unwrap_or_else(|| {
         EOF.store(true, Ordering::Relaxed);
-        return Zeroizing::new(String::new());
-    }
-    let end = line.find(['\r', '\n']).unwrap_or(line.len());
-    let mut cut = end.min(cap.saturating_sub(1));
-    while cut > 0 && !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    Zeroizing::new(line[..cut].to_string())
+        Zeroizing::new(String::new())
+    })
 }
 
 pub fn ask(label: &str, cap: usize) -> Zeroizing<String> {

@@ -11,9 +11,11 @@ Four interchangeable programs. Any bot works with any hub, and C and Rust hubs p
 | Project | Language | Role |
 |---------|----------|------|
 | [ircbot](https://github.com/robertclemens/ircbot) | C | IRC bot |
-| [ircbot.rs](https://github.com/robertclemens/ircbot.rs) | Rust (no `unsafe`) | IRC bot, a 1:1 port of ircbot |
+| [ircbot.rs](https://github.com/robertclemens/ircbot.rs) | Rust (`unsafe` forbidden) | IRC bot, a 1:1 port of ircbot |
 | [irchub](https://github.com/robertclemens/irchub) | C | Hub: config sync, mesh, SSH admin console |
-| **[irchub.rs](https://github.com/robertclemens/irchub.rs)** | Rust (no `unsafe`) | Hub, a 1:1 port of irchub |
+| **[irchub.rs](https://github.com/robertclemens/irchub.rs)** | Rust (`unsafe` forbidden) | Hub, a 1:1 port of irchub |
+
+`unsafe` forbidden: the compiler refuses `unsafe` anywhere in the Rust repos' own code. The crates they build on are not `unsafe`-free; see *Memory safety* in [ircbot.rs](https://github.com/robertclemens/ircbot.rs#memory-safety) and [irchub.rs](https://github.com/robertclemens/irchub.rs#memory-safety).
 
 ```mermaid
 flowchart LR
@@ -110,6 +112,13 @@ Admins and opers sign in to a bot with their `.private.b64`, using the client sc
 - `.irchub.cnf` is AES-256-GCM, keyed by PBKDF2-SHA256 at 600k rounds. `.irchub.pass` is bound to the machine and user (0600).
 - Per-IP connection limits and failed-auth blocking (`hub set conn …`), and allow/deny lists (`acl …`).
 - Key material is wiped from memory after use. The console log ring is `mlock`ed and kept out of core dumps.
+
+## Memory safety
+
+- **Own code: `unsafe` forbidden.** `unsafe_code = "forbid"` in `Cargo.toml` and `#![forbid(unsafe_code)]` in every crate root (irchub, keygen): the compiler refuses any `unsafe` block, function or impl in this repository, and `forbid` cannot be relaxed further down.
+- **Dependencies: not `unsafe`-free.** Like nearly every Rust program that talks to the OS or does fast cryptography, irchub.rs builds on crates that use `unsafe` inside their own code: the OS interfaces (libc, nix, mio, socket2, signal-hook, getrandom, region and memmap2 for `mlock`), the SSH console (russh with its tokio runtime and the ring backend), the cryptography (graviola for TLS, curve25519-dalek, aes, sha2, zeroize) and a few general-purpose crates (bytes, http, httparse, jiff, memchr, once_cell, base64). [cargo-geiger](https://github.com/geiger-rs/cargo-geiger) at 2.5.6 rates irchub itself 🔒 (forbids `unsafe`, none used); of its 146 dependency crates (compile-time ones included), ☢️ 68 use `unsafe`, ❓ 53 use none but do not forbid it, 🔒 25 forbid it.
+- **One C library.** ring, russh's crypto backend for the SSH console, compiles a little C and assembly; nothing else does (graviola's assembly is Rust inline `asm!`).
+- Dependencies are kept few, with default features off, and checked against the RustSec advisory database. russh is pinned exactly, since it runs before authentication.
 
 ## Files
 

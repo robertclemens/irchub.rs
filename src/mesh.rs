@@ -346,15 +346,6 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
 // Sync fan-out
 // ---------------------------------------------------------------------------
 
-/// The opcode a config broadcast goes to peer `ci` under: CMD_PEER_BCAST
-/// when its gossip shows it knows the opcode (it sends l| lines), else the
-/// CMD_PEER_SYNC every hub understands.
-fn sync_bcast_opcode(state: &HubState, ci: usize) -> u8 {
-    let cu = crate::upgrade::peer_uuid_of(state, ci);
-    let knows = !cu.is_empty() && state.mesh_hubs.iter().any(|h| h.uuid == cu && h.have_links);
-    if knows { CMD_PEER_BCAST } else { CMD_PEER_SYNC }
-}
-
 /// Whether peer `ci` is known current: 2 = MESH_MIN_VERSION or newer, 1 =
 /// known older (its link is being refused), 0 = not known yet (its version
 /// arrives with its first roster).  Config sync flows only at 2: an older hub
@@ -462,7 +453,7 @@ pub fn anti_entropy_round(state: &mut HubState, full: &str) {
                 crate::stats::sd_tx();
             }
             _ => {
-                let op = sync_bcast_opcode(state, ci);
+                let op = CMD_PEER_BCAST;
                 peer_enqueue_sync(state, ci, op, lane, full, None);
             }
         }
@@ -625,7 +616,7 @@ pub fn peer_sync_release(state: &mut HubState, ci: usize) {
 
 /// split_horizon_sender(): the peers the peer on `from_fd` is linked to right
 /// now, if its link report is fresh enough to trust for a split horizon (sent
-/// the moment a link changes, refreshed every BOT_PRESENCE_INTERVAL).  It
+/// the moment a link changes, refreshed every P2_DOVERLAY_MS).  It
 /// sent its flood to each of them directly.
 /// The list must be fresh and have come over this link: one from before it came
 /// up describes the mesh before a cut.  A listed peer counts only when its own
@@ -700,7 +691,7 @@ pub fn sync_send_to_peers(
         return;
     }
     // The sender's links, if we may trust them: its report is fresh (sent the
-    // moment a link changes, refreshed every BOT_PRESENCE_INTERVAL).  A peer
+    // moment a link changes, refreshed every P2_DOVERLAY_MS).  A peer
     // it is linked to right now got this frame from it directly.  A copy lost
     // to a link that dropped in the moment before its gossip said so is what
     // the resync after a link loss and the periodic anti-entropy repair.
@@ -728,7 +719,7 @@ pub fn sync_send_to_peers(
         } else {
             sync_trace_name(&mut held, state, ci);
         }
-        let op = sync_bcast_opcode(state, ci);
+        let op = CMD_PEER_BCAST;
         peer_enqueue_sync(state, ci, op, lane, payload, coalesce);
     }
     if skipped > 0 {
@@ -1754,8 +1745,7 @@ mod tests {
             name: String::new(),
             online,
         };
-        // s says it is linked to x and x agrees; x knows CMD_PEER_BCAST, y has
-        // sent no links.
+        // s says it is linked to x and x agrees; y has sent no links.
         s.mesh_hubs.push(crate::state::MeshHub {
             uuid: "s".into(),
             have_links: true,
@@ -1775,11 +1765,10 @@ mod tests {
         assert!(queued(&s, 11).is_empty(), "x had it from s");
         assert_eq!(
             queued(&s, 12),
-            vec![CMD_PEER_SYNC],
-            "y: no link report, plain sync"
+            vec![CMD_PEER_BCAST],
+            "y: no link report, still forwarded"
         );
-        // A forward of a point-to-point sync reaches every other peer, under
-        // the opcode each one understands.
+        // A forward of a point-to-point sync reaches every other peer.
         sync_forward_to_peers(&mut s, "b|bot|n|nick|6\n", 10, false);
         assert_eq!(queued(&s, 11), vec![CMD_PEER_BCAST]);
         // x's own fresh list says its link to s is down: forward after all.

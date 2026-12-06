@@ -1538,19 +1538,16 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
         CMD_BOT_IRC_SRC => {
             if crate::pool::irc_src(state, ci, payload) {
                 presence::roster_mark_dirty(state, true);
-                presence::presence_event(state);
             }
         }
         CMD_BOT_IRC_LINK => {
             if crate::pool::irc_link(state, ci, payload) {
                 presence::roster_mark_dirty(state, true);
-                presence::presence_event(state);
             }
         }
         CMD_BOT_CHAN_STATE => {
             if crate::pool::bot_chan_state(state, ci, payload) {
                 presence::roster_mark_dirty(state, true);
-                presence::presence_event(state);
             } else if !crate::pool::chan_state_ok(payload) {
                 crate::hlog_debug!(
                     "[HUB] Malformed channel state from {} dropped\n",
@@ -1801,7 +1798,6 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
     link_offer(state, ci, Some(&peer_uuid));
     crate::netid::link_up(state, ci); // 2.5.5: our id before any sync
     crate::presence2::link_up(state, ci);
-    crate::presence::roster_send_to_peer(state, ci);
 
     // Initial full-state sync to the newly authenticated peer.
     let init_sync = mesh::generate_sync_packet(state);
@@ -1885,12 +1881,9 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         }
         CMD_SERVER_REPORT => crate::pool::peer_report(state, ci, payload),
         CMD_MESH_STATE => mesh::process_mesh_state(state, ci, payload),
-        CMD_BOT_ROSTER => {
-            presence::process_bot_roster(state, ci, payload);
-            if !state.clients[ci].refused {
-                mesh::peer_sync_release(state, ci);
-            }
-        }
+        // Retired 2.5.6 (presence v2 carries it, G1): a 2.5.5 hub still sends
+        // it during the roll; read as a quiet no-op.
+        CMD_BOT_ROSTER => {}
         CMD_BOT_RELAY_FWD => process_peer_bot_relay(state, ci, payload),
         CMD_ACTIVITY => crate::activity::process(state, ci, payload),
         CMD_UPGRADE_HISTORY => crate::uhist::process(state, ci, payload),

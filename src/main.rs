@@ -217,10 +217,17 @@ fn passfile_create(path: &str, password: &str) -> bool {
     if !ok {
         eprintln!("write {path} failed.");
     }
+    if ok && f.sync_all().is_err() {
+        eprintln!("fsync {path} failed.");
+        ok = false;
+    }
     drop(f);
     if ok && fs::rename(&tmp, path).is_err() {
         eprintln!("rename {path} failed.");
         ok = false;
+    }
+    if ok {
+        crypto::fsync_parent(path);
     }
     if !ok {
         let _ = fs::remove_file(&tmp);
@@ -315,7 +322,6 @@ fn peer_handshake(state: &mut HubState, ci: usize, pi: usize) {
     irchub::netid::link_up(state, ci); // 2.5.5: our network id before any sync
     // presence2::link_up waits for the first frame back (peer_heard): a hub
     // that is frozen still accepts the TCP connect, and must not look linked.
-    irchub::presence::roster_send_to_peer(state, ci); // our k|rollcall + bots, past the damping
     // If this process is the product of an upgrade a peer drove, close that
     // run out now that there is a peer to tell (no-op otherwise).
     upgrade::report_pending(state, ci);
@@ -2122,6 +2128,7 @@ fn main() {
 
     let Some(pid_file) = lock_pid_file() else {
         hlog_error!("Hub already running (PID file locked)\n");
+        drop(password); // exit() runs no destructors: wipe it first
         std::process::exit(1);
     };
     state.pid_file = Some(pid_file);

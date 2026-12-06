@@ -256,7 +256,7 @@ fn bot_move_act(
         let why = if !reach {
             Some("it is not reachable from the bot's hub")
         } else if key.is_none() {
-            Some("the bot's hub holds no key for it (a hub before 2.5.5?)")
+            Some("the bot's hub holds no key for it")
         } else if !key.is_some_and(|k| bot_hl_has(&state.bots[bi], &k)) {
             Some("it is not in the bot's hub list")
         } else {
@@ -307,7 +307,7 @@ fn bot_move_act(
         return;
     }
     // maxperhost (plan §12): only a server its order names
-    if crate::pool::order_line(state, &c.id, true).is_some()
+    if crate::pool::order_line(state, &c.id).is_some()
         && crate::pool::order_place(state, &c.id, &s.uuid).is_none()
     {
         let msg = format!(
@@ -341,22 +341,12 @@ fn bot_move_act(
     );
 }
 
-/// True when peer link `ci` runs at least `min` (its version known).  C
-/// `peer_at_least`.
-fn peer_at_least(state: &HubState, ci: usize, min: &str) -> bool {
-    let ver = mesh::peer_version_str(state, ci);
-    !ver.is_empty() && crate::update::version_cmp(&ver, min) != std::cmp::Ordering::Less
-}
-
-/// CMD_BOT_MOVE_REQ / _ANS to every 2.5.5 hub linked here but `skip`.  C
+/// CMD_BOT_MOVE_REQ / _ANS to every hub linked here but `skip`.  C
 /// `bot_move_mesh_flood`.
 fn bot_move_mesh_flood(state: &mut HubState, skip: Option<usize>, cmd: u8, payload: &str) -> i64 {
     let mut told = 0;
     for pi in state.peer_clients() {
-        if Some(pi) != skip
-            && peer_at_least(state, pi, BOT_MOVE_MIN_HUB)
-            && queue::send_urgent(&mut state.clients[pi], cmd, payload)
-        {
+        if Some(pi) != skip && queue::send_urgent(&mut state.clients[pi], cmd, payload) {
             told += 1;
         }
     }
@@ -464,9 +454,8 @@ fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let told = bot_move_mesh_flood(state, None, CMD_BOT_MOVE_REQ, &fwd);
     if told == 0 {
         let h64 = trunc_string(&hub_name, 65);
-        let msg = format!("{w64} is on {h64} and no hub linked here takes a remote move");
-        let hint =
-            format!("run it on {h64} (hubs before {BOT_MOVE_MIN_HUB} move only their own bots)");
+        let msg = format!("{w64} is on {h64} and no hub is linked here");
+        let hint = format!("run it on {h64}");
         r.err("bot.not_local", Some(&msg), Some(&hint));
         r.kv("hub_name", &hub_name);
         return send_reply(state, ci, &mut r);
@@ -1009,7 +998,7 @@ fn configured_full_mesh(state: &HubState) -> bool {
     true
 }
 
-/// link|a|b|b_name|state: every link a hub reported (its roster gossip), and
+/// link|a|b|b_name|state: every link a hub reported (its presence l items), and
 /// this hub's own; a pair nobody reported is "unknown" by its absence.
 fn reply_links_of(state: &HubState, r: &mut Reply, uuid: &str) {
     let Some(mi) = presence::mesh_hub_find(state, uuid) else {
@@ -3049,10 +3038,10 @@ fn del_user_record(state: &mut HubState, ci: usize, payload: &str) -> bool {
 }
 
 fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    // sscanf("%63[^|]|%255s") < 2
-    let f = split_fields(payload, 2);
+    // sscanf("%63[^|]|%255s") < 2, or a third field (C: a second '|')
+    let f = split_fields(payload, 3);
     let mask = f.get(1).and_then(|m| scan_word(m, MAX_MASK_LEN - 1));
-    if f.len() < 2 || !scan_ok(f[0], 63) || mask.is_none() {
+    if f.len() != 2 || !scan_ok(f[0], 63) || mask.is_none() {
         return admin_err(
             state,
             ci,
@@ -3143,10 +3132,10 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
 }
 
 fn del_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    // sscanf("%63[^|]|%255s") < 2
-    let f = split_fields(payload, 2);
+    // sscanf("%63[^|]|%255s") < 2, or a third field (C: a second '|')
+    let f = split_fields(payload, 3);
     let mask = f.get(1).and_then(|m| scan_word(m, MAX_MASK_LEN - 1));
-    if f.len() < 2 || !scan_ok(f[0], 63) || mask.is_none() {
+    if f.len() != 2 || !scan_ok(f[0], 63) || mask.is_none() {
         return admin_err(
             state,
             ci,
@@ -4932,19 +4921,15 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
             let off = w == "up" && !cur.is_empty() && !first.is_empty() && cur != first;
             r.kvi("off", i64::from(off));
-            // the whole order, and which of it the bot is sent now (a 2.5.4
-            // bot is sent all of it)
+            // the whole order, and which of it the bot is sent now
             let list = crate::pool::order_list(state, u);
-            let ver = pool_bot_version(state, u);
-            let capped = ver.is_empty() || crate::update::version_cmp(&ver, "2.5.5").is_ge();
             if off {
                 // why it is off its assigned server: its host fills that one
                 // under maxperhost (this hub sees it), else what the bot said
                 let mut why = crate::pool::bot_link_why(state, u);
-                if capped
-                    && list
-                        .as_ref()
-                        .is_some_and(|l| l.iter().any(|(id, sent)| *id == first && !*sent))
+                if list
+                    .as_ref()
+                    .is_some_and(|l| l.iter().any(|(id, sent)| *id == first && !*sent))
                 {
                     why = "maxperhost".to_string();
                 }
@@ -4960,7 +4945,6 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             let Some(list) = list else {
                 continue;
             };
-            r.kvb("capped", capped);
             for (k, (id, sent)) in list.iter().enumerate() {
                 let Some(os) = crate::pool::srv_get(state, id) else {
                     continue;
@@ -4969,8 +4953,8 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 r.kvi("rank", k as i64 + 1);
                 r.kv("host", &os.host);
                 r.kvi("port", i64::from(os.port));
-                r.kvb("sent", !capped || *sent);
-                r.kvb("held", capped && !*sent);
+                r.kvb("sent", *sent);
+                r.kvb("held", !*sent);
                 r.kvb("assigned", !first.is_empty() && *id == first);
                 r.kvb("now", w == "up" && !cur.is_empty() && *id == cur);
             }
@@ -6183,13 +6167,6 @@ fn stats_load(state: &HubState, r: &mut Reply) {
         -1
     };
     stats_timer(r, "purge", 86400, purge, t);
-    stats_timer(
-        r,
-        "roster",
-        BOT_PRESENCE_INTERVAL,
-        state.last_presence_gossip,
-        t,
-    );
     if let Some(p) = state.p2.as_ref() {
         // Presence v2 keeps its own monotonic milliseconds.
         let mono = crate::presence2::now_ms();
@@ -7238,23 +7215,6 @@ pub fn handle_admin_command(
 
         _ => admin_err(state, ci, "admin.unknown", "unknown admin command", None),
     }
-}
-
-/// pool_bot_version(): a bot's version as this hub knows it: its own link,
-/// else the newest roster row; "" = unknown.
-fn pool_bot_version(state: &HubState, bot_uuid: &str) -> String {
-    if let Some(c) = state.clients.iter().find(|c| {
-        c.typ == crate::state::ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid
-    }) {
-        return c.bot_version.clone();
-    }
-    state
-        .roster
-        .iter()
-        .filter(|e| e.bot_uuid == bot_uuid)
-        .max_by_key(|e| e.reported_at)
-        .map(|e| e.version.clone())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

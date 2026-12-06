@@ -110,7 +110,11 @@ struct Locked<const N: usize> {
 impl<const N: usize> Locked<N> {
     fn new() -> Self {
         let buf = Box::new([0u8; N]);
+        // Miri cannot call mlock (a foreign function): unlocked under it
+        #[cfg(not(miri))]
         let guard = region::lock(buf.as_ptr(), N).ok();
+        #[cfg(miri)]
+        let guard = None;
         Locked { _guard: guard, buf }
     }
 }

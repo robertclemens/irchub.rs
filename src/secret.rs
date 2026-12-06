@@ -25,7 +25,11 @@ pub struct Locked<const N: usize> {
 impl<const N: usize> Locked<N> {
     pub fn new() -> Self {
         let buf = Box::new([0u8; N]);
+        // Miri cannot call mlock (a foreign function): unlocked under it
+        #[cfg(not(miri))]
         let guard = region::lock(buf.as_ptr(), N).ok();
+        #[cfg(miri)]
+        let guard = None;
         Locked { _guard: guard, buf }
     }
 
@@ -49,16 +53,22 @@ impl<const N: usize> Locked<N> {
         self.buf.iter().all(|&b| b == 0)
     }
 
-    /// NUL-terminated text stored in the buffer (the config password).
+    /// NUL-terminated text stored in the buffer (the config password), cut at a
+    /// character so [`Locked::as_str`] always reads it back whole.
     pub fn set_str(&mut self, s: &str) {
         self.wipe();
-        let n = s.len().min(N.saturating_sub(1));
+        let mut n = s.len().min(N.saturating_sub(1));
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
     }
 
-    pub fn get_str(&self) -> zeroize::Zeroizing<String> {
+    /// The stored text read in place: no copy of the secret is made (2.5.6;
+    /// it was a wiped-on-drop String per use).
+    pub fn as_str(&self) -> &str {
         let n = self.buf.iter().position(|&b| b == 0).unwrap_or(N);
-        zeroize::Zeroizing::new(String::from_utf8_lossy(&self.buf[..n]).into_owned())
+        std::str::from_utf8(&self.buf[..n]).unwrap_or("")
     }
 }
 
@@ -71,5 +81,75 @@ impl<const N: usize> Default for Locked<N> {
 impl<const N: usize> Drop for Locked<N> {
     fn drop(&mut self) {
         self.buf.zeroize();
+    }
+}
+
+/// One line from stdin, its line ending dropped, cut to `cap`-1 bytes at a
+/// character (C `fgets` + drain).  None at end of input, or on a line that
+/// is not UTF-8 (what `read_line` treated as an error).
+///
+/// Read a byte at a time straight from fd 0 into a buffer sized up front:
+/// std's `Stdin` keeps an 8 KiB buffer that would hold a typed or piped
+/// password after the read, out of reach of any wipe, and a growing String
+/// frees its old allocation unwiped (2.5.6; C: `setvbuf(stdin, _IONBF)`).
+/// Every prompt reads through here, so no buffered read ever runs ahead of
+/// it on the same stream.
+pub fn stdin_line(cap: usize) -> Option<zeroize::Zeroizing<String>> {
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    let keep = cap.saturating_sub(1);
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(keep));
+    let mut any = false;
+    let mut b = [0u8; 1];
+    loop {
+        match nix::unistd::read(stdin.as_fd(), &mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                any = true;
+                if b[0] == b'\n' {
+                    break;
+                }
+                if buf.len() < keep {
+                    buf.push(b[0]);
+                }
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+    b.zeroize();
+    if !any {
+        return None;
+    }
+    if let Some(r) = buf.iter().position(|&c| c == b'\r') {
+        buf[r..].zeroize();
+        buf.truncate(r);
+    }
+    // A cut inside a character: back off to its start (the C cut does too).
+    let valid = match std::str::from_utf8(&buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => return None,
+    };
+    buf[valid..].zeroize();
+    buf.truncate(valid);
+    // Moves the buffer (no copy); it is valid UTF-8 by now.
+    String::from_utf8(std::mem::take(&mut *buf))
+        .ok()
+        .map(zeroize::Zeroizing::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_str_cuts_at_a_character_and_as_str_reads_it_in_place() {
+        let mut l: Locked<6> = Locked::new();
+        l.set_str("abcd\u{e9}"); // 4 + 2 bytes: 5 fit, the é would split
+        assert_eq!(l.as_str(), "abcd");
+        l.set_str("pw");
+        assert_eq!(l.as_str(), "pw");
+        assert!(l.get()[2..].iter().all(|&b| b == 0));
     }
 }

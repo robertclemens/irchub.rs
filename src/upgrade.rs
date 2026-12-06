@@ -2272,7 +2272,7 @@ fn plan_sel_uuids(state: &HubState, sel: &str) -> String {
 }
 
 /// The oldest version (and its build) among the nodes of one product a run
-/// would move: bots — local and those the roster gossip reports — or hubs,
+/// would move: bots — local and those the presence view reports — or hubs,
 /// this one included.  Empty when no version is known.
 fn plan_oldest(state: &HubState, hubs: bool, uuids: &str) -> (String, String) {
     let mut best: (String, String) = (String::new(), String::new());
@@ -3138,6 +3138,18 @@ pub fn plan_process(state: &mut HubState, ci: usize, payload: &str) {
             }
             state.splan = t.clone();
             state.splan_seen = now();
+            // The run this hub followed is over: stop following it.  Left set, every
+            // local bot's presence on the target sent the director a "back" RESULT
+            // for a finished run, for as long as this hub stayed up (2.5.6).
+            if !t.active && !state.follow_id.is_empty() && state.follow_id == t.run_id {
+                state.follow_id.clear();
+                state.follow_prepared = 0;
+                state.follow_self_ready = false;
+                crate::hlog_info!(
+                    "[UPGRADE] Run {} is over; no longer following it\n",
+                    t.run_id
+                );
+            }
             crate::config::write(state);
             plan_flood(state, &t, Some(peer_fd));
         }
@@ -5026,7 +5038,7 @@ pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
 /// Called once per authenticated peer link.  If this process is the product of
 /// an upgrade another hub drove, the marker left behind by `update::commit`
 /// says which run it belongs to; report whether we came up on the version that
-/// run was aiming at.  The driver also infers success from the roster gossip,
+/// run was aiming at.  The driver also infers success from the presence view,
 /// so a lost RESULT costs nothing.
 pub fn report_pending(state: &mut HubState, ci: usize) {
     // A recent `upgrade abort` goes to every link that comes up: the hub it

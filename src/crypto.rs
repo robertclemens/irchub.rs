@@ -457,8 +457,29 @@ pub fn wipe(buf: &mut [u8]) {
     buf.zeroize();
 }
 
+/// fsync_parent(): after `rename(tmp, path)`, fsync the directory holding
+/// `path` so the rename survives a power loss or kernel crash (the data was
+/// synced before it).  Best effort: the new file is already in place, so a
+/// failure never undoes the write (hardening §4, 2.5.6).
+pub fn fsync_parent(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::File::open(dir).and_then(|f| f.sync_all()).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot model fsync on a directory")]
+    fn fsync_parent_syncs_the_holding_dir() {
+        assert!(fsync_parent("Cargo.toml")); // no slash: "."
+        assert!(fsync_parent("src/crypto.rs"));
+        assert!(!fsync_parent("no-such-dir/x"));
+    }
 
     #[test]
     fn update_key_takes_only_the_padded_spelling() {

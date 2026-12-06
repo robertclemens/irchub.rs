@@ -18,8 +18,8 @@
 //! P2_DIGEST_MS: on a mismatch the two sides swap full digests and pull.
 //!
 //! Reachability is a breadth-first walk over the records; a link counts only
-//! when both ends list it.  Phase 1 runs beside the CMD_BOT_ROSTER rounds and
-//! only ever shortens how long the roster shows something that is gone:
+//! when both ends list it.  It also bounds how long the roster shows
+//! something that is gone:
 //! - a reachable hub's record is authoritative for which bots it has: a bot
 //!   it no longer lists is dropped at once (`presence::p2_reconcile`);
 //! - a hub unreachable for P2_GRACE_MS loses its roster entries and its
@@ -296,7 +296,9 @@ fn epoch_write(epoch: u64) {
         f.write_all(format!("{epoch}\n").as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, P2_EPOCH_FILE)
+        std::fs::rename(&tmp, P2_EPOCH_FILE)?;
+        crate::crypto::fsync_parent(P2_EPOCH_FILE);
+        Ok(())
     })();
     if let Err(e) = res {
         crate::hlog_error!("[PRESENCE] cannot write {P2_EPOCH_FILE}: {e}\n");
@@ -1262,17 +1264,35 @@ fn rx_dpull(state: &mut HubState, from: usize, o: &str) {
 }
 
 /// The direct peer's own S says caps d: from now on it gets detail, and both
-/// sides send their own items and a detail digest once per link.
-fn dhandshake(state: &mut HubState, from: usize, origin: &str, caps: &str) {
-    if state.clients[from].p2_dsent || origin != peer_uuid(state, from) || !caps_has_d(caps) {
-        return;
+/// sides send their own items and a detail digest once per link.  A direct
+/// peer whose own S has no d (a hub before 2.5.5) is refused (G1 Q3): its
+/// presence would never reach this hub.  False = refused.
+fn dhandshake(state: &mut HubState, from: usize, origin: &str, caps: &str) -> bool {
+    if origin != peer_uuid(state, from) {
+        return true;
+    }
+    if !caps_has_d(caps) {
+        crate::hlog_warning!(
+            "[MESH] {} at {} sends no presence detail (a hub before {MESH_MIN_VERSION}): link \
+             refused; upgrade it by hand to {MESH_MIN_VERSION}\n",
+            state.who('h', origin),
+            state.clients[from].ip
+        );
+        state.clients[from].refused = true;
+        return false;
+    }
+    if state.clients[from].p2_dsent {
+        return true;
     }
     state.clients[from].p2_d = true;
     state.clients[from].p2_dsent = true;
-    let Some(p) = state.p2.as_ref() else { return };
+    let Some(p) = state.p2.as_ref() else {
+        return true;
+    };
     let (o, e, is, own) = (p.me.origin.clone(), p.me.epoch, p.iseq, p.own.clone());
     dsnap_send(state, Some(from), &o, e, is, &own, 0);
     send_ddigest(state, from, 'V');
+    true
 }
 
 fn send_k(state: &mut HubState, ci: usize) {
@@ -1309,16 +1329,6 @@ fn rx_k(state: &mut HubState, from: usize, f: &[&str]) {
 
 fn rec_current(r: &P2Rec, d: &P2Dst) -> bool {
     r.reach && d.dreach && r.epoch > 0 && d.d_epoch == r.epoch && d.d_iseq > 0
-}
-
-/// The origin's detail is held, whole and current: the view is written from
-/// it, and the legacy round of that origin writes nothing (it is still
-/// relayed for 2.5.4 hubs).  C `hub_p2_detail_current`.
-pub fn detail_current(state: &HubState, origin: &str) -> bool {
-    let Some(p) = state.p2.as_ref() else {
-        return false;
-    };
-    rec_find(p, origin).is_some_and(|i| rec_current(&p.recs[i], &p.ds[i]))
 }
 
 // ---------- own record ----------
@@ -1608,7 +1618,9 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
         }
     }
     let caps = if f[5] == "-" { "" } else { f[5] };
-    dhandshake(state, from, f[1], caps);
+    if !dhandshake(state, from, f[1], caps) {
+        return;
+    }
     let Some(p) = state.p2.as_mut() else { return };
     if f[1] == p.me.origin {
         return self_claim(state, e, s);
@@ -2028,8 +2040,7 @@ fn reach(p: &mut P2State, now: i64) {
     }
 }
 
-/// Detail reach: over detail hubs only (a 2.5.4 hub in between carries
-/// none).  From our linked d-peers, then r -> q where both records say caps d
+/// Detail reach: over detail hubs only.  From our linked d-peers, then r -> q where both records say caps d
 /// and q's record lists r.
 fn dreach(state: &mut HubState) {
     let starts: Vec<String> = linked(state)
@@ -2172,7 +2183,7 @@ pub fn tick(state: &mut HubState) {
         }
     }
     // The view from detail: on a change, on turning current, and every
-    // P2_DOVERLAY_MS (the TTL refresh the legacy round used to give).
+    // P2_DOVERLAY_MS (keeps the view inside BOT_ROSTER_TTL).
     let Some(n) = state.p2.as_ref().map(|p| p.recs.len()) else {
         return;
     };

@@ -762,11 +762,11 @@ pub const ORDER_SETTLE_AFTER_LEAVE: i64 = 6;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderOut {
     pub uuid: String,
-    /// to a 2.5.5 bot: the servers it may dial now (no ids: unplaced, or
-    /// every server of its order full of its host for now)
+    /// to the bot: the servers it may dial now (no ids: unplaced, or every
+    /// server of its order full of its host for now)
     pub line: String,
-    /// to a 2.5.4 bot: never empty
-    pub legacy: String,
+    /// the whole order (its rank order when unplaced): slot, `server order <bot>`
+    pub whole: String,
     /// its computed first ("" = unplaced)
     pub first: String,
 }
@@ -1442,7 +1442,7 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
                     slot += i32::from(same && x < b);
                 }
             }
-            // the order as sent to a 2.5.5 bot: the servers it may dial now
+            // the order as sent to the bot: the servers it may dial now
             let now_order: Vec<usize> = bots[b]
                 .pos
                 .iter()
@@ -1452,20 +1452,19 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
             let Some(line) = ord_line(srv, &now_order, slot, slots, inp.gap) else {
                 continue;
             };
-            // a 2.5.4 bot dials what its order leaves out anyway and cannot
-            // take an empty one: the whole order, its rank order when unplaced
-            let legacy = if bots[b].pos.is_empty() {
+            // the whole order, its rank order when unplaced
+            let whole = if bots[b].pos.is_empty() {
                 ord_line(srv, &bots[b].rk, 0, 1, inp.gap)
             } else {
                 ord_line(srv, &bots[b].pos, slot, slots, inp.gap)
             };
-            let Some(legacy) = legacy else {
+            let Some(whole) = whole else {
                 continue;
             };
             next.push(OrderOut {
                 uuid: bots[b].uuid.clone(),
                 line,
-                legacy,
+                whole,
                 first: bots[b]
                     .first
                     .map(|f| srv[f].uuid.clone())
@@ -1527,34 +1526,27 @@ fn order_out<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a OrderOut> {
     state.pool_order.orders.iter().find(|o| o.uuid == bot_uuid)
 }
 
-/// hub_pool_order_line(): the R| value of a bot, None when it has none.
-/// capped: the order a 2.5.5 bot keeps to (empty when unplaced); else the
-/// one for a 2.5.4 bot, which dials unnamed entries anyway.
-pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str, capped: bool) -> Option<&'a str> {
-    order_out(state, bot_uuid).map(|o| {
-        if capped {
-            o.line.as_str()
-        } else {
-            o.legacy.as_str()
-        }
-    })
+/// hub_pool_order_line(): the R| value of a bot (the order it keeps to,
+/// empty when unplaced), None when it has none.
+pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a str> {
+    order_out(state, bot_uuid).map(|o| o.line.as_str())
 }
 
 /// hub_pool_order_first(): a bot's first server ("" = unplaced) and its slot
 /// of slots.
 pub fn order_first(state: &HubState, bot_uuid: &str) -> Option<(String, i32, i32)> {
     let out = order_out(state, bot_uuid)?;
-    let o = pool_rec::order_parse(&out.legacy)?;
+    let o = pool_rec::order_parse(&out.whole)?;
     Some((out.first.clone(), o.slot, o.slots))
 }
 
-/// hub_pool_order_list(): a bot's whole order as computed (the 2.5.4 form:
-/// its rank order when unplaced) and, per entry, whether the order a 2.5.5
-/// bot is sent now keeps it (left out = its host at maxperhost there).  For
+/// hub_pool_order_list(): a bot's whole order as computed (its rank order
+/// when unplaced) and, per entry, whether the order the bot is sent now
+/// keeps it (left out = its host at maxperhost there).  For
 /// `server order <bot>`: nothing beyond what every hub already holds.
 pub fn order_list(state: &HubState, bot_uuid: &str) -> Option<Vec<(String, bool)>> {
     let out = order_out(state, bot_uuid)?;
-    let whole = pool_rec::order_parse(&out.legacy)?;
+    let whole = pool_rec::order_parse(&out.whole)?;
     let line = pool_rec::order_parse(&out.line)?;
     Some(
         whole
@@ -1587,7 +1579,7 @@ pub fn order_place(state: &HubState, bot_uuid: &str, entry: &str) -> Option<(i64
     if entry.is_empty() {
         return None;
     }
-    let o = pool_rec::order_parse(order_line(state, bot_uuid, true)?)?;
+    let o = pool_rec::order_parse(order_line(state, bot_uuid)?)?;
     let k = o.ids.iter().position(|x| x == entry)?;
     Some((k as i64 + 1, o.ids.len() as i64))
 }
@@ -2145,10 +2137,7 @@ mod tests {
         let firsts: i64 = su.iter().map(|u| order_first_count(&s, u)).sum();
         assert_eq!(firsts, 5);
         let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
-        assert!(p.contains(&format!(
-            "R|{}|0\n",
-            order_line(&s, VEC_BOTS[0].0, false).unwrap()
-        )));
+        assert!(p.contains(&format!("R|{}|0\n", order_line(&s, VEC_BOTS[0].0).unwrap())));
         // same input: no recompute counts as a change
         s.bot_config_pending = false;
         order_tick(&mut s, 1010);

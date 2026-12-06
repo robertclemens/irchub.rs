@@ -938,7 +938,9 @@ mod tests {
         add(&mut s, 'w', "10.0.0.0/8", false);
         let alpha = b"0123456789abcdefABCDEF:./[]x% -+";
         let mut seed: u32 = 12345;
-        for _ in 0..300_000 {
+        // Miri runs each round ~1000x slower: fewer rounds, same paths
+        let rounds = if cfg!(miri) { 200 } else { 300_000 };
+        for _ in 0..rounds {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             let n = ((seed >> 16) % 60) as usize;
             let mut v = Vec::with_capacity(n);

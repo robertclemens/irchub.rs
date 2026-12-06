@@ -10,7 +10,7 @@
 //! time zone.  Text is bytes throughout — a C `char buf[N]` that truncates
 //! (`snp`) may cut a character in half, and the Rust side must cut the same.
 
-use super::ui::{next_char, sanitize, str_width, uprec, utf8_len};
+use super::ui::{next_char, sanitize, str_width, uprec, utf8_cut, utf8_len};
 
 /// Line mode's output width unless "display width" says otherwise.
 pub const CONSOLE_LINE_WIDTH: i32 = 100;
@@ -50,13 +50,14 @@ pub fn cat(parts: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-/// What `snprintf(buf, cap, …)` keeps: the first cap-1 bytes, cut anywhere
-/// (the renderer's plain snprintf may split a character, as in C).
+/// What `usnprintf(buf, cap, …)` keeps: the first cap-1 bytes, backed off so
+/// no UTF-8 character is split (C `utf8_cut.c`).
 pub fn snp(cap: usize, mut v: Vec<u8>) -> Vec<u8> {
     if cap == 0 {
         v.clear();
     } else if v.len() >= cap {
-        v.truncate(cap - 1);
+        let n = utf8_cut(&v, cap - 1);
+        v.truncate(n);
     }
     v
 }
@@ -652,11 +653,17 @@ pub fn bytes(n: u64) -> Vec<u8> {
 
 /// 1,402,881
 pub fn count(n: u64) -> Vec<u8> {
+    count_cap(n, 32)
+}
+
+/// count() into a C buffer of `cap` bytes (fmt_count's cut: a comma and its
+/// digit may both land while two bytes are left).
+pub fn count_cap(n: u64, cap: usize) -> Vec<u8> {
     let d = n.to_string().into_bytes();
     let l = d.len();
     let mut out = Vec::with_capacity(l + l / 3);
     for (i, &c) in d.iter().enumerate() {
-        if out.len() + 2 >= 32 {
+        if out.len() + 2 >= cap {
             break;
         }
         if i > 0 && (l - i).is_multiple_of(3) {
@@ -1745,12 +1752,13 @@ fn mesh_nodes(rep: &Creply) -> Vec<MNode<'_>> {
     nodes
 }
 
-/// C snprintf at `o` into a `cap`-byte buffer: what fits is written, the
-/// buffer ends there, the full length comes back.
+/// C usnprintf at `o` into a `cap`-byte buffer: what fits is written (whole
+/// characters), the buffer ends there, the full length comes back.
 fn csn_at(buf: &mut Vec<u8>, o: usize, cap: usize, text: &[u8]) -> usize {
     buf.truncate(o);
     let room = cap.saturating_sub(o).saturating_sub(1);
-    buf.extend_from_slice(&text[..text.len().min(room)]);
+    let n = text.len().min(room);
+    buf.extend_from_slice(&text[..if n < text.len() { utf8_cut(text, n) } else { n }]);
     text.len()
 }
 
@@ -3586,14 +3594,13 @@ fn delta_kv(b: &mut Sb, r: &Crec) {
 
 /// The maintenance countdowns of a stats reply ("timer" records).
 fn render_timers(ctx: &Ctx, rep: &Creply, ld: Option<&Crec>, out: &mut Flines) {
-    const NAMES: [(&str, &str); 11] = [
+    const NAMES: [(&str, &str); 10] = [
         ("gossip", "mesh gossip"),
         ("entropy", "anti-entropy sync"),
         ("scan", "client scan"),
         ("ipclean", "ip limit cleanup"),
         ("peers", "hub reconnect"),
         ("purge", "tombstone purge"),
-        ("roster", "bot roster gossip"),
         ("p2digest", "presence v2 digest"),
         ("p2record", "presence v2 record"),
         ("bansweep", "ban expiry sweep"),
@@ -3716,7 +3723,7 @@ impl SSec {
     fn count(&mut self, label: &str, v: u64) {
         if self.items.len() < 12 {
             self.items
-                .push((snp(16, label.as_bytes().to_vec()), snp(24, count(v))));
+                .push((snp(16, label.as_bytes().to_vec()), count_cap(v, 24)));
         }
     }
     fn text(&mut self, label: &str, v: Vec<u8>) {
@@ -4140,19 +4147,21 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         && out.len() as i32 + one_up > ctx.height
         && ctx.width >= 2 * w1 + TRAFFIC_COL_GAP
     {
-        // Two-up: down the left half, then down the right; the total ends
-        // the right one.  Each half is laid out at its own one-up width.
-        let h = (n + 2) / 2; // the left takes the odd row, the right the total
+        // Two-up: down the left half, then down the right; the total goes on
+        // the line under the longer half, below the right one's columns
+        // (2.5.6: it took a row of its own beside the left half, which split
+        // that row in two).  Each half is laid out at its own one-up width.
+        let h = n.div_ceil(2); // the left takes the odd row
         let half = Ctx { width: w1, ..*ctx };
         let (mut l, mut r) = (Flines::new(), Flines::new());
         table(&half, 0, h, false).render(&half, &mut l);
         table(&half, h, n, true).render(&half, &mut r);
+        let total = r.pop();
         let lw = l.iter().map(|x| str_width(&x.text)).max().unwrap_or(0);
         let mut b = Sb::default();
         for i in 0..l.len().max(r.len()) {
-            // a line has one style: a left row and a right row that differ
-            // (an opcode beside the bold total) go on lines of their own, the
-            // right one under its column
+            // a line has one style: a left row and a right row that differ go
+            // on lines of their own, the right one under its column
             if let (Some(x), Some(y)) = (l.get(i), r.get(i))
                 && x.role != y.role
             {
@@ -4176,6 +4185,11 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 _ => RL_NORMAL,
             };
             b.emit(out, role);
+        }
+        if let Some(t) = total {
+            b.pad(lw + TRAFFIC_COL_GAP);
+            b.a(&t.text);
+            b.emit(out, t.role);
         }
     } else {
         t.render(ctx, out);
@@ -4404,7 +4418,7 @@ fn acl_covers_text(size: Option<&[u8]>) -> Vec<u8> {
     if let Some(sz) = size
         && sz.starts_with(b"2^")
     {
-        return snp(48, cat(&[&sz[..sz.len().min(8)], b" addresses"]));
+        return snp(48, cat(&[&sz[..uprec(sz, 8)], b" addresses"]));
     }
     let sz = strtoull(size.unwrap_or(b"0"), 10);
     let c = count(sz);
@@ -4525,7 +4539,7 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             continue;
         }
         let reason = x.rv("reason").unwrap_or(b"?");
-        let reason = &reason[..reason.len().min(48)];
+        let reason = &reason[..uprec(reason, 48)];
         let repeat = x.rvi("repeat", 0);
         let why = if repeat > 1 {
             snp(96, cat(&[reason, b" (block ", &num(repeat), b" in 24 h)"]))
@@ -6632,8 +6646,8 @@ fn order_why_text(w: Option<&[u8]>) -> Option<&'static [u8]> {
 }
 
 /// server order <bot>: its whole order after its row ("oent" records), and
-/// which of it the bot is sent now: a 2.5.5 bot is not sent a server where
-/// its host is at maxperhost; a 2.5.4 bot is sent all of it.
+/// which of it the bot is sent now: not a server where its host is at
+/// maxperhost.
 fn render_pool_order_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let Some(row) = rep.r.iter().find(|c| c.is("order")) else {
         return;
@@ -6647,33 +6661,19 @@ fn render_pool_order_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let who: &[u8] = row.rvs("nick").or(row.rv("uuid")).unwrap_or(b"?");
     let ttl = snp(160, cat(&[b"Order of ", who]));
     let (ns, ss) = (num(n), num(sent));
-    let right = if row.rvb("capped") {
-        snp(
-            160,
-            cat(&[
-                &ns,
-                b" server",
-                pl(n),
-                b" ",
-                glyph(ctx, G_DOT),
-                b" ",
-                &ss,
-                b" sent to the bot",
-            ]),
-        )
-    } else {
-        snp(
-            160,
-            cat(&[
-                &ns,
-                b" server",
-                pl(n),
-                b" ",
-                glyph(ctx, G_DOT),
-                b" a 2.5.4 bot: sent all of them",
-            ]),
-        )
-    };
+    let right = snp(
+        160,
+        cat(&[
+            &ns,
+            b" server",
+            pl(n),
+            b" ",
+            glyph(ctx, G_DOT),
+            b" ",
+            &ss,
+            b" sent to the bot",
+        ]),
+    );
     title(ctx, out, &ttl, Some(&right));
     const COLS: [Col; 4] = [
         col("#", b'R', 1),
@@ -6908,7 +6908,7 @@ fn render_network_join(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let r = &rep.res;
     let id = r.rv("id").unwrap_or(b"?");
     let subj = cat(&[
-        &id[..id.len().min(8)],
+        &id[..uprec(id, 8)],
         b" through ",
         r.rv("via").unwrap_or(b"?"),
     ]);
@@ -7526,7 +7526,7 @@ fn render_upg_runs(ctx: &Ctx, rep: &Creply, keep: i64, out: &mut Flines) {
     for r in rep.r.iter().filter(|x| x.is("run")) {
         let w = when_dated(r.rvi("started", 0), ctx.now);
         let id = r.rv("id").unwrap_or(b"?");
-        let run = &id[..id.len().min(8)];
+        let run = &id[..uprec(id, 8)];
         let bots = upg_target_cell(ctx, r, "bot_ver");
         let hubs = upg_target_cell(ctx, r, "hub_ver");
         let nodes = upg_nodes_cell(r);

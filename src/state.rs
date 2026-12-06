@@ -515,7 +515,7 @@ pub struct PeerConfig {
     pub remote_connected_count: i32,
     pub remote_total_peers: i32,
     pub last_mesh_report: i64,
-    /// What the remote hub reported in its CMD_BOT_ROSTER header.  Volatile
+    /// What the remote hub reported in its presence h item.  Volatile
     /// and never serialized: these only feed the bots tree's uptime/version
     /// columns.
     pub remote_started: i64,
@@ -932,7 +932,7 @@ pub struct SeenForward {
     pub seen_at: i64,
 }
 
-/// One peer link a hub reports in its roster gossip (an l| line): a peer it is
+/// One peer link a hub reports in its presence l item: a peer it is
 /// configured with and whether that link is up right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MeshLink {
@@ -951,10 +951,8 @@ pub struct CronRec {
 }
 
 /// What this hub knows about another hub anywhere in the mesh, from that
-/// hub's own roster gossip — direct or relayed.  Volatile like the roster:
-/// dropped once nothing refreshed it within BOT_ROSTER_TTL.  `round` and
-/// `chunks_seen` suppress relay loops: a hub applies and passes on a given
-/// frame (origin, generation, chunk) exactly once.
+/// hub's presence v2 detail (`presence::p2_detail`).  Volatile like the
+/// roster: dropped once nothing refreshed it within BOT_ROSTER_TTL.
 #[derive(Clone, Debug, Default)]
 pub struct MeshHub {
     pub uuid: String,
@@ -964,14 +962,10 @@ pub struct MeshHub {
     pub variant: String,
     pub cron: String,
     pub links: Vec<MeshLink>,
-    /// It has sent an l| list (a hub that relays).
+    /// Its l items have been applied.
     pub have_links: bool,
     /// Local clock: when that list was last applied.
     pub links_at: i64,
-    /// Newest gossip generation (round) seen from it.
-    pub round: i64,
-    /// Chunks of `gen` already applied (bit n).
-    pub chunks_seen: u64,
     /// Local clock: drives the TTL.
     pub reported_at: i64,
 }
@@ -1053,12 +1047,8 @@ pub struct BotRoster {
     pub ip: String,
     /// 2.5.5: its IRC vhost (p2 'b' field 10), "" = none.
     pub src: String,
-    /// This report carried field 10 (a legacy row keeps `src`).
-    pub src_set: bool,
     /// Local clock: drives the TTL.
     pub reported_at: i64,
-    /// The gossip round it came in (0 = none); C `gen`.
-    pub round: i64,
     /// Arrival order vs presence v2 records (`P2State::stamp_ctr`).
     pub p2_stamp: u64,
     /// pool: the entry its IRC link uses (i|)
@@ -1908,7 +1898,6 @@ pub struct HubState {
     pub roster: Vec<BotRoster>,
     /// This hub's own uptime base.
     pub hub_started: i64,
-    pub last_presence_gossip: i64,
     /// Phase 5: the last whole tree pushed, its FNV-1a 64 and version, for row
     /// deltas (a current bot gets the diff from this to the new tree).
     pub tree_last: String,
@@ -1922,22 +1911,10 @@ pub struct HubState {
     pub last_tree_change_push: i64,
     /// Every hub heard from, any hop (see `MeshHub`).
     pub mesh_hubs: Vec<MeshHub>,
-    /// Last generation this hub gossiped.
-    pub roster_gen: i64,
-    /// Peers linked at the last gossip (bit p).
-    pub gossip_link_mask: u32,
-    /// A presence event waits for its gossip.
-    pub presence_event_due: bool,
-    /// No event gossip before then (damping).
-    pub presence_hold_until: i64,
-    /// The last event gossip.
-    pub presence_last_event: i64,
-    /// Event gossips in a row inside the window.
-    pub presence_burst: i32,
+    /// Peers linked at the last tick (bit p).
+    pub link_mask: u32,
     /// Presence v2 (None until `presence2::init`).
     pub p2: Option<Box<crate::presence2::P2State>>,
-    /// A link came up: gossip once more then.
-    pub gossip_again_at: i64,
     /// Ask peers for a sync then (0 = none).
     pub resync_due_at: i64,
 
@@ -2106,7 +2083,6 @@ impl HubState {
             next_lamport_seq: 0,
             roster: Vec::new(),
             hub_started: 0,
-            last_presence_gossip: 0,
             tree_last: String::new(),
             tree_last_fnv: 0,
             tree_seq: 0,
@@ -2114,14 +2090,8 @@ impl HubState {
             tree_dirty_local: false,
             last_tree_change_push: 0,
             mesh_hubs: Vec::new(),
-            roster_gen: 0,
-            gossip_link_mask: 0,
-            presence_event_due: false,
-            presence_hold_until: 0,
-            presence_last_event: 0,
-            presence_burst: 0,
+            link_mask: 0,
             p2: None,
-            gossip_again_at: 0,
             resync_due_at: 0,
             console: None,
             timers: MaintTimers::default(),
@@ -2149,9 +2119,10 @@ impl HubState {
         self.cfg_key_set = true;
     }
 
-    /// hub_get_config_pass().
-    pub fn get_config_pass(&self) -> Zeroizing<String> {
-        self.config_pass.get_str()
+    /// The kept password read in place: the only plaintext copy after
+    /// startup (2.5.6: `hub_get_config_pass` and its copy are gone).
+    pub fn config_pass_str(&self) -> &str {
+        self.config_pass.as_str()
     }
 
     /// The combined 64-byte private key (ed_priv || x_priv).
@@ -2419,7 +2390,9 @@ mod tests {
     fn lww_next_ts_never_ties() {
         let n = now();
         assert!(lww_next_ts(n + 500) > n + 500);
-        assert_eq!(lww_next_ts(0), n);
+        // the clock may cross a second between the reads (always under Miri)
+        let t = lww_next_ts(0);
+        assert!(t >= n && t <= now(), "{t} not in [{n}, now]");
     }
 
     #[test]

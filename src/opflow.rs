@@ -16,7 +16,13 @@ use crate::{auth, client, crypto, mesh, queue};
 
 /// generate_request_id(): "xxxxxxxx-xxxx-xxxx" from 8 random bytes.
 pub fn generate_request_id() -> String {
-    let h = crypto::random_hex(8).unwrap_or_else(|| "0".repeat(16));
+    // Fail-secure (hardening F2): "0000…" for every id made the seen-rings
+    // drop real requests as repeats.  Stop, like C (and C's uuid): with no RNG
+    // no frame can be sealed either; cron's keepalive restarts the hub.
+    let Some(h) = crypto::random_hex(8) else {
+        crate::hlog_error!("[HUB] RAND_bytes failed for a request id; stopping\n");
+        std::process::abort();
+    };
     format!("{}-{}-{}", &h[0..8], &h[8..12], &h[12..16])
 }
 

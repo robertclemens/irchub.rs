@@ -13,8 +13,7 @@
 //! and passes on what changed.  Entries nobody re-announced within
 //! KNOWN_HUB_TTL drop out.  A bot whose hl| names a fingerprint outside the
 //! set is held (`client::bot_foreign_check`) -- only once this hub's id is
-//! sealed, so a rolling upgrade never holds a bot because a 2.5.4 hub between
-//! two 2.5.5 ones does not pass the set on.
+//! sealed, so a bot is never held on a set the peers have not yet agreed.
 
 use crate::consts::*;
 use crate::crypto;
@@ -84,7 +83,7 @@ fn mint_hex() -> Option<String> {
     Some(hex)
 }
 
-/// Upgraded hubs (no net_id| from before 2.5.5) mint a provisional id when
+/// A hub with no net_id| (it lost its store) mints a provisional id when
 /// they first need one.  A hub waiting to join (net_join|) never mints.
 pub fn ensure(state: &mut HubState) {
     if !state.net_id.is_empty() || !state.net_join.is_empty() {

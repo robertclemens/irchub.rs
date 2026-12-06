@@ -254,7 +254,12 @@ pub fn log_append(level: i32, line: &[u8]) {
         let slot = (seq % CONSOLE_LOG_RING as u64) as usize;
         let text = &mut m[slot * CONSOLE_LOG_LINE_MAX..(slot + 1) * CONSOLE_LOG_LINE_MAX];
         // One line: a newline inside becomes a space, the last one goes.
-        let cut = &line[..line.len().min(CONSOLE_LOG_LINE_MAX - 1)];
+        // C cuts the line with usnprintf first: whole characters only.
+        let cut = if line.len() > CONSOLE_LOG_LINE_MAX - 1 {
+            &line[..ui::utf8_cut(line, CONSOLE_LOG_LINE_MAX - 1)]
+        } else {
+            line
+        };
         let mut o = 0;
         for (i, &b) in cut.iter().enumerate() {
             if b == b'\n' || b == b'\r' {
@@ -1021,6 +1026,7 @@ mod tests {
     /// The ring is its own mapping, MADV_DONTDUMP ("dd") and mlock'd ("lo"
     /// when RLIMIT_MEMLOCK allows it); a reused slot keeps no older bytes.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot model mmap, mlock and madvise")]
     fn log_ring_is_locked_not_dumped_and_cleared() {
         assert!(log_ring_init());
         let addr = RING.with_borrow(|r| r.text.as_ref().map(|m| m.as_ptr() as usize));

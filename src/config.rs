@@ -379,9 +379,8 @@ pub fn write(state: &mut HubState) {
         key.copy_from_slice(&sk[SALT_SIZE..]);
         key
     } else {
-        let pass = state.get_config_pass();
-        let key = crypto::derive_config_key(pass.as_bytes(), &salt, PBKDF2_ITERATIONS);
-        drop(pass);
+        let key =
+            crypto::derive_config_key(state.config_pass_str().as_bytes(), &salt, PBKDF2_ITERATIONS);
         state.config_key_keep(&salt, &key);
         key
     };
@@ -414,6 +413,7 @@ pub fn write(state: &mut HubState) {
             if !ok {
                 let _ = fs::remove_file(&tmp);
             } else {
+                crypto::fsync_parent(HUB_CONFIG_FILE);
                 CONFIG_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             ok

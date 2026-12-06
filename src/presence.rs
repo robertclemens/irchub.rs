@@ -2,7 +2,7 @@
 //!
 //! Three hops, none of which touch the config store:
 //!   1. bot  -> hub   CMD_BOT_PRESENCE  its version, IRC server, start time
-//!   2. hub <-> hub   CMD_BOT_ROSTER    the bots connected to THIS hub
+//!   2. hub <-> hub   CMD_PRESENCE2     the bots connected to THIS hub
 //!   3. hub  -> bot   CMD_BOT_TREE      the assembled tree, DFS pre-order
 //!
 //! Everything here is volatile and TTL'd.  A bot that disconnects stops being
@@ -95,7 +95,6 @@ fn mesh_hub_get(state: &mut HubState, uuid: &str) -> Option<usize> {
     }
     state.mesh_hubs.push(MeshHub {
         uuid: uuid.to_string(),
-        round: -1,
         ..MeshHub::default()
     });
     Some(state.mesh_hubs.len() - 1)
@@ -151,41 +150,6 @@ pub fn roster_evict_moved(
     }
 }
 
-/// Every chunk 0..`last_chunk` of hub `mi`'s round has been applied: its bots the
-/// round did not list have left it.
-fn roster_round_done(state: &mut HubState, mi: usize, last_chunk: u32) {
-    if last_chunk >= 64 {
-        return;
-    }
-    let all = if last_chunk == 63 {
-        u64::MAX
-    } else {
-        (1u64 << (last_chunk + 1)) - 1
-    };
-    let (uuid, round) = {
-        let h = &state.mesh_hubs[mi];
-        if h.chunks_seen & all != all {
-            return;
-        }
-        (h.uuid.clone(), h.round)
-    };
-    let mut i = 0;
-    while i < state.roster.len() {
-        let e = &state.roster[i];
-        if e.hub_uuid == uuid && e.round != round {
-            crate::hlog_debug!(
-                "[PRESENCE] {} left {}\n",
-                state.who('b', &e.bot_uuid),
-                state.who('h', &e.hub_uuid)
-            );
-            state.roster.swap_remove(i);
-            state.tree_dirty = true;
-            continue;
-        }
-        i += 1;
-    }
-}
-
 fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
     // A deleted bot, reported by a hub that has not heard yet.
     if crate::revoke::is_revoked(state, &incoming.bot_uuid) {
@@ -222,19 +186,8 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
             || e.variant != incoming.variant
             || e.server != incoming.server
             || e.connected_at != incoming.connected_at;
-        // Phase 4: a report with no counter (a p2 reconcile, which does not
-        // carry it this release) must not wipe one the legacy gossip learned.
-        let keep_ord = e.link_ord;
-        let keep_src = e.src.clone();
         let hub = incoming.hub_uuid.clone();
         state.roster[i] = incoming;
-        if state.roster[i].link_ord == 0 && keep_ord > 0 {
-            state.roster[i].link_ord = keep_ord;
-        }
-        // 2.5.5: a legacy row has no IRC source; it keeps the one p2 brought
-        if !state.roster[i].src_set {
-            state.roster[i].src = keep_src;
-        }
         state.roster[i].p2_stamp = p2_next_stamp(state);
         crate::presence2::roster_touched(state, &hub);
         if changed {
@@ -271,7 +224,7 @@ fn p2_next_stamp(state: &mut HubState) -> u64 {
 /// Presence v2 (C hub_roster_p2_drop_hub): hub `hub_uuid` has been
 /// unreachable past the grace.  Its bots and its mesh-map entry go now instead
 /// of on the BOT_ROSTER_TTL.  Called once per outage, and again if a late
-/// relayed round brings entries of it back.
+/// frame brings entries of it back.
 pub fn p2_drop_hub(state: &mut HubState, hub_uuid: &str) -> usize {
     let mut n = 0;
     let mut i = 0;
@@ -297,7 +250,7 @@ pub fn p2_drop_hub(state: &mut HubState, hub_uuid: &str) -> usize {
 /// which bots it has.  An entry of that hub for a bot it no longer lists goes,
 /// unless it arrived after the record (`p2_stamp`); a listed bot nobody
 /// reported yet gets a bare entry (nick from the config, details "-") until
-/// the hub's own round fills it in.
+/// the hub's detail items fill it in.
 pub fn p2_reconcile(state: &mut HubState, rec: &crate::presence2::P2Rec) -> usize {
     let mut n = 0;
     let mut i = 0;
@@ -344,11 +297,10 @@ pub fn p2_reconcile(state: &mut HubState, rec: &crate::presence2::P2Rec) -> usiz
                 0
             },
             reported_at: now_ts,
-            round: mh.map_or(0, |i| state.mesh_hubs[i].round),
             ..Default::default()
         };
         roster_upsert(state, e);
-        // Added (it was absent): still "older" than any round.
+        // Added (it was absent): stamped with the record.
         if let Some(j) = state
             .roster
             .iter()
@@ -363,7 +315,7 @@ pub fn p2_reconcile(state: &mut HubState, rec: &crate::presence2::P2Rec) -> usiz
 
 // ---------- presence v2 detail (G1): items <-> the view ----------
 //
-// Item bodies: fields joined by '|', each cleaned like a legacy roster field,
+// Item bodies: fields joined by '|', each cleaned like a roster field,
 // "-" for empty.  h name|started|version|variant|cron|key · l name|online|pos ·
 // b nick|version|server|started|variant|link_since|ip|cron|link_ord ·
 // i net|entry|link|network · j chans
@@ -384,7 +336,7 @@ fn p2_body_add(body: &mut String, field: &str) {
     }
 }
 
-/// Our own items, from the same live state `roster_round` reads (C
+/// Our own items, from live state (C
 /// hub_roster_p2_own).
 pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
     let mut body = String::new();
@@ -591,8 +543,7 @@ pub fn p2_peer_header(state: &mut HubState, from: usize, body: &str) -> bool {
 }
 
 /// Presence v2 detail (C hub_roster_p2_detail): origin `rec` is current, so
-/// its items write the view the legacy round wrote (mesh map header and
-/// links, its bots' rows); the record still decides which bots it has
+/// its items write the view (mesh map header and links, its bots' rows); the record still decides which bots it has
 /// (`p2_reconcile`).
 pub fn p2_detail(
     state: &mut HubState,
@@ -719,9 +670,7 @@ pub fn p2_detail(
                 }
                 _ => String::new(),
             },
-            src_set: f.len() >= 10,
             reported_at: now_ts,
-            round: mh.map_or(0, |i| state.mesh_hubs[i].round),
             ..Default::default()
         };
         if let Some(ii) = items.get(b'i', &b.id) {
@@ -864,7 +813,6 @@ pub fn process_bot_presence(state: &mut HubState, ci: usize, payload: &str) {
             }
         );
         roster_mark_dirty(state, true);
-        presence_event(state); // gossip the change now, damped
     }
 
     // A committed node coming back on the target version is the authoritative
@@ -922,766 +870,6 @@ pub fn bot_nick_from_config(state: &HubState, uuid: &str) -> String {
     match state.bot_entry(uuid, "n") {
         Some(v) => roster_clean(v, MAX_NICK),
         None => String::new(),
-    }
-}
-
-/// One roster frame to every authenticated peer except `skip`.  Deliberately
-/// NOT coalesced: a large roster is chunked into several frames and
-/// coalescing on one key would collapse them into whichever arrived last.
-/// Best-effort on the BULK lane — a dropped frame just means those bots
-/// refresh on the next tick.
-///
-/// Split horizon for a relayed frame (`origin` set): a peer that IS the
-/// origin, or that the origin says it is linked to right now, already has it
-/// first hand.  On a full mesh this leaves nothing to relay at all.
-fn roster_send_to_peers(
-    state: &mut HubState,
-    frame: &str,
-    skip: Option<usize>,
-    origin: Option<usize>,
-) {
-    for ci in state.peer_clients() {
-        if Some(ci) == skip {
-            continue;
-        }
-        if let Some(oi) = origin {
-            let cu = upgrade::peer_uuid_of(state, ci);
-            let o = &state.mesh_hubs[oi];
-            if !cu.is_empty() && (cu == o.uuid || o.links.iter().any(|l| l.online && l.uuid == cu))
-            {
-                continue;
-            }
-        }
-        // Ahead of bulk syncs: after a heal the link list must not wait behind one.
-        let Some(m) = QueuedMsg::new(CMD_BOT_ROSTER, Lane::Delta, frame.as_bytes()) else {
-            continue;
-        };
-        if !queue::enqueue(&mut state.clients[ci], m) {
-            crate::hlog_warning!(
-                "[PRESENCE] roster enqueue failed for peer {}\n",
-                state.clients[ci].ip
-            );
-        }
-    }
-}
-
-/// Start one gossip frame: the header lines every frame repeats, the relay
-/// line, and — on the first chunk only — this hub's peer links.
-fn roster_frame_begin(state: &HubState, round: i64, chunk: u32, last: bool) -> String {
-    let mut f = format!(
-        "h|{}|{}|{}|{HUB_VERSION}\nv|{HUB_UPDATE_VARIANT}\ng|{round}|{chunk}|{ROSTER_RELAY_HOPS}|{}\n",
-        if state.hub_uuid.is_empty() {
-            "-"
-        } else {
-            &state.hub_uuid
-        },
-        if state.hub_friendly_name.is_empty() {
-            "-"
-        } else {
-            &state.hub_friendly_name
-        },
-        state.hub_started,
-        i32::from(last)
-    );
-    // A line of its own, like v|: older hubs skip a line they do not know.
-    let cron = crate::update::cron_status();
-    if !cron.is_empty() {
-        f.push_str(&format!("c|{cron}\n"));
-    }
-    if chunk != 0 {
-        return f;
-    }
-    for peer in state.peers.iter().filter(|p| !p.uuid.is_empty()) {
-        let pname = roster_clean(
-            if peer.friendly_name.is_empty() {
-                &peer.ip
-            } else {
-                &peer.friendly_name
-            },
-            64,
-        );
-        f.push_str(&format!(
-            "l|{}|{}|{}\n",
-            peer.uuid,
-            if pname.is_empty() { "-" } else { &pname },
-            i32::from(peer_is_linked(state, peer))
-        ));
-    }
-    f
-}
-
-/// Gossip the bots connected to THIS hub out to the peers.  Chunked to a byte
-/// budget: each frame repeats the h| header and carries whole rows only, so a
-/// receiver can apply any frame on its own without waiting for the rest.
-///
-/// Frame shape:
-/// ```text
-/// h|<hub_uuid>|<name>|<started>|<hub_version>
-/// v|<hub_variant>                          (this hub's code base: c / rs)
-/// g|<round>|<chunk>|<ttl>|<last>             (relay control, see below; last=1 on
-///                                            the round's final chunk)
-/// l|<peer_uuid>|<peer_name>|<online>       (first chunk only, per peer)
-/// b|<bot_uuid>|<nick>|<version>|<server>|<started>|<variant>
-/// ```
-/// The hub's variant is a line of its own, not a sixth h| field: a hub that
-/// predates it reads everything after the version's '|' into the version
-/// (roster_clean drops the '|'), which would read as "2.4.0c" and stall any
-/// upgrade run waiting on "2.4.0".  Older hubs skip an unknown line, which is
-/// also why g| and l| are lines of their own.  The b| variant can ride last
-/// because older hubs split five fields and atoll() the start time, which
-/// stops at the '|'.
-///
-/// g| makes the gossip multi-hop: a hub that receives a frame it has not seen
-/// (origin, round, chunk) passes it on with ttl-1, so every hub hears every
-/// other hub however the peers are wired.  l| is what lets a receiver draw
-/// the mesh deeper than its own peers.
-/// One gossip round, chunked: its frames, the one numbered `total`-1 marked last
-/// (`None` only counts them).  None if a header cannot fit.
-fn roster_round(state: &HubState, round: i64, total: Option<usize>) -> Option<Vec<String>> {
-    let is_last = |chunk: u32| total == Some(chunk as usize + 1);
-    let mut out = Vec::new();
-    let mut chunk = 0u32;
-    let mut frame = roster_frame_begin(state, round, chunk, is_last(chunk));
-    if frame.len() >= ROSTER_FRAME_BUDGET {
-        return None;
-    }
-    let mut rows = 0;
-
-    for ci in state.bot_clients() {
-        let c = &state.clients[ci];
-        if c.retiring {
-            continue;
-        }
-        let nick = bot_nick_from_config(state, &c.id);
-        let c = &state.clients[ci];
-        let row = format!(
-            // 7th field: when the bot linked to this hub; 8th: the bot's
-            // address as this hub sees it; 9th: cron; 10th (phase 4): the bot's
-            // link-order counter (a hub that predates any stops reading before it).
-            "b|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
-            c.id,
-            if nick.is_empty() { "-" } else { &nick },
-            if c.bot_version.is_empty() {
-                "-"
-            } else {
-                &c.bot_version
-            },
-            if c.bot_server.is_empty() {
-                "-"
-            } else {
-                &c.bot_server
-            },
-            c.bot_started,
-            if c.bot_variant.is_empty() {
-                "-"
-            } else {
-                &c.bot_variant
-            },
-            c.connected_at,
-            if c.ip.is_empty() { "-" } else { &c.ip },
-            if c.bot_cron.is_empty() {
-                "-"
-            } else {
-                &c.bot_cron
-            },
-            c.bot_link_ord
-        );
-        // + the i| and j| riders
-        const ROW_CAP: usize = TREE_ROW_MAX
-            + CRON_STATUS_MAX
-            + 48
-            + 128
-            + crate::pool_rec::POOL_NET_NAME_MAX
-            + CHAN_STATE_MAX
-            + 48;
-        if row.len() >= ROW_CAP {
-            continue; // an unrepresentable row
-        }
-        let mut row = row;
-        // Server pool: the IRC link's entry and state, on the row's heels so
-        // a chunk never splits the two (an older hub skips the i| tag).
-        if !c.bot_irc_link.is_empty() {
-            let il = format!(
-                "i|{}|{}|{}|{}|{}|\n",
-                c.id,
-                crate::pool_rec::POOL_DEFAULT_NET,
-                if c.bot_irc_entry.is_empty() {
-                    "-"
-                } else {
-                    &c.bot_irc_entry
-                },
-                c.bot_irc_link,
-                if c.bot_irc_network.is_empty() {
-                    "-"
-                } else {
-                    &c.bot_irc_network
-                }
-            );
-            if il.len() < ROW_CAP - row.len() {
-                row.push_str(&il);
-            }
-        }
-        // bot show's channels line (an older hub skips the j| tag)
-        if !c.bot_chan_state.is_empty() {
-            let jl = format!("j|{}|{}|\n", c.id, c.bot_chan_state);
-            if jl.len() < ROW_CAP - row.len() {
-                row.push_str(&jl);
-            }
-        }
-        if frame.len() + row.len() >= ROSTER_FRAME_BUDGET && rows > 0 {
-            // Full: flush and start the next chunk.
-            chunk += 1;
-            let next = roster_frame_begin(state, round, chunk, is_last(chunk));
-            if next.len() >= ROSTER_FRAME_BUDGET {
-                return None;
-            }
-            out.push(std::mem::replace(&mut frame, next));
-            rows = 0;
-        }
-        if frame.len() + row.len() >= ROSTER_FRAME_BUDGET {
-            continue; // still won't fit
-        }
-        frame.push_str(&row);
-        rows += 1;
-    }
-
-    // Always send a final frame, even carrying no bots: the header doubles as
-    // this hub's liveness and uptime beacon, which is what lets a peer show
-    // an empty hub in the tree with a real uptime instead of a blank.
-    if rows > 0 || out.is_empty() {
-        out.push(frame);
-    }
-    Some(out)
-}
-
-/// Gossip the bots connected to THIS hub out to the peers, as one round: the
-/// receivers drop this hub's bots the round no longer lists (see roster_round_done).
-/// Test builds only: IRCHUB_TEST_LEGACY_ROSTER=off sends no legacy round, so
-/// a suite run proves presence v2 carries everything on its own (G1).
-fn roster_legacy_off() -> bool {
-    #[cfg(feature = "test-hooks")]
-    {
-        std::env::var("IRCHUB_TEST_LEGACY_ROSTER").is_ok_and(|v| v == "off")
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        false
-    }
-}
-
-fn gossip_bot_roster(state: &mut HubState) {
-    if state.peers.is_empty() {
-        return;
-    }
-    if roster_legacy_off() {
-        state.last_presence_gossip = now();
-        state.presence_event_due = false;
-        return;
-    }
-    let now_ts = now();
-    // Generations only ever grow, across restarts too (wall-clock based), so
-    // a receiver can tell a new round from a late copy of an old one.
-    let round = (now_ts * 1000).max(state.roster_gen + 1);
-    state.roster_gen = round;
-    let total = roster_round(state, round, None).map_or(0, |f| f.len());
-    if total > 0
-        && let Some(frames) = roster_round(state, round, Some(total))
-    {
-        for f in frames {
-            roster_send_to_peers(state, &f, None, None);
-        }
-    }
-    state.last_presence_gossip = now_ts;
-    state.presence_event_due = false;
-}
-
-/// A peer link just authenticated: one round of our own, to it alone and past
-/// the damping.  A hub that restarted knows nothing of us until our gossip
-/// reaches it — not our bots, and not that we answer a roll call (k|), so its
-/// upgrade gates would fall back to the gossip check for up to a full
-/// BOT_PRESENCE_INTERVAL.  A fresh generation, so it relays and replaces like
-/// any round; the other peers' damping clock is left alone.
-pub fn roster_send_to_peer(state: &mut HubState, ci: usize) {
-    let Some(c) = state.clients.get(ci) else {
-        return;
-    };
-    if c.typ != ClientType::Hub || !c.authenticated || roster_legacy_off() {
-        return;
-    }
-    let round = (now() * 1000).max(state.roster_gen + 1);
-    state.roster_gen = round;
-    let total = roster_round(state, round, None).map_or(0, |f| f.len());
-    if total > 0
-        && let Some(frames) = roster_round(state, round, Some(total))
-    {
-        for f in frames {
-            let Some(m) = QueuedMsg::new(CMD_BOT_ROSTER, Lane::Delta, f.as_bytes()) else {
-                continue;
-            };
-            if !queue::enqueue(&mut state.clients[ci], m) {
-                crate::hlog_warning!(
-                    "[PRESENCE] roster enqueue failed for peer {}\n",
-                    state.clients[ci].ip
-                );
-            }
-        }
-    }
-}
-
-/// The g| relay control of a roster frame: `(round, chunk, ttl, last)`.
-type RosterRelay = (i64, u32, i32, bool);
-
-/// The relay control of a roster frame: origin uuid and start time from its
-/// h| line, and `(round, chunk, ttl, last)` from its g| line if it has one.
-fn roster_frame_peek(payload: &str) -> (String, i64, Option<RosterRelay>) {
-    let mut origin = String::new();
-    let mut started = 0;
-    let mut g = None;
-    for line in payload.split('\n') {
-        if let Some(body) = line.strip_prefix("h|") {
-            if origin.is_empty() {
-                let f: Vec<&str> = body.split('|').collect();
-                origin = roster_clean(f[0], 64);
-                started = f.get(2).map_or(0, |v| atoll(v));
-            }
-        } else if let Some(body) = line.strip_prefix("g|")
-            && g.is_none()
-        {
-            let f: Vec<&str> = body.split('|').collect();
-            if f.len() >= 3 && !f[0].is_empty() {
-                g = Some((
-                    atoll(f[0]),
-                    atoll(f[1]).clamp(0, u32::MAX as i64) as u32,
-                    atoll(f[2]).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    f.get(3).is_some_and(|l| l.starts_with('1')),
-                ));
-            }
-        }
-    }
-    (origin, started, g)
-}
-
-/// The same frame with its g| ttl replaced, for the next hop.
-fn roster_frame_rettl(payload: &str, round: i64, chunk: u32, ttl: i32, last: bool) -> String {
-    let mut out = String::with_capacity(payload.len() + 8);
-    for line in payload.split('\n').filter(|l| !l.is_empty()) {
-        if line.starts_with("g|") {
-            out.push_str(&format!("g|{round}|{chunk}|{ttl}|{}\n", i32::from(last)));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// process_bot_roster(): a hub told us which bots are on it — a peer about
-/// itself, or any hub further out, relayed.  `from` is the peer link it
-/// arrived on.
-pub fn process_bot_roster(state: &mut HubState, from: usize, payload: &str) {
-    let mut hub_uuid = String::new();
-    let mut hub_name = String::new();
-    let now_ts = now();
-
-    // Relay bookkeeping first, on the untouched frame.
-    let (origin, o_started, g) = roster_frame_peek(payload);
-    if origin.is_empty() || origin == "-" {
-        return;
-    }
-    if !state.hub_uuid.is_empty() && origin == state.hub_uuid {
-        return; // our own gossip, back around a cycle
-    }
-    let mh = mesh_hub_get(state, &origin);
-    if let (Some((round, chunk, _, _)), Some(mi)) = (g, mh) {
-        let h = &mut state.mesh_hubs[mi];
-        // A restarted origin starts its generations over from its clock, so a
-        // new start time resets the window rather than reading as stale.
-        if o_started > 0 && h.started > 0 && o_started != h.started {
-            h.round = -1;
-            h.chunks_seen = 0;
-        }
-        if round < h.round {
-            return; // a late copy of an older round
-        }
-        let bit = if chunk < 64 { 1u64 << chunk } else { 0 };
-        if round == h.round && (bit == 0 || h.chunks_seen & bit != 0) {
-            return;
-        }
-        if round > h.round {
-            h.round = round;
-            h.chunks_seen = 0;
-        }
-        h.chunks_seen |= bit;
-    }
-    let relay = match (g, mh) {
-        (Some((round, chunk, ttl, last)), Some(_)) if ttl > 1 && ttl <= ROSTER_RELAY_HOPS => {
-            let r = roster_frame_rettl(payload, round, chunk, ttl - 1, last);
-            (r.len() <= ROSTER_FRAME_BUDGET + 64).then_some(r)
-        }
-        _ => None,
-    };
-    let first_chunk = matches!(g, Some((_, 0, _, _)));
-    // G1: an origin whose v2 detail is current writes the view from its items
-    // (`p2_detail`); its legacy round is still relayed for 2.5.4 hubs and
-    // still refuses a direct peer below the floor, but writes nothing.
-    let v2 = crate::presence2::detail_current(state, &origin);
-    let mut links_reset = false;
-    // The link list this frame replaces: re-rendering every bot's tree is
-    // only worth it when the list really changed, not on every gossip round.
-    let mut old_links: Option<Vec<MeshLink>> = None;
-
-    for line in payload.split('\n') {
-        if let Some(body) = line.strip_prefix("h|") {
-            let f = crate::cstr::split_fields(body, 4);
-            if f.len() < 2 {
-                continue;
-            }
-            let mut started = 0i64;
-            let mut hub_ver = String::new();
-            if f.len() >= 3 {
-                started = atoll(f[2]);
-                if f.len() >= 4 {
-                    hub_ver = roster_clean(f[3], ROSTER_VERSION_MAX + 1);
-                }
-            }
-            hub_uuid = roster_clean(f[0], 64);
-            hub_name = roster_clean(f[1], 64);
-            if hub_uuid.is_empty() {
-                continue;
-            }
-            let sane_start = started > 0 && started <= now_ts;
-
-            // The header doubles as the remote hub's uptime and version
-            // beacon.  Clamp rather than trust: a peer's clock skew would
-            // render as a negative uptime.
-            if let Some(mi) = mh.filter(|_| !v2)
-                && state.mesh_hubs[mi].uuid == hub_uuid
-            {
-                let h = &mut state.mesh_hubs[mi];
-                if h.name != hub_name
-                    || h.version != hub_ver
-                    || (sane_start && h.started != started)
-                {
-                    state.tree_dirty = true;
-                }
-                h.name = hub_name.clone();
-                h.version = hub_ver.clone();
-                if sane_start {
-                    h.started = started;
-                }
-                h.reported_at = now_ts;
-            }
-            if let Some(p) = state
-                .peers
-                .iter_mut()
-                .find(|p| !v2 && !p.uuid.is_empty() && p.uuid == hub_uuid)
-            {
-                let mut dirty = false;
-                if sane_start && p.remote_started != started {
-                    p.remote_started = started;
-                    dirty = true;
-                }
-                if p.remote_version != hub_ver {
-                    p.remote_version = hub_ver.clone();
-                    dirty = true;
-                }
-                if dirty {
-                    state.tree_dirty = true;
-                }
-            }
-            // D4 of the 2.5.1 plan: a direct peer below MESH_MIN_VERSION
-            // loses its link once its own roster header names its version
-            // (relayed headers of hubs further away are only shown).
-            if !hub_ver.is_empty()
-                && crate::update::version_cmp(&hub_ver, MESH_MIN_VERSION)
-                    == std::cmp::Ordering::Less
-                && from < state.clients.len()
-                && hub_uuid == upgrade::peer_uuid_of(state, from)
-            {
-                let ip = state.clients[from].ip.clone();
-                crate::hlog_warning!(
-                    "[MESH] Peer {hub_name} ({ip}) runs {hub_ver}: link refused; upgrade it by hand to {MESH_MIN_VERSION}\n"
-                );
-                state.clients[from].refused = true;
-                return;
-            }
-            // Review 6: every direct peer offers CMD_LINK_SEQ on connect.
-            if !hub_ver.is_empty()
-                && from < state.clients.len()
-                && !state.clients[from].link_offered
-                && hub_uuid == upgrade::peer_uuid_of(state, from)
-            {
-                let ip = state.clients[from].ip.clone();
-                crate::hlog_warning!(
-                    "[MESH] Peer {hub_name} ({ip}) runs {hub_ver} but never offered the sequenced link framing (a frame stripped on the way?): link dropped\n"
-                );
-                state.clients[from].refused = true;
-                return;
-            }
-            // Same authoritative signal the bots give through their presence:
-            // a hub node of a run we drive is done when it reappears in the
-            // gossip on the target version.  Its CMD_UPGRADE_RESULT can be
-            // lost — several hops more of it, now that a run reaches the whole
-            // mesh — but this gossip cannot, or the hub is not on the mesh at
-            // all.  Relayed gossip counts too: that is how a hub several hops
-            // out reports in.
-            // No roll-up here: a peer hub is never rolled up by a PREPARE from
-            // its neighbour.  A peer cannot tell a single-node roll-up PREPARE
-            // from a run's, so it would fan the frame out to the whole mesh —
-            // and every hub holding the plan would do the same to every other,
-            // which is the storm a hub-and-bot net produced.
-            // No variant here: it follows on the v| line, so a hub asked to
-            // switch build at the same version is proven by its RESULT alone.
-            upgrade::note_presence(state, &hub_uuid, &hub_ver, "");
-            continue;
-        }
-        if line.starts_with("k|") {
-            continue; // capabilities: every hub answers a roll call
-        }
-        if let Some(body) = line.strip_prefix("i|") {
-            // Server pool: a bot's IRC link, right after its b| row (upserted
-            // above).
-            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
-                continue;
-            }
-            use crate::admin::wire_field;
-            use crate::pool_rec::POOL_UUID_LEN;
-            let (Some(bu), Some(ent), Some(lk)) = (
-                wire_field(body, 0, 64),
-                wire_field(body, 2, POOL_UUID_LEN + 2),
-                wire_field(body, 3, POOL_LINK_WORD_MAX + 2),
-            ) else {
-                continue;
-            };
-            if !crate::pool::link_word_ok(&lk) || (ent != "-" && ent.len() != POOL_UUID_LEN) {
-                continue;
-            }
-            if let Some(e) = state
-                .roster
-                .iter_mut()
-                .find(|e| e.bot_uuid == bu && e.hub_uuid == hub_uuid)
-            {
-                e.irc_entry = roster_clean(if ent == "-" { "" } else { &ent }, POOL_UUID_LEN + 1);
-                e.irc_link = trunc_string(&lk, 12);
-                // field 4 (2.5.4): NETWORK=; absent or bad reads as unknown
-                e.irc_network = wire_field(body, 4, crate::pool_rec::POOL_NET_NAME_MAX + 2)
-                    .filter(|nw| nw != "-" && crate::pool_rec::net_name_ok(nw))
-                    .unwrap_or_default();
-            }
-            continue;
-        }
-        if let Some(body) = line.strip_prefix("j|") {
-            // bot show's channels line, right after its b| row
-            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
-                continue;
-            }
-            use crate::admin::wire_field;
-            let (Some(bu), Some(list)) = (
-                wire_field(body, 0, 64),
-                wire_field(body, 1, CHAN_STATE_MAX + 2),
-            ) else {
-                continue;
-            };
-            if !crate::pool::chan_state_ok(&list) {
-                continue;
-            }
-            if let Some(e) = state
-                .roster
-                .iter_mut()
-                .find(|e| e.bot_uuid == bu && e.hub_uuid == hub_uuid)
-            {
-                e.chan_state = list;
-            }
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("c|") {
-            // The production crontab line of the hub whose h| header opened it.
-            if v2 {
-                continue;
-            }
-            let hc = roster_clean(v, CRON_STATUS_MAX + 1);
-            if let Some(m) = state.mesh_hubs.iter_mut().find(|m| m.uuid == hub_uuid)
-                && m.cron != hc
-            {
-                m.cron = hc;
-                state.tree_dirty = true;
-            }
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("v|") {
-            // The code base of the hub whose h| header this frame opened with.
-            if v2 || hub_uuid.is_empty() || hub_uuid == "-" {
-                continue;
-            }
-            let hv = roster_clean(v, ROSTER_VARIANT_MAX + 1);
-            if let Some(mi) = mh
-                && state.mesh_hubs[mi].uuid == hub_uuid
-                && state.mesh_hubs[mi].variant != hv
-            {
-                state.mesh_hubs[mi].variant = hv.clone();
-                state.tree_dirty = true;
-            }
-            if let Some(p) = state
-                .peers
-                .iter_mut()
-                .find(|p| !p.uuid.is_empty() && p.uuid == hub_uuid)
-                && p.remote_variant != hv
-            {
-                p.remote_variant = hv;
-                state.tree_dirty = true;
-            }
-            continue;
-        }
-        if let Some(body) = line.strip_prefix("l|") {
-            // The origin's peer links, first chunk of a round only: the list
-            // replaces what we had, so a link it dropped disappears.
-            let Some(mi) = mh else { continue };
-            if v2 || !first_chunk || state.mesh_hubs[mi].uuid != hub_uuid {
-                continue;
-            }
-            let h = &mut state.mesh_hubs[mi];
-            if !links_reset {
-                old_links = h.have_links.then(|| std::mem::take(&mut h.links));
-                h.links.clear();
-                h.have_links = true;
-                h.links_at = now_ts;
-                links_reset = true;
-            }
-            let f: Vec<&str> = body.split('|').collect();
-            if f.len() < 3 || h.links.len() >= MAX_PEERS {
-                continue;
-            }
-            let uuid = roster_clean(f[0], 64);
-            if uuid.is_empty() {
-                continue;
-            }
-            h.links.push(MeshLink {
-                uuid,
-                name: roster_clean(f[1], 64),
-                online: f[2].starts_with('1'),
-            });
-            continue;
-        }
-        let Some(body) = line.strip_prefix("b|").filter(|_| !v2) else {
-            continue;
-        };
-        // A row before its header has no hub to hang off — ignore it rather
-        // than guess, so a malformed frame cannot graft bots onto the wrong
-        // branch.
-        if hub_uuid.is_empty() || hub_uuid == "-" {
-            continue;
-        }
-        // Never let a peer report bots as belonging to US: our own branch is
-        // built from our live client list and nothing else.
-        if !state.hub_uuid.is_empty() && hub_uuid == state.hub_uuid {
-            continue;
-        }
-
-        // Five fields from any hub; a sixth (the bot's code base), a seventh
-        // (when it linked to that hub) and an eighth (its address) from one
-        // that knows them.
-        let f = crate::cstr::split_fields(body, 10);
-        if f.len() < 5 || f[0].is_empty() {
-            continue;
-        }
-        let bot_uuid = roster_clean(f[0], 64);
-        if bot_uuid.is_empty() {
-            continue;
-        }
-        let started = atoll(f[4]);
-        let e = BotRoster {
-            hub_uuid: hub_uuid.clone(),
-            hub_name: if hub_name.is_empty() {
-                hub_uuid.clone()
-            } else {
-                hub_name.clone()
-            },
-            bot_uuid,
-            nick: if f[1] == "-" {
-                String::new()
-            } else {
-                roster_clean(f[1], MAX_NICK)
-            },
-            version: if f[2] == "-" {
-                String::new()
-            } else {
-                roster_clean(f[2], ROSTER_VERSION_MAX + 1)
-            },
-            variant: if f.len() < 6 || f[5] == "-" {
-                String::new()
-            } else {
-                roster_clean(f[5], ROSTER_VARIANT_MAX + 1)
-            },
-            cron: if f.len() < 9 || f[8] == "-" {
-                String::new()
-            } else {
-                roster_clean(f[8], CRON_STATUS_MAX + 1)
-            },
-            server: if f[3] == "-" {
-                String::new()
-            } else {
-                roster_clean(f[3], ROSTER_SERVER_MAX + 1)
-            },
-            // Clamp a peer's clock skew rather than trusting it: a future
-            // start time would render as a negative uptime.
-            connected_at: if started > 0 && started <= now_ts {
-                started
-            } else {
-                0
-            },
-            link_since: match f.get(6).map(|s| atoll(s)) {
-                Some(s) if s > 0 && s <= now_ts => s,
-                _ => 0,
-            },
-            // Phase 4: the link-order counter rides last; a bad or missing
-            // value reads 0, which the move decision treats as "no counter".
-            link_ord: f.get(9).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-            // Display only, but still a peer's word: an IPv4/IPv6 literal or
-            // nothing.
-            ip: match f.get(7) {
-                Some(s)
-                    if *s != "-"
-                        && !s.is_empty()
-                        && s.len() <= ROSTER_IP_MAX
-                        && s.bytes()
-                            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') =>
-                {
-                    (*s).to_string()
-                }
-                _ => String::new(),
-            },
-            reported_at: now_ts,
-            round: match g {
-                Some((round, ..)) if mh.is_some() && hub_uuid == origin => round,
-                _ => 0,
-            },
-            p2_stamp: 0,
-            // The i| line after the row fills these (pool, 2.5.4).
-            irc_entry: String::new(),
-            irc_link: String::new(),
-            irc_network: String::new(),
-            irc_why: String::new(),
-            chan_state: String::new(),
-            // legacy row: no IRC source (roster_upsert keeps the p2 one)
-            src: String::new(),
-            src_set: false,
-        };
-        roster_upsert(state, e);
-    }
-    if let (Some((_, chunk, _, true)), Some(mi), false) = (g, mh, v2) {
-        roster_round_done(state, mi, chunk);
-    }
-
-    if let Some(mi) = mh.filter(|_| links_reset)
-        && old_links.as_ref() != Some(&state.mesh_hubs[mi].links)
-    {
-        state.tree_dirty = true;
-    }
-
-    // Pass it on after applying it, so the split horizon uses the links this
-    // very frame just reported.
-    if let Some(r) = relay {
-        roster_send_to_peers(state, &r, Some(from), mh);
     }
 }
 
@@ -2226,27 +1414,12 @@ pub fn tree_pull(state: &mut HubState, ci: usize) {
     send_whole_tree(state, ci, &payload, seq);
 }
 
-/// hub_presence_tick(): drives both halves on the maintenance clock.  It
-/// gossips this hub's own connected bots to the peers every
-/// BOT_PRESENCE_INTERVAL and pushes a refreshed tree down to the bots when
-/// the roster changed (a bot that missed a frame converges through the
+/// hub_presence_tick(): drives both halves on the maintenance clock.
+/// Presence v2 (`presence2::tick`) carries this hub's own connected bots to
+/// the peers, and this pushes a refreshed tree down to the bots when the
+/// roster changed (a bot that missed a frame converges through the
 /// keepalive tree hash, one that connected between changes through
 /// `tree_owed`).
-/// How long event gossip holds after `burst` event gossips in a row: 1, 2, 4, 8,
-/// 16, then PRESENCE_HOLD_MAX seconds.
-pub fn presence_hold(burst: i32) -> i64 {
-    if burst >= 5 {
-        return PRESENCE_HOLD_MAX;
-    }
-    (1i64 << burst.max(0)).min(PRESENCE_HOLD_MAX)
-}
-
-/// A bot linked or left, or a peer link changed: gossip it as soon as the damping
-/// allows (presence_tick).
-pub fn presence_event(state: &mut HubState) {
-    state.presence_event_due = true;
-}
-
 pub fn presence_tick(state: &mut HubState, now_ts: i64) {
     if state.hub_started == 0 {
         state.hub_started = now_ts;
@@ -2255,54 +1428,25 @@ pub fn presence_tick(state: &mut HubState, now_ts: i64) {
     roster_expire(state, now_ts);
     crate::presence2::tick(state); // presence v2 records, reachability (phase 1)
 
-    // A peer link that came up or went down is news for everyone's tree and
-    // for every forwarder's split horizon (`mesh::sync_send_to_peers`):
-    // gossip it now rather than on the next interval.
+    // A peer link that came up or went down is news for everyone's tree (the
+    // presence v2 items carry it within P2_DREFRESH_MS).
     let mut mask = 0u32;
     for (p, peer) in state.peers.iter().enumerate().take(MAX_PEERS) {
         if peer_is_linked(state, peer) {
             mask |= 1 << p;
         }
     }
-    if mask != state.gossip_link_mask {
+    if mask != state.link_mask {
         // A link went down: see SYNC_RESYNC_AFTER_LINK_LOSS.
-        if state.gossip_link_mask & !mask != 0 {
+        if state.link_mask & !mask != 0 {
             state.resync_due_at = now_ts + SYNC_RESYNC_AFTER_LINK_LOSS;
         }
-        state.gossip_link_mask = mask;
-        presence_event(state);
-        // Once more shortly: the first round can go out on a duplicate link the
-        // far end then closes (both ends dialled).
-        state.gossip_again_at = now_ts + PRESENCE_LINK_REGOSSIP;
+        state.link_mask = mask;
         state.tree_dirty = true;
-    }
-    if state.gossip_again_at != 0 && now_ts >= state.gossip_again_at {
-        state.gossip_again_at = 0;
-        presence_event(state);
     }
     if state.resync_due_at != 0 && now_ts >= state.resync_due_at {
         state.resync_due_at = 0;
         crate::mesh::request_sync_from_peers(state);
-    }
-
-    // Presence v2 runs alongside today's rounds for one release (plan §8.4):
-    // v2 gossips who is where, these rounds keep carrying it too and the roster
-    // details (nick, version, capabilities) on their own cadence.
-    let round = BOT_PRESENCE_INTERVAL;
-    if now_ts - state.last_presence_gossip >= round {
-        gossip_bot_roster(state);
-    } else if state.presence_event_due && now_ts >= state.presence_hold_until {
-        gossip_bot_roster(state);
-        // Damping: an event gossip close on the last one doubles the next hold.
-        state.presence_burst = if state.presence_last_event != 0
-            && now_ts - state.presence_last_event < PRESENCE_FLAP_WINDOW
-        {
-            state.presence_burst + 1
-        } else {
-            0
-        };
-        state.presence_last_event = now_ts;
-        state.presence_hold_until = now_ts + presence_hold(state.presence_burst);
     }
 
     // Pulls held by the TREE_PULL_MIN_GAP throttle, once the gap is over.
@@ -2385,16 +1529,12 @@ mod tests {
 
     use super::*;
 
-    /// A frame that arrived on no client link (unit tests have none).
-    const NO_LINK: usize = usize::MAX;
-
     #[test]
     fn tree_change_pushes_are_coalesced() {
         let mut s = HubState::new();
         s.hub_uuid = "me".into();
         let now_ts = now();
         s.hub_started = now_ts;
-        s.last_presence_gossip = now_ts;
         // Mesh news inside the gap waits; the flag is held, not dropped.
         s.last_tree_change_push = now_ts - 5;
         roster_mark_dirty(&mut s, false);
@@ -2414,57 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn relayed_roster_is_applied_once_per_round_and_chunk() {
-        let mut s = HubState::new();
-        s.hub_uuid = "me".into();
-        let f = "h|far|Far|0|2.4.1\nv|c\ng|5000|0|16\nl|mid|Mid|1\nb|bot-9|nine|2.4.1|srv|0|c\n";
-        process_bot_roster(&mut s, NO_LINK, f);
-        assert_eq!(s.roster.len(), 1);
-        let h = &s.mesh_hubs[mesh_hub_find(&s, "far").unwrap()];
-        assert_eq!((h.round, h.chunks_seen, h.links.len()), (5000, 1, 1));
-        assert!(h.links[0].online && h.links[0].uuid == "mid");
-        // The same frame around a cycle is dropped; so is an older round.
-        s.roster.clear();
-        process_bot_roster(&mut s, NO_LINK, f);
-        process_bot_roster(&mut s, NO_LINK, &f.replace("g|5000|", "g|4000|"));
-        assert!(s.roster.is_empty());
-        // Our own gossip coming back is never applied.
-        process_bot_roster(&mut s, NO_LINK, &f.replace("h|far|", "h|me|"));
-        assert!(s.roster.is_empty());
-        // The next round is; a frame without l| lines keeps the links it had.
-        process_bot_roster(&mut s, NO_LINK, &f.replace("g|5000|0|", "g|6000|1|"));
-        assert_eq!(s.roster.len(), 1);
-        assert_eq!(s.mesh_hubs[0].links.len(), 1);
-    }
-
-    #[test]
-    fn only_a_changed_link_list_dirties_the_tree() {
-        let mut s = HubState::new();
-        s.hub_uuid = "me".into();
-        let f = |round: u32, online: u8| {
-            format!(
-                "h|far|Far|0|2.4.1\nv|c\ng|{round}|0|16\nl|mid|Mid|{online}\nb|bot-9|nine|2.4.1|srv|0|c\n"
-            )
-        };
-        process_bot_roster(&mut s, NO_LINK, &f(5000, 1));
-        assert!(s.tree_dirty, "a first report is news");
-        s.tree_dirty = false;
-        process_bot_roster(&mut s, NO_LINK, &f(6000, 1));
-        assert!(!s.tree_dirty, "the same links next round are not");
-        process_bot_roster(&mut s, NO_LINK, &f(7000, 0));
-        assert!(s.tree_dirty, "a link that went down is");
-    }
-
-    #[test]
-    fn relay_rewrites_only_the_ttl() {
-        let f = "h|far|Far|0|2.4.1\ng|7|0|16\nb|x|-|-|-|0\n";
-        assert_eq!(
-            roster_frame_rettl(f, 7, 0, 15, true),
-            "h|far|Far|0|2.4.1\ng|7|0|15|1\nb|x|-|-|-|0\n"
-        );
-    }
-
-    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot model a real TCP socket")]
     fn tree_hangs_hubs_beyond_the_peers_at_their_hop_distance() {
         // me - mid (direct peer, linked) - far (mid's peer) - gone (far's
         // peer, link down).
@@ -2541,86 +1631,28 @@ mod tests {
         assert_eq!(roster_clean("abcdef", 4), "abc");
     }
 
-    #[test]
-    fn presence_hold_doubles_to_the_cap() {
-        let holds: Vec<i64> = (0..8).map(presence_hold).collect();
-        assert_eq!(holds, vec![1, 2, 4, 8, 16, 30, 30, 30]);
-        assert_eq!(presence_hold(-1), 1);
-    }
-
-    #[test]
-    fn presence_events_are_damped_and_coalesced() {
-        let mut s = HubState::new();
-        s.hub_uuid = "me".into();
-        s.peers.push(PeerConfig {
-            uuid: "p".into(),
-            ..Default::default()
-        });
-        let t = now();
-        s.hub_started = t;
-        s.last_presence_gossip = t; // no periodic round due
-        presence_event(&mut s);
-        presence_tick(&mut s, t);
-        assert!(!s.presence_event_due, "the first event goes at once");
-        assert_eq!(s.presence_hold_until, t + 1);
-        presence_event(&mut s);
-        presence_event(&mut s);
-        presence_tick(&mut s, t);
-        assert!(s.presence_event_due, "inside the hold: waits, coalesced");
-        presence_tick(&mut s, t + 1);
-        assert!(!s.presence_event_due);
-        assert_eq!(s.presence_hold_until, t + 1 + 2, "a burst doubles the hold");
-        // A quiet window resets it.
-        let q = t + 1 + PRESENCE_FLAP_WINDOW;
-        s.last_presence_gossip = q;
-        presence_event(&mut s);
-        presence_tick(&mut s, q);
-        assert_eq!(s.presence_hold_until, q + 1);
-    }
-
-    fn row(hub: &str, bot: &str, since: i64, round: i64) -> BotRoster {
+    fn row(hub: &str, bot: &str, since: i64) -> BotRoster {
         BotRoster {
             hub_uuid: hub.into(),
             bot_uuid: bot.into(),
             link_since: since,
             reported_at: now(),
-            round,
             ..Default::default()
         }
     }
 
     #[test]
-    fn a_complete_round_drops_the_bots_it_no_longer_lists() {
-        let mut s = HubState::new();
-        s.mesh_hubs.push(MeshHub {
-            uuid: "h1".into(),
-            round: 20,
-            chunks_seen: 0b11,
-            ..Default::default()
-        });
-        s.roster.push(row("h1", "kept", 0, 20));
-        s.roster.push(row("h1", "left", 0, 10));
-        s.roster.push(row("h2", "other", 0, 10));
-        roster_round_done(&mut s, 0, 2);
-        assert_eq!(s.roster.len(), 3, "chunk 2 not seen yet: nothing goes");
-        roster_round_done(&mut s, 0, 1);
-        let mut left: Vec<&str> = s.roster.iter().map(|e| e.bot_uuid.as_str()).collect();
-        left.sort_unstable();
-        assert_eq!(left, vec!["kept", "other"]);
-    }
-
-    #[test]
     fn a_bot_that_moved_hubs_is_shown_on_the_new_one_only() {
         let mut s = HubState::new();
-        s.roster.push(row("old", "b", 100, 1));
-        roster_upsert(&mut s, row("new", "b", 200, 1));
+        s.roster.push(row("old", "b", 100));
+        roster_upsert(&mut s, row("new", "b", 200));
         assert_eq!(s.roster.len(), 1);
         assert_eq!(s.roster[0].hub_uuid, "new");
         // A late report from where it was does not evict the newer one.
-        roster_upsert(&mut s, row("old", "b", 100, 2));
+        roster_upsert(&mut s, row("old", "b", 100));
         assert!(s.roster.iter().any(|e| e.hub_uuid == "new"));
         // Unknown link times keep today's behaviour.
-        roster_upsert(&mut s, row("third", "b", 0, 1));
+        roster_upsert(&mut s, row("third", "b", 0));
         assert!(s.roster.iter().any(|e| e.hub_uuid == "third"));
         roster_evict_moved(&mut s, "b", "me", 0, 0);
         assert!(
@@ -2649,72 +1681,6 @@ mod tests {
         assert_eq!(s.roster.len(), 1);
         assert_eq!(s.roster[0].bot_uuid, "b2");
         assert!(s.tree_dirty);
-    }
-
-    #[test]
-    fn roster_ignores_rows_before_a_header_and_our_own_uuid() {
-        let mut s = HubState::new();
-        s.hub_uuid = "me".into();
-        // A row with no header has no hub to hang off.
-        process_bot_roster(&mut s, NO_LINK, "b|bot-1|n|v|srv|0\n");
-        assert!(s.roster.is_empty());
-        // A peer claiming our own bots is refused.
-        process_bot_roster(&mut s, NO_LINK, "h|me|Me|0|2.0\nb|bot-1|n|v|srv|0\n");
-        assert!(s.roster.is_empty());
-        // A real peer's rows land.
-        process_bot_roster(
-            &mut s,
-            NO_LINK,
-            "h|them|Them|0|2.0\nb|bot-1|nick|2.3.0|irc:6667|0\n",
-        );
-        assert_eq!(s.roster.len(), 1);
-        assert_eq!(s.roster[0].hub_name, "Them");
-        assert_eq!(s.roster[0].nick, "nick");
-        assert_eq!(s.roster[0].server, "irc:6667");
-    }
-
-    #[test]
-    fn roster_carries_the_code_base_and_tolerates_its_absence() {
-        let mut s = HubState::new();
-        s.peers.push(crate::state::PeerConfig {
-            uuid: "them".into(),
-            ..Default::default()
-        });
-        // A new hub: v| line for itself, a sixth b| field per bot.
-        process_bot_roster(
-            &mut s,
-            NO_LINK,
-            "h|them|Them|0|2.4.0\nv|rs\nb|bot-1|n|2.4.0|srv|0|c\n",
-        );
-        assert_eq!(s.peers[0].remote_version, "2.4.0");
-        assert_eq!(s.peers[0].remote_variant, "rs");
-        assert_eq!(s.roster[0].version, "2.4.0");
-        assert_eq!(s.roster[0].variant, "c");
-
-        // A pre-variant hub: five fields, no v| line.
-        process_bot_roster(
-            &mut s,
-            NO_LINK,
-            "h|them|Them|0|2.3.0\nb|bot-2|n|2.3.0|srv|0\n",
-        );
-        assert_eq!(s.roster[1].variant, "");
-        assert!(
-            s.roster
-                .iter()
-                .any(|e| e.bot_uuid == "bot-2" && e.variant.is_empty())
-        );
-    }
-
-    #[test]
-    fn roster_clamps_a_future_start_time() {
-        let mut s = HubState::new();
-        let future = now() + 86400;
-        process_bot_roster(
-            &mut s,
-            NO_LINK,
-            &format!("h|them|Them|{future}|2.0\nb|bot-1|-|-|-|{future}\n"),
-        );
-        assert_eq!(s.roster[0].connected_at, 0);
     }
 
     #[test]
@@ -2772,7 +1738,9 @@ mod tests {
             (seed % n as u64) as usize
         };
         let (mut applied, mut whole) = (0, 0);
-        for _ in 0..2000 {
+        // Miri runs each round ~1000x slower: fewer rounds, same paths
+        let rounds = if cfg!(miri) { 150 } else { 2000 };
+        for _ in 0..rounds {
             // old: up to 40 unique keys, one of them maybe the unknown-uuid `-`
             let mut rows: Vec<String> = Vec::new();
             for k in 0..(5 + rnd(35)) {
@@ -2823,7 +1791,7 @@ mod tests {
                 None => whole += 1,
             }
         }
-        assert!(applied > 1000, "applied {applied}, whole {whole}");
+        assert!(applied > rounds / 2, "applied {applied}, whole {whole}");
         // Two rows with one key, or a row with none: the whole tree instead.
         assert!(super::build_tree_delta("H|1|a|-|1\n", "H|1|a|-|1\nH|1|b|-|1\n", 0).is_none());
         assert!(super::build_tree_delta("H|1|a|u|1\n", "H|1|a|u|1\nB|1|x\n", 0).is_none());

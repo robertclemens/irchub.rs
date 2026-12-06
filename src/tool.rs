@@ -62,26 +62,16 @@ pub fn read_pass_hidden(prompt: &str, cap: usize) -> Zeroizing<String> {
     print!("{prompt}");
     let _ = io::stdout().flush();
     let _guard = echo_off();
-    // Room up front: a read_line that has to grow the String frees the old
-    // allocation unwiped, with the password in it (review 2026-10-25 L1).
-    let mut line = Zeroizing::new(String::with_capacity(4096));
-    let n = io::stdin().read_line(&mut line).unwrap_or(0);
+    let line = crate::secret::stdin_line(cap);
     println!();
-    if n == 0 {
-        return Zeroizing::new(String::new());
-    }
-    let end = line.find('\n').unwrap_or(line.len());
-    Zeroizing::new(crate::cstr::trunc_string(&line[..end], cap))
+    line.unwrap_or_default()
 }
 
 /// One line from stdin, without its line ending, cut to `cap`-1 bytes.
 pub fn read_line(cap: usize) -> String {
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
-        return String::new();
-    }
-    let end = line.find(['\r', '\n']).unwrap_or(line.len());
-    crate::cstr::trunc_string(&line[..end], cap)
+    // Through the same unbuffered reader as the password prompt, so no
+    // buffered read runs ahead of it on stdin.
+    crate::secret::stdin_line(cap).map_or_else(String::new, |l| l.to_string())
 }
 
 /// A prompt plus [`read_line`].

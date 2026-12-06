@@ -392,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "multi-megabyte buffers: hours under Miri")]
     fn oversized_payload_is_refused() {
         assert!(
             QueuedMsg::new(CMD_PEER_SYNC, Lane::Bulk, &vec![0u8; MAX_BULK_PAYLOAD + 1]).is_none()

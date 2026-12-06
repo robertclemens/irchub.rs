@@ -216,7 +216,7 @@ fn c_cut(s: &[u8], cap: usize) -> &[u8] {
 /// Where a cut of s[..len] must end so no UTF-8 character is split: len, or
 /// the start of a trailing lead byte whose sequence runs past len — the C
 /// `utf8_cut`, the same walk.
-fn utf8_cut(s: &[u8], len: usize) -> usize {
+pub(crate) fn utf8_cut(s: &[u8], len: usize) -> usize {
     if len == 0 {
         return 0;
     }
@@ -3505,9 +3505,12 @@ fn build_payload(
                         && pool_set_key(a(i), is_add)
                         && !a(i + 1).contains(&b'=')
                     {
-                        // C snprintf into char[64]
+                        // C usnprintf into char[64]
                         let mut j = fmtb(&[a(i), b"=", a(i + 1)]);
-                        j.truncate(63);
+                        if j.len() > 63 {
+                            let n = utf8_cut(&j, 63);
+                            j.truncate(n);
+                        }
                         joined = j;
                         word = &joined;
                         i += 1;
@@ -4681,7 +4684,7 @@ impl Ui {
                         self.show_reply(text, &rq.words, fmt::FMT_MODE_NORMAL, false);
                         let nm = t.rvs("name").or_else(|| t.rvs("ip")).unwrap_or(arg);
                         let id = match t.rvs("uuid") {
-                            Some(u) => u[..u.len().min(8)].to_vec(),
+                            Some(u) => u[..uprec(u, 8)].to_vec(),
                             // hub_hostport_format: "[v6]:port" (2.5.5 H4)
                             None => fmt::snp(
                                 96,
@@ -4965,7 +4968,10 @@ impl Ui {
                                 for p in parts {
                                     buf.extend_from_slice(p);
                                 }
-                                buf.truncate(255);
+                                if buf.len() > 255 {
+                                    let n = utf8_cut(buf, 255);
+                                    buf.truncate(n);
+                                }
                             }
                         };
                         for nd in rep.r.iter().filter(|x| x.typ == b"past") {
@@ -5042,7 +5048,7 @@ impl Ui {
             Pre::NetJoin => {
                 let r = &rep.res;
                 let (peers, bots, rvk) = (r.rvi("peers", 0), r.rvi("bots", 0), r.rvi("revoked", 0));
-                let short = |v: &[u8]| v[..v.len().min(8)].to_vec();
+                let short = |v: &[u8]| v[..uprec(v, 8)].to_vec();
                 if peers != 0 || bots != 0 || rvk != 0 {
                     let msg = format!(
                         "this hub has {peers} hub{} and {bots} bot{} ({rvk} revoked): only an empty hub \
@@ -6525,6 +6531,13 @@ struct TRow {
 
 const MAX_TROWS: usize = 1400;
 
+/// A row's depth comes off the wire: keep it in 0..=TREE_DEPTH_MAX so the
+/// indent sums (depth * 2) cannot overflow (C tree_depth).
+const TREE_DEPTH_MAX: i32 = 99;
+fn tree_depth(s: &[u8]) -> i32 {
+    fmt::atoi(s).clamp(0, TREE_DEPTH_MAX)
+}
+
 fn parse_tree(tree: &[u8]) -> Vec<TRow> {
     let mut out = Vec::new();
     for row in tree.split(|&b| b == b'\n') {
@@ -6540,7 +6553,7 @@ fn parse_tree(tree: &[u8]) -> Vec<TRow> {
             ..TRow::default()
         };
         if t.typ == b'H' && nf >= 9 {
-            t.depth = fmt::atoi(f[1]);
+            t.depth = tree_depth(f[1]);
             t.name = cut(f[2], 64);
             t.uuid = cut(f[3], 64);
             t.online = fmt::atoi(f[4]) != 0;
@@ -6552,7 +6565,7 @@ fn parse_tree(tree: &[u8]) -> Vec<TRow> {
             }
             out.push(t);
         } else if t.typ == b'B' && nf >= 9 {
-            t.depth = fmt::atoi(f[1]);
+            t.depth = tree_depth(f[1]);
             t.name = cut(f[2], 64);
             t.uuid = cut(f[3], 64);
             t.ver = cut(f[4], 24);
@@ -7802,16 +7815,21 @@ impl Drop for Ui {
 }
 
 /// A comma list of bot names for one event line: at most EVENT_NAMES_MAX
-/// names (each cut to 40 bytes), in a 320-byte buffer (C `sbl_name`).
+/// names (each cut to 40 bytes, whole characters), in a 320-byte buffer (C
+/// `sbl_name`).
 const EVENT_NAMES_MAX: usize = 8;
 fn event_name(l: &mut Vec<u8>, name: &[u8], idx: usize) {
     if idx < EVENT_NAMES_MAX {
-        let part = cat_bytes(
-            if idx > 0 { b", " } else { b"" },
-            &name[..name.len().min(40)],
-        );
+        let part = cat_bytes(if idx > 0 { b", " } else { b"" }, &name[..uprec(name, 40)]);
         let room = 319usize.saturating_sub(l.len());
-        l.extend_from_slice(&part[..part.len().min(room)]);
+        let n = part.len().min(room);
+        l.extend_from_slice(
+            &part[..if n < part.len() {
+                utf8_cut(&part, n)
+            } else {
+                n
+            }],
+        );
     }
 }
 
