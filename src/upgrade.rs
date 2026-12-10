@@ -91,6 +91,7 @@ pub fn admin_cmd_mutates_config(cmd: u8) -> bool {
             | CMD_ADMIN_ADD_USERMASK
             | CMD_ADMIN_DEL_USERMASK
             | CMD_ADMIN_SET_PEER_PUBKEY
+            | CMD_ADMIN_SET_PEER_ADDR
             | CMD_ADMIN_SET_USERKEY
             | CMD_ADMIN_USER_ACCESS
             // the changing forms only: admin::mf_payload_mutates
@@ -3797,6 +3798,11 @@ fn cron_tick(state: &mut HubState) {
     if update::cron_tick(&exe) {
         state.tree_dirty = true;
     }
+    // leftovers of an upgrade: gone HUB_UPGRADE_TIDY_SECS after it, never mid-run
+    update::tidy_tick(
+        &exe,
+        state.upgrade.active || state.plan.active || state.splan.active,
+    );
     for ci in state.bot_clients() {
         let c = &state.clients[ci];
         if c.retiring || c.bot_version.is_empty() {

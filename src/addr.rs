@@ -12,7 +12,9 @@
 //! inet_pton (inet_pton4 / inet_pton6) rule for rule, not `Ipv6Addr`'s
 //! `FromStr`, and the canonical text is written by hand ([`ip_format`]), not
 //! by `Display` (which prints a mapped address as "::ffff:1.2.3.4" where the
-//! C formatter writes "::ffff:102:304").  Nothing here resolves a name.
+//! C formatter writes "::ffff:102:304").  Nothing here resolves a name: a
+//! peer address may also be a host name (2.5.6), only checked and lowered
+//! here; resolve.rs looks it up, off the event loop.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -271,6 +273,80 @@ pub fn ip_canon(s: &str) -> Option<(IpFam, String)> {
     Some((fam, ip_format(fam, &a)))
 }
 
+/// hub_hostname_valid(): a host name a peer address may hold — LDH labels
+/// of 1-63 bytes ('-' never first or last), 253 bytes at most, no trailing
+/// dot, at least one dot or the single label "localhost", and a last label
+/// that is not all digits (a mistyped IPv4 address such as 999.1.1.1 is
+/// never taken for a name).  Letters in either case.
+pub fn hostname_valid(s: &str) -> bool {
+    let b = c_bytes(s.as_bytes());
+    let n = b.len().min(HUB_ADDR_MAX);
+    if n == 0 || n >= HUB_ADDR_MAX {
+        return false;
+    }
+    let b = &b[..n];
+    let (mut label, mut dots, mut digits) = (0usize, 0usize, true);
+    for i in 0..=n {
+        let c = if i < n { b[i] } else { b'.' };
+        if c == b'.' {
+            if label == 0 || label > 63 || b[i - 1] == b'-' {
+                return false;
+            }
+            if i < n {
+                dots += 1;
+            }
+            label = 0;
+            continue;
+        }
+        let digit = c.is_ascii_digit();
+        if !c.is_ascii_alphabetic() && !digit && c != b'-' {
+            return false;
+        }
+        if c == b'-' && label == 0 {
+            return false;
+        }
+        if label == 0 {
+            digits = true;
+        }
+        if !digit {
+            digits = false;
+        }
+        label += 1;
+    }
+    if digits {
+        return false;
+    }
+    dots > 0 || b.eq_ignore_ascii_case(b"localhost")
+}
+
+/// What [`addr_canon`] found: an IP literal of a family, or a host name
+/// (hub_addr_canon's family / HUB_ADDR_NAME).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddrKind {
+    Ip(IpFam),
+    Name,
+}
+
+/// hub_addr_canon(): a peer address into its stored form — an IP literal as
+/// [`ip_canon`], a host name in lowercase; None for anything else.
+pub fn addr_canon(s: &str) -> Option<(AddrKind, String)> {
+    if let Some((fam, t)) = ip_canon(s) {
+        return Some((AddrKind::Ip(fam), t));
+    }
+    if !hostname_valid(s) {
+        return None;
+    }
+    Some((
+        AddrKind::Name,
+        String::from_utf8_lossy(c_bytes(s.as_bytes())).to_ascii_lowercase(),
+    ))
+}
+
+/// hub_addr_is_name(): the address is a host name (stored form).
+pub fn addr_is_name(addr: &str) -> bool {
+    !addr.is_empty() && ip_parse(addr).is_none() && hostname_valid(addr)
+}
+
 /// hub_sockaddr_ip(): the canonical (unmapped) text of an accepted socket
 /// address.  A dual-stack listener hands IPv4 clients over as
 /// ::ffff:a.b.c.d: they are shown, rate-limited and matched as plain IPv4.
@@ -512,6 +588,8 @@ pub fn ip_acl_parse(input: &str) -> Option<IpAcl> {
         prefix: prefix as u8,
         added: 0,
         console: false,
+        last_hit: 0,
+        hits: 0,
     })
 }
 
@@ -534,7 +612,12 @@ fn prefix_eq(a: &[u8; 16], b: &[u8; 16], prefix: u32) -> bool {
 /// allowlist with only console entries leaves bots and peers unrestricted.
 /// Only entries of the client's family are compared.
 fn ip_acl_match(list: &[IpAcl], fam: IpFam, a: &[u8; 16], console: bool) -> bool {
-    list.iter().any(|e| {
+    ip_acl_first_match(list, fam, a, console).is_some()
+}
+
+/// The first entry of that scope covering the address (C ip_acl_first_match).
+fn ip_acl_first_match(list: &[IpAcl], fam: IpFam, a: &[u8; 16], console: bool) -> Option<usize> {
+    list.iter().position(|e| {
         e.console == console && e.family == fam && prefix_eq(a, &e.net, u32::from(e.prefix))
     })
 }
@@ -561,6 +644,33 @@ pub fn ip_acl_verdict(state: &HubState, ip: &str, console: bool) -> i32 {
         return 2;
     }
     0
+}
+
+/// hub_ip_acl_check() (2.5.6): [`ip_acl_verdict`] for a connection being
+/// decided: the entry that decided it (the deny entry that matched, or the
+/// allow entry that let it in) takes a hit -- last_hit, hits,
+/// acl_hits_dirty.  Only the accept-time check and the console admission
+/// call it.
+pub fn ip_acl_check(state: &mut HubState, ip: &str, console: bool) -> i32 {
+    let v = ip_acl_verdict(state, ip, console);
+    if v == 2 {
+        return v; // not in the allow list: no entry
+    }
+    let Some((f, a)) = ip_parse(ip).map(|(f, a)| unmap(f, a)) else {
+        return v;
+    };
+    let l = if v == 1 {
+        &mut state.ip_deny
+    } else {
+        &mut state.ip_allow
+    };
+    let Some(i) = ip_acl_first_match(l, f, &a, console) else {
+        return v; // passed with no allow list in scope
+    };
+    l[i].last_hit = crate::cstr::now();
+    l[i].hits = l[i].hits.saturating_add(1);
+    state.acl_hits_dirty = true;
+    v
 }
 
 /// hub_ip_acl_permits(): the silent decision.  Deny wins; a non-empty
@@ -913,7 +1023,7 @@ mod tests {
         }
         assert!(hostport_parse("[::1234]:80", 4, 0).is_none(), "host cap");
         assert!(
-            hostport_parse(&"a".repeat(199), 256, 1).is_none(),
+            hostport_parse(&"a".repeat(299), 512, 1).is_none(),
             "input cap"
         );
         assert_eq!(hostport("1.2.3.4", 6000), "1.2.3.4:6000");

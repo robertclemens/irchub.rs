@@ -89,7 +89,12 @@ pub fn known_ip_note(state: &mut HubState, ip: &str) {
 /// roster (any hub's), a bot or peer that authenticated here lately, or a
 /// console login within SSH_SUCCESS_MEMORY.
 fn ip_known(state: &HubState, ip: &str, t: i64) -> bool {
-    if state.peers.iter().any(|p| p.ip == ip || p.remote_ip == ip) {
+    // 2.5.6: a host-name peer by what its name last resolved to, too
+    if state
+        .peers
+        .iter()
+        .any(|p| p.ip == ip || p.remote_ip == ip || p.resolved.iter().any(|a| a == ip))
+    {
         return true;
     }
     if let Some(e) = state.known_ips.iter().find(|e| e.0 == ip) {
@@ -444,7 +449,8 @@ pub fn ssh_failed(state: &mut HubState, ip: &str) {
 /// console scope of the ACL (D27), then the SSH block and connect window.
 /// False = close it.
 pub fn ssh_admit(state: &mut HubState, ip: &str) -> bool {
-    if !crate::addr::ip_acl_permits_console(state, ip) {
+    if crate::addr::ip_acl_check(state, ip, true) != 0 {
+        // counts the entry's hit
         crate::hlog_warning!(
             "[ACCESS_CONTROL] SSH from {ip} refused (console scope of the allow/deny lists)\n"
         );
@@ -485,8 +491,8 @@ pub fn cleanup_old_ip_limits(state: &mut HubState) {
 // 2.5.5 H4).
 
 /// check_ip_access_lists(): the accept-time decision, which logs a refusal.
-pub fn check_ip_access_lists(state: &HubState, ip: &str) -> bool {
-    let verdict = crate::addr::ip_acl_verdict(state, ip, false);
+pub fn check_ip_access_lists(state: &mut HubState, ip: &str) -> bool {
+    let verdict = crate::addr::ip_acl_check(state, ip, false); // counts the entry's hit
     if verdict == 0 {
         return true;
     }

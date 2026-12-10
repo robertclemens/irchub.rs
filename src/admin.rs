@@ -638,6 +638,167 @@ pub(crate) fn peer_bot_move_ans(state: &mut HubState, pi: usize, payload: &str) 
     }
 }
 
+/// addr_lookup_gate() (2.5.6): a hub add / network join naming a host name
+/// looks it up first.  None = the caller goes on (an IP literal, or this is
+/// the re-run with the answer in `state.addr_ok`); Some = what to return
+/// (queued: the console is answered when the lookup lands, or refused now).
+fn addr_lookup_gate(
+    state: &mut HubState,
+    ci: usize,
+    cmd: u8,
+    payload: &str,
+    addr: &str,
+) -> Option<bool> {
+    let (crate::addr::AddrKind::Name, canon) = crate::addr::addr_canon(addr)? else {
+        return None;
+    };
+    if state.addr_ok.as_ref().is_some_and(|ok| ok.name == canon) {
+        return None;
+    }
+    let slot = state.addr_wait.iter().position(|w| !w.active);
+    let job = match slot {
+        Some(_) if payload.len() < ADDR_WAIT_PAYLOAD => crate::resolve::start(&canon),
+        _ => 0,
+    };
+    let (Some(slot), true) = (slot, job != 0) else {
+        return Some(admin_err(
+            state,
+            ci,
+            "peer.lookup_busy",
+            "too many host-name lookups at once",
+            Some("try again in a moment"),
+        ));
+    };
+    let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
+    state.addr_wait[slot] = crate::state::AddrWait {
+        active: true,
+        job,
+        admin_fd: fd,
+        admin_serial: serial,
+        cmd,
+        payload: payload.to_string(),
+        deadline: now() + ADDR_WAIT_SECS,
+    };
+    Some(true)
+}
+
+/// addr_wait_refuse(): answer slot's console that the lookup failed.
+fn addr_wait_refuse(state: &mut HubState, slot: usize, res: &crate::resolve::Resolved) {
+    let (fd, serial) = (
+        state.addr_wait[slot].admin_fd,
+        state.addr_wait[slot].admin_serial,
+    );
+    state.addr_wait[slot].active = false;
+    let Some(a) = bot_move_admin(state, fd, serial) else {
+        return;
+    };
+    let m = format!(
+        "{}: {}",
+        trunc_string(&res.name, HUB_ADDR_MAX),
+        crate::resolve::err_text(res.err)
+    );
+    admin_err(
+        state,
+        a,
+        "peer.lookup",
+        &m,
+        Some(if res.err == crate::resolve::NOHOST {
+            "check the name, or give the hub's IP address"
+        } else {
+            "try again, or give the hub's IP address"
+        }),
+    );
+}
+
+/// hub_addr_wait_answer(): `res` answers a waiting console command (true;
+/// it runs again with the answer, or is refused), else false.
+pub fn addr_wait_answer(state: &mut HubState, res: &crate::resolve::Resolved) -> bool {
+    let Some(slot) = state
+        .addr_wait
+        .iter()
+        .position(|w| w.active && w.job == res.id)
+    else {
+        return false;
+    };
+    if res.err != crate::resolve::OK {
+        crate::hlog_info!(
+            "[PEER] {}: {}: {}\n",
+            if state.addr_wait[slot].cmd == CMD_ADMIN_SET_PEER_ADDR {
+                "hub set address"
+            } else {
+                "hub add"
+            },
+            res.name,
+            crate::resolve::err_text(res.err)
+        );
+        addr_wait_refuse(state, slot, res);
+        return true;
+    }
+    let (fd, serial) = (
+        state.addr_wait[slot].admin_fd,
+        state.addr_wait[slot].admin_serial,
+    );
+    state.addr_wait[slot].active = false;
+    let Some(a) = bot_move_admin(state, fd, serial) else {
+        return true;
+    };
+    // the command runs again, from the top (flags, freeze, every check)
+    let payload = std::mem::take(&mut state.addr_wait[slot].payload);
+    let cmd = state.addr_wait[slot].cmd;
+    state.addr_ok = Some(res.clone());
+    handle_admin_command(state, a, cmd, &payload, payload.as_bytes(), payload.len());
+    state.addr_ok = None;
+    true
+}
+
+/// hub_addr_wait_tick(): refuse the waits past ADDR_WAIT_SECS (the thread
+/// may still answer: that answer then matches no slot).
+pub fn addr_wait_tick(state: &mut HubState, t: i64) {
+    for i in 0..state.addr_wait.len() {
+        if !state.addr_wait[i].active || t < state.addr_wait[i].deadline {
+            continue;
+        }
+        let mut res = crate::resolve::Resolved {
+            err: crate::resolve::TIMEOUT,
+            ..Default::default()
+        };
+        let pl = state.addr_wait[i].payload.clone();
+        if state.addr_wait[i].cmd == CMD_ADMIN_SET_PEER_ADDR {
+            // <sel>|<addr>|<port>: the name is the second field
+            let f: Vec<&str> = pl.splitn(3, '|').collect();
+            if f.len() == 3
+                && let Some((_, c)) = crate::addr::addr_canon(f[1])
+            {
+                res.name = c;
+            }
+            addr_wait_refuse(state, i, &res);
+            continue;
+        }
+        let pl = if state.addr_wait[i].cmd != CMD_ADMIN_ADD_PEER {
+            pl.splitn(3, '|').nth(2).unwrap_or("").to_string()
+        } else {
+            pl
+        };
+        if let Some((addr, ..)) = peer_payload_parse(&pl)
+            && let Some((_, c)) = crate::addr::addr_canon(&addr)
+        {
+            res.name = c;
+        }
+        addr_wait_refuse(state, i, &res);
+    }
+}
+
+/// hub_addr_wait_forget(): a console went away: its lookups answer nobody.
+pub fn addr_wait_forget(state: &mut HubState, fd: i32, serial: u64) {
+    for w in state
+        .addr_wait
+        .iter_mut()
+        .filter(|w| w.active && w.admin_fd == fd && w.admin_serial == serial)
+    {
+        w.active = false;
+    }
+}
+
 /// A console went away: its remote moves answer nobody.  C
 /// `hub_bot_move_forget_admin`.
 pub fn bot_move_forget_admin(state: &mut HubState, fd: i32, serial: u64) {
@@ -715,7 +876,7 @@ fn network_hubs(state: &HubState) -> (i64, i64) {
 }
 
 /// bot|uuid|nick|online|ver|base|started|server|hub|hub_uuid|hub_name|ip|
-///     since|fp|seen|auth|auth_ts|mask|network|link|place|of|chans — every
+///     since|fp|seen|mask|network|link|place|of|chans — every
 ///     field the hub has for one bot.  started is the bot's own start
 ///     (uptime), since its link to its hub; mask the stored h (also offline).
 fn reply_bot(state: &HubState, r: &mut Reply, b: &BotConfig) {
@@ -807,12 +968,6 @@ fn reply_bot(state: &HubState, r: &mut Reply, b: &BotConfig) {
         r.kv("fp", &crypto::key_fingerprint_b64(&p.value));
     }
     r.kvi("seen", seen);
-    // An active record is the authorization ("t" only stamps the record's
-    // sync time, the newest authorization or sync of it).
-    r.kvb("auth", b.is_active);
-    if b.last_sync_time > 0 {
-        r.kvi("auth_ts", b.last_sync_time);
-    }
 }
 
 /// key=value only when the value is not empty.
@@ -878,7 +1033,23 @@ fn reply_peer(state: &HubState, r: &mut Reply, i: usize, detail: bool) {
     opt(r, "name", &p.friendly_name);
     r.kv("ip", &p.ip);
     r.kvi("port", i64::from(p.port));
-    opt(r, "remote_ip", &p.remote_ip);
+    // 2.5.6, a host name: where it was seen from shows in the list only when
+    // that is not one of the addresses the name resolved to
+    let seen_resolved = !detail && p.resolved.contains(&p.remote_ip);
+    if !seen_resolved {
+        opt(r, "remote_ip", &p.remote_ip);
+    }
+    if detail && crate::addr::addr_is_name(&p.ip) {
+        r.kvb("named", true);
+        if !p.resolved.is_empty() {
+            r.kv("resolved", &p.resolved.join(","));
+            r.kvi("resolved_at", p.resolved_at);
+        }
+        if p.resolve_err != crate::resolve::OK && p.resolve_err_at >= p.resolved_at {
+            r.kv("resolve_err", crate::resolve::err_text(p.resolve_err));
+            r.kvi("resolve_err_at", p.resolve_err_at);
+        }
+    }
     r.kvb("up", c.is_some());
     if let Some(c) = c {
         r.kvi("since", c.connected_at);
@@ -1225,9 +1396,20 @@ fn peer_refs(state: &mut HubState, ci: usize, sel: &str) -> bool {
     send_reply(state, ci, &mut r)
 }
 
+/// This hub named by its own uuid or name: `hub show <it>` is `hub show`
+/// (C sel_is_self).
+fn sel_is_self(state: &HubState, sel: &str) -> bool {
+    (!state.hub_uuid.is_empty() && state.hub_uuid == sel)
+        || (!state.hub_friendly_name.is_empty()
+            && state.hub_friendly_name.eq_ignore_ascii_case(sel))
+}
+
 fn list_peers(state: &mut HubState, ci: usize, sel: &str) -> bool {
     let mut r = Reply::new();
     if !sel.is_empty() {
+        if peer_find(state, sel).is_none() && sel_is_self(state, sel) {
+            return hub_show(state, ci);
+        }
         let Some(i) = peer_find(state, sel) else {
             let m = format!(
                 "no hub #{}, and none with that uuid or name",
@@ -1863,6 +2045,10 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
             if e.added > 0 {
                 r.kvi("ts", e.added);
             }
+            r.kvi("hits", i64::try_from(e.hits).unwrap_or(i64::MAX));
+            if e.hits > 0 {
+                r.kvi("last", e.last_hit);
+            }
         }
     }
     // 2.5.5: the temporary blocks in force (rate limits and strikes; never
@@ -2415,13 +2601,41 @@ pub fn peer_add(
     name: &str,
     key_b64: &str,
 ) -> Result<(), PeerAddErr> {
-    const USAGE: &str = "hub add <ip> <port> <uuid> <name|-> <key>";
-    // An IP literal, v4 or v6, kept in canonical text: the dial never
-    // resolves names (it runs on the event loop).
-    let Some((_, canon)) = crate::addr::ip_canon(ip) else {
+    peer_add_do(state, ip, port, uuid, name, key_b64, true)
+}
+
+/// hub_peer_add_check(): [`peer_add`]'s checks alone (nothing added): what a
+/// hub add naming a host name passes before its lookup is queued.
+pub fn peer_add_check(
+    state: &mut HubState,
+    ip: &str,
+    port: i32,
+    uuid: &str,
+    name: &str,
+    key_b64: &str,
+) -> Result<(), PeerAddErr> {
+    peer_add_do(state, ip, port, uuid, name, key_b64, false)
+}
+
+fn peer_add_do(
+    state: &mut HubState,
+    ip: &str,
+    port: i32,
+    uuid: &str,
+    name: &str,
+    key_b64: &str,
+    commit: bool,
+) -> Result<(), PeerAddErr> {
+    const USAGE: &str = "hub add <ip|host> <port> <uuid> <name|-> <key>";
+    // An IP literal, v4 or v6, kept in canonical text, or (2.5.6) a host
+    // name, kept in lowercase and looked up per dial off the event loop.
+    let Some((_, canon)) = crate::addr::addr_canon(ip) else {
         return Err(PeerAddErr {
             code: "peer.bad_address",
-            msg: format!("{} is not an IPv4 or IPv6 address", trunc_string(ip, 65)),
+            msg: format!(
+                "{} is not an IPv4 or IPv6 address or a host name",
+                trunc_string(ip, 65)
+            ),
             hint: Some(USAGE),
         });
     };
@@ -2479,12 +2693,23 @@ pub fn peer_add(
             hint: Some("the key from that hub's hub show"),
         });
     };
+    if !commit {
+        return Ok(());
+    }
     let mut np = PeerConfig {
-        ip: trunc_string(&canon, 64),
+        ip: trunc_string(&canon, HUB_ADDR_MAX),
         port,
         fd: -1,
         ..Default::default()
     };
+    // the lookup that let a host name in: its answer is the first dial's
+    if let Some(ok) = &state.addr_ok
+        && ok.err == crate::resolve::OK
+        && ok.name == canon
+    {
+        np.resolved = ok.addr.clone();
+        np.resolved_at = now();
+    }
     np.uuid = uuid.to_string();
     np.friendly_name = name.to_string();
     np.ed_pub.copy_from_slice(&key[..ED25519_KEY_LEN]);
@@ -2575,9 +2800,16 @@ fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
             ci,
             "peer.usage",
             "hub add needs an address and a port",
-            Some("hub add <ip> <port> <uuid> <name|-> <key>"),
+            Some("hub add <ip|host> <port> <uuid> <name|-> <key>"),
         );
     };
+    // 2.5.6: a host name is checked, then looked up (answered later)
+    if let Err(e) = peer_add_check(state, &ip, port, &uuid, &name, &pubkey_b64) {
+        return admin_err(state, ci, e.code, &e.msg, e.hint);
+    }
+    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_ADD_PEER, payload, &ip) {
+        return done;
+    }
     if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &pubkey_b64) {
         return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
@@ -2729,6 +2961,144 @@ fn set_peer_pubkey(state: &mut HubState, ci: usize, payload: &str) -> bool {
     opt(&mut r, "old", &old_fp);
     r.kv("value", &fp);
     r.kvb("relinked", relinked);
+    send_reply(state, ci, &mut r)
+}
+
+/// CMD_ADMIN_SET_PEER_ADDR: "<#|uuid|name>|<ip|host>|<port|>" -- hub set
+/// <hub> address <ip|host> [<port>]: a linked hub that moved.  uuid, name and
+/// key stay; a host name must resolve first (the same gate as hub add); a
+/// link this hub dialled is dropped and the new address dialled at once.
+fn set_peer_addr(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    const USAGE: &str = "hub set <#|uuid|name> address <ip|host> [<port>]";
+    let f: Vec<&str> = payload.split('|').collect();
+    if f.len() != 3
+        || f[0].is_empty()
+        || f[0].len() >= 64
+        || f[1].is_empty()
+        || f[1].len() >= HUB_ADDR_MAX + 3
+        || f[2].len() >= 8
+    {
+        return admin_err(
+            state,
+            ci,
+            "peer.usage",
+            "say which hub and its new address",
+            Some(USAGE),
+        );
+    }
+    let (sel, port_s) = (f[0].to_string(), f[2].to_string());
+    let Some(pi) = peer_find(state, &sel) else {
+        let m = format!(
+            "no hub #{}, and none with that uuid or name",
+            trunc_string(&sel, 41)
+        );
+        return admin_err(state, ci, "peer.not_found", &m, Some("hub list"));
+    };
+    let mut addr_in = f[1];
+    if addr_in.len() > 2 && addr_in.starts_with('[') && addr_in.ends_with(']') {
+        addr_in = &addr_in[1..addr_in.len() - 1]; // [v6] as typed
+    }
+    let Some((kind, addr)) = crate::addr::addr_canon(addr_in) else {
+        let m = format!(
+            "{} is not an IPv4 or IPv6 address or a host name",
+            trunc_string(addr_in, 65)
+        );
+        return admin_err(state, ci, "peer.bad_address", &m, Some(USAGE));
+    };
+    let mut port = i64::from(state.peers[pi].port);
+    if !port_s.is_empty() {
+        match crate::state::parse_uint(&port_s, 65535) {
+            Some(v) if v >= 1 => port = v as i64,
+            _ => {
+                return admin_err(
+                    state,
+                    ci,
+                    "peer.bad_port",
+                    "port must be 1-65535",
+                    Some(USAGE),
+                );
+            }
+        }
+    }
+    let old_hp = crate::addr::hostport(&state.peers[pi].ip, i64::from(state.peers[pi].port));
+    let new_hp = crate::addr::hostport(&addr, port);
+    let unchanged = state.peers[pi].ip == addr && i64::from(state.peers[pi].port) == port;
+    if !unchanged {
+        if matches!(kind, crate::addr::AddrKind::Name)
+            && let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_SET_PEER_ADDR, payload, &addr)
+        {
+            return done;
+        }
+        let seed = state
+            .addr_ok
+            .as_ref()
+            .filter(|ok| ok.err == crate::resolve::OK && ok.name == addr)
+            .map(|ok| ok.addr.clone());
+        {
+            let p = &mut state.peers[pi];
+            p.ip = addr.clone();
+            p.port = port as _;
+            p.resolved.clear();
+            p.resolved_at = 0;
+            p.resolve_job = 0; // a lookup in flight for the old name is ignored
+            p.resolve_err = 0;
+            p.resolve_err_at = 0;
+            p.dial_next = 0;
+            if let Some(a) = seed {
+                p.resolved = a;
+                p.resolved_at = now();
+            }
+        }
+        state.config_dirty = true;
+        let uuid = state.peers[pi].uuid.clone();
+        crate::hlog_info!(
+            "[HUB] {} address set to {} (was {}) by {}\n",
+            if uuid.is_empty() {
+                new_hp.clone()
+            } else {
+                state.who('h', &uuid)
+            },
+            new_hp,
+            old_hp,
+            state.who_client(ci)
+        );
+    }
+    let p = state.peers[pi].clone();
+    let admin_fd = state.clients[ci].fd;
+    // A link (or a dial in flight) this hub made went to the old address:
+    // drop it.  A link the other hub dialled in does not use the address.
+    let mut relinked = false;
+    if !unchanged && !p.uuid.is_empty() {
+        while let Some(cj) = state
+            .clients
+            .iter()
+            .position(|c| c.typ == ClientType::Hub && c.dial_uuid == p.uuid)
+        {
+            relinked |= state.clients[cj].authenticated && !state.clients[cj].dialing;
+            auth::disconnect_client(state, cj);
+        }
+    } else if !unchanged && let Some(cj) = peer_client(state, &p) {
+        auth::disconnect_client(state, cj);
+        relinked = true;
+    }
+    if !unchanged {
+        state.peers[pi].dial_now = true;
+    }
+    let Some(ci) = refind(state, admin_fd) else {
+        return false;
+    };
+    let mut r = Reply::new();
+    r.ok("peer.set");
+    r.kvi("n", pi as i64 + 1);
+    opt(&mut r, "uuid", &p.uuid);
+    opt(&mut r, "name", &p.friendly_name);
+    r.kv("setting", "address");
+    r.kv("old", &old_hp);
+    r.kv("value", &new_hp);
+    r.kvb("relinked", relinked);
+    if unchanged {
+        r.kvb("unchanged", true);
+    }
     send_reply(state, ci, &mut r)
 }
 
@@ -4640,9 +5010,16 @@ fn admin_network(state: &mut HubState, ci: usize, payload: &str) -> bool {
             ci,
             "peer.usage",
             "network join needs a hub's address and port",
-            Some("network join <netid> <ip> <port> <uuid> <name|-> <key>"),
+            Some("network join <netid> <ip|host> <port> <uuid> <name|-> <key>"),
         );
     };
+    if let Err(e) = peer_add_check(state, &ip, port, &uuid, &name, &key) {
+        return admin_err(state, ci, e.code, &e.msg, e.hint);
+    }
+    // 2.5.6: a host name is looked up first (the join runs again then)
+    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_NETWORK, payload, &ip) {
+        return done;
+    }
     if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &key) {
         return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
@@ -5572,6 +5949,7 @@ fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str
         CMD_ADMIN_ADD_PEER
         | CMD_ADMIN_DEL_PEER
         | CMD_ADMIN_SET_PEER_PUBKEY
+        | CMD_ADMIN_SET_PEER_ADDR
         | CMD_ADMIN_SYNC_MESH
         | CMD_ADMIN_SET_PUBKEY
         | CMD_ADMIN_REGEN_KEYS
@@ -5861,6 +6239,7 @@ pub fn console_admin_op(cmd: u8) -> bool {
             | CMD_ADMIN_DEL_PEER
             | CMD_ADMIN_PEER_REFS
             | CMD_ADMIN_SET_PEER_PUBKEY
+            | CMD_ADMIN_SET_PEER_ADDR
             | CMD_ADMIN_SYNC_MESH
             | CMD_ADMIN_GET_PUBKEY
             | CMD_ADMIN_SET_PUBKEY
@@ -6194,6 +6573,10 @@ fn stats_load(state: &HubState, r: &mut Reply) {
         crate::update::cron_next() as i64,
         t,
     );
+    let tidy = crate::update::tidy_due(&state.executable_path);
+    if tidy > 0 {
+        stats_timer_due(r, "tidy", HUB_UPGRADE_TIDY_SECS, tidy, t);
+    }
 }
 
 /// The same for a job that keeps the time of its next run (`due`, 0 = now).
@@ -6670,6 +7053,7 @@ pub fn handle_admin_command(
         CMD_ADMIN_ADD_PEER => add_peer(state, ci, payload),
         CMD_ADMIN_DEL_PEER => del_peer(state, ci, payload),
         CMD_ADMIN_SET_PEER_PUBKEY => set_peer_pubkey(state, ci, payload),
+        CMD_ADMIN_SET_PEER_ADDR => set_peer_addr(state, ci, payload),
         CMD_ADMIN_LIST_PEERS => list_peers(state, ci, payload),
         CMD_ADMIN_PEER_REFS => peer_refs(state, ci, payload),
 

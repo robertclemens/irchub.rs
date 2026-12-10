@@ -58,6 +58,7 @@ pub mod pubip;
 pub mod queue;
 pub mod ratelimit;
 pub mod reply;
+pub mod resolve;
 pub mod revoke;
 pub mod rollcall;
 pub mod secret;

@@ -131,6 +131,10 @@ pub fn write(state: &mut HubState) {
     // (review 2026-10-25 L1).
     let mut buf = Zeroizing::new(String::with_capacity(estimated_size + 4096));
 
+    // first, always: version_check reads line one
+    buf.push_str(&format!(
+        "cv|{CFG_PRODUCT}|{HUB_VERSION}|{CFG_MIN_READER}\n"
+    ));
     buf.push_str(&format!("port|{}\n", state.port));
     buf.push_str(&format!(
         "bind_ip|{}\n",
@@ -297,6 +301,20 @@ pub fn write(state: &mut HubState) {
         let k = if e.console { "xc" } else { "x" };
         buf.push_str(&format!("{k}|{}|{}\n", e.pattern(), e.added));
     }
+    // 2.5.6: ah|<list>|<pattern>|<last_hit>|<hits> after the lists it names
+    // (a key of its own: an older hub reads a third w|/x| field as an op and
+    // would drop the entry; it skips an unknown key).
+    for (k, l) in [("w", &state.ip_allow), ("x", &state.ip_deny)] {
+        for e in l.iter().filter(|e| e.hits > 0) {
+            buf.push_str(&format!(
+                "ah|{k}{}|{}|{}|{}\n",
+                if e.console { "c" } else { "" },
+                e.pattern(),
+                e.last_hit,
+                e.hits
+            ));
+        }
+    }
 
     // Named admin/oper records (a| and o| lines) — every record: a name
     // added, deleted and added again has one record per incarnation (each its
@@ -415,6 +433,7 @@ pub fn write(state: &mut HubState) {
             } else {
                 crypto::fsync_parent(HUB_CONFIG_FILE);
                 CONFIG_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.acl_hits_dirty = false; // the ah| lines are on disk
             }
             ok
         }
@@ -434,6 +453,46 @@ pub fn write(state: &mut HubState) {
 /// than guessed at (the old matcher read "10.0.0.0/" as /0, i.e. every
 /// address).  False when the line should not stay in the file as written:
 /// dropped, a duplicate, or not in canonical form.
+/// Body of an ah| line, "<w|x|wc|xc>|<pattern>|<last_hit>|<hits>" (2.5.6):
+/// the hits of the loaded entry it names (list, scope and canonical
+/// pattern).  A line that does not parse, or names no entry, is dropped
+/// silently: the next write leaves it out.  C `load_ip_acl_hits`.
+fn load_ip_acl_hits(state: &mut HubState, v: &str) {
+    let f = split_fields(v, 4);
+    if f.len() != 4 {
+        return;
+    }
+    let (list, console) = match f[0] {
+        "w" => ('w', false),
+        "x" => ('x', false),
+        "wc" => ('w', true),
+        "xc" => ('x', true),
+        _ => return,
+    };
+    let digits = |s: &str, max: usize| {
+        !s.is_empty() && s.len() < max && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !digits(f[2], 24) || !digits(f[3], 21) {
+        return;
+    }
+    let last = atoll(f[2]);
+    let Ok(hits) = f[3].parse::<u64>() else {
+        return;
+    };
+    let l = if list == 'w' {
+        &mut state.ip_allow
+    } else {
+        &mut state.ip_deny
+    };
+    if let Some(e) = l
+        .iter_mut()
+        .find(|e| e.console == console && e.pattern() == f[1])
+    {
+        e.last_hit = last;
+        e.hits = hits;
+    }
+}
+
 fn load_ip_acl_line(state: &mut HubState, list: char, v: &str, console: bool) -> bool {
     let name = if list == 'w' { "allowlist" } else { "denylist" };
     let Some(s_ts) = v.rfind('|') else {
@@ -533,7 +592,7 @@ fn load_peer_line(state: &mut HubState, v: &str) {
         return;
     }
     let mut p = crate::state::PeerConfig {
-        ip: trunc_string(f[0], 64),
+        ip: trunc_string(f[0], HUB_ADDR_MAX),
         port: crate::cstr::atoi(f[1]),
         uuid: trunc_string(f[2], 64),
         fd: -1,
@@ -725,6 +784,160 @@ fn dedup_records(state: &mut HubState) -> bool {
 }
 
 /// hub_config_load().
+/// The products a version line may name: this one and the other program's,
+/// whose config a renamed or copied file would be (cfg_product_known in C).
+fn cfg_product_known(p: &str) -> bool {
+    p == "ircbot" || p == "irchub"
+}
+
+/// "N.N.N", digits only, at most CFG_VERSION_MAX bytes.
+fn cfg_version_valid(v: &str) -> bool {
+    v.len() <= CFG_VERSION_MAX
+        && v.split('.').count() == 3
+        && v.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The last refusal of version_check, one line: the file, the reason and both
+/// sides (binary and config, product + version).  -selftest's FAIL line and
+/// -id print it; empty after a load it did not refuse (C g_cfg_refusal).
+static REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn refusal() -> String {
+    REFUSAL.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn refusal_set(msg: String) {
+    if let Ok(mut g) = REFUSAL.lock() {
+        *g = msg;
+    }
+}
+
+/// The version line as the summary shows it: printable ASCII only, else
+/// "(unprintable)" (it is decrypted config text; C cfg_line_show).
+fn cfg_line_show(first: &str) -> String {
+    let cap = 3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2;
+    if first.len() < cap && first.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        first.to_string()
+    } else {
+        "(unprintable)".to_string()
+    }
+}
+
+/// A refusal goes to the log, and on a start to stderr: the person who copied a
+/// binary in front of a config reads the terminal, not the log.  -selftest and
+/// -id (READ_ONLY) print the refusal() line instead, first, so the updater's
+/// capture of the selftest output holds it.
+fn cfg_version_refuse(msg: &str) {
+    crate::hlog_error!("[CONFIG] {}\n", msg);
+    if !READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[CONFIG] {msg}");
+    }
+}
+
+/// The config version gate (plan §3): run on the decrypted plaintext before
+/// any line is parsed or migrated.  false = refuse; the caller drops the
+/// plaintext and leaves the file alone (hub_config.c config_version_check).
+fn version_check(text: &str) -> bool {
+    use crate::update::version_cmp;
+    use std::cmp::Ordering;
+    refusal_set(String::new());
+    let filename = HUB_CONFIG_FILE;
+    let first = crate::cstr::until_nul(text.split('\n').next().unwrap_or(""));
+    let first = first.strip_suffix('\r').unwrap_or(first);
+    let Some(body) = first.strip_prefix("cv|") else {
+        if text.contains("\ncv|") {
+            cfg_version_refuse(&format!(
+                "{filename}: its version line is not the first line; refusing to load it"
+            ));
+            refusal_set(format!(
+                "{filename}: version line is not the first line: binary {CFG_PRODUCT} {HUB_VERSION}"
+            ));
+            return false;
+        }
+        if version_cmp(CFG_READ_FLOOR, CFG_VERSION_LINE_SINCE) != Ordering::Less {
+            cfg_version_refuse(&format!(
+                "{filename} was written before {CFG_VERSION_LINE_SINCE}; this build (irchub \
+                 {HUB_VERSION}) reads configs from {CFG_READ_FLOOR} on: run {CFG_READ_FLOOR} \
+                 first, then this build"
+            ));
+            refusal_set(format!(
+                "{filename}: no version line (written before {CFG_VERSION_LINE_SINCE}): binary {CFG_PRODUCT} {HUB_VERSION} reads configs from {CFG_READ_FLOOR}"
+            ));
+            return false;
+        }
+        crate::hlog_info!(
+            "[CONFIG] {} has no version line (written before {}): read as before; the next write adds it.\n",
+            filename,
+            CFG_VERSION_LINE_SINCE
+        );
+        return true;
+    };
+    // cv|<product>|<writer>|<min_reader>: the product first, so a config of
+    // the other program is refused before its versions mean anything here
+    let mut f = body.splitn(3, '|');
+    let fields = (f.next(), f.next(), f.next());
+    let (product, writer, reader) = match fields {
+        (Some(p), Some(w), Some(r))
+            if first.len() < 3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2
+                && cfg_product_known(p)
+                && cfg_version_valid(w)
+                && cfg_version_valid(r) =>
+        {
+            (p, w, r)
+        }
+        _ => {
+            cfg_version_refuse(&format!(
+                "{filename}: malformed version line; refusing to load it"
+            ));
+            refusal_set(format!(
+                "{filename}: malformed version line: binary {CFG_PRODUCT} {HUB_VERSION}, config {}",
+                cfg_line_show(first)
+            ));
+            return false;
+        }
+    };
+    if product != CFG_PRODUCT {
+        cfg_version_refuse(&format!(
+            "{filename} is an {product} config, not an {CFG_PRODUCT} one (a renamed or \
+             copied file?); refusing to load it"
+        ));
+        refusal_set(format!(
+            "{filename}: product mismatch: binary {CFG_PRODUCT} {HUB_VERSION}, config {product} {writer} (min reader {reader})"
+        ));
+        return false;
+    }
+    if version_cmp(writer, CFG_READ_FLOOR) == Ordering::Less {
+        cfg_version_refuse(&format!(
+            "{filename} was written by irchub {writer}; this build ({HUB_VERSION}) reads \
+             configs written by {CFG_READ_FLOOR} or newer: run {CFG_READ_FLOOR} first (upgrade \
+             start takes the steps), then this build"
+        ));
+        refusal_set(format!(
+            "{filename}: config too old: binary {CFG_PRODUCT} {HUB_VERSION} reads configs from {CFG_READ_FLOOR}, config {product} {writer} (min reader {reader})"
+        ));
+        return false;
+    }
+    if version_cmp(reader, HUB_VERSION) == Ordering::Greater {
+        cfg_version_refuse(&format!(
+            "{filename} was written by irchub {writer} and needs irchub {reader} or \
+             newer; this build is {HUB_VERSION}"
+        ));
+        refusal_set(format!(
+            "{filename}: binary too old: binary {CFG_PRODUCT} {HUB_VERSION}, config {product} {writer} needs {reader} or newer"
+        ));
+        return false;
+    }
+    if version_cmp(writer, HUB_VERSION) == Ordering::Greater {
+        crate::hlog_info!(
+            "[CONFIG] {} was written by the newer irchub {}: lines this build does not know go at its next write.\n",
+            filename,
+            writer
+        );
+    }
+    true
+}
+
 pub fn load(state: &mut HubState, password: &str) -> bool {
     LOADING.store(true, std::sync::atomic::Ordering::Relaxed);
     let ok = load_inner(state, password);
@@ -733,6 +946,7 @@ pub fn load(state: &mut HubState, password: &str) -> bool {
 }
 
 fn load_inner(state: &mut HubState, password: &str) -> bool {
+    refusal_set(String::new());
     // a|/o| lines that did not parse.
     let mut cfg_bad_users = 0u32;
     // w|/x| lines dropped, merged or canonicalised.
@@ -771,6 +985,11 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
     };
     state.config_key_keep(salt, &key);
     let text = Zeroizing::new(String::from_utf8_lossy(&plain).into_owned());
+    drop(plain);
+    if !version_check(&text) {
+        state.config_key_forget();
+        return false;
+    }
 
     state.bots.clear();
     state.peers.clear();
@@ -1008,6 +1227,7 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
             {
                 cfg_acl_fixed += 1;
             }
+            "ah" => load_ip_acl_hits(state, v),
             // An invalid line leaves the built-in: a damaged file never
             // loosens a limit below its floor.
             "ssh" | "conn" => {

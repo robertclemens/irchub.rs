@@ -867,7 +867,12 @@ struct Tbl {
     title: i32,
     /// stacked: line 2 starts under this column
     l2_at: i32,
+    /// the UUID column: cut to fit one line, -1 = none
+    shrink: i32,
 }
+
+/// A UUID cut to fit is never shorter than 5 + ellipsis + 5.
+const TBL_UUID_KEEP_MIN: i32 = 10;
 
 #[allow(clippy::needless_range_loop)] // index-parallel arrays, as in C
 impl Tbl {
@@ -881,6 +886,10 @@ impl Tbl {
             badge,
             title,
             l2_at,
+            shrink: cols
+                .iter()
+                .rposition(|c| c.head == "UUID")
+                .map_or(-1, |c| c as i32),
         }
     }
 
@@ -979,6 +988,38 @@ impl Tbl {
                 w[c] = w[c].max(str_width(&r[c]));
             }
         }
+        // Too wide for one line: cut every UUID to the same head…tail shape,
+        // only as far as the line needs; if even the shortest cut does not
+        // fit, the table stacks with UUIDs whole.  show commands always print
+        // them whole.
+        let mut cut: Vec<Option<Vec<u8>>> = vec![None; self.nr()];
+        let need = self.line_width(&w, 0, self.indent) - ww;
+        let ell = glyph(ctx, G_ELL);
+        let ew = str_width(ell);
+        if self.shrink >= 0 {
+            let s = self.shrink as usize;
+            if need > 0 && ww >= CONSOLE_WIDTH_MIN && w[s] - need >= TBL_UUID_KEEP_MIN + ew {
+                let keep = w[s] - need - ew;
+                let hd = ((keep + 1) / 2) as usize;
+                let tl = keep as usize - hd;
+                let mut nw = str_width(heads[s]);
+                for r in 0..self.nr() {
+                    let u = &self.cells[r][s];
+                    if u.is_ascii() && u.len() as i32 > keep + ew {
+                        cut[r] = Some(cat(&[&u[..hd], ell, &u[u.len() - tl..]]));
+                    }
+                    nw = nw.max(str_width(cut[r].as_deref().unwrap_or(u)));
+                }
+                w[s] = nw;
+            }
+        }
+        let shrink = self.shrink;
+        let cell_of = |r: usize, c: usize| -> &[u8] {
+            match &cut[r] {
+                Some(x) if c as i32 == shrink => x.as_slice(),
+                _ => self.cells[r][c].as_slice(),
+            }
+        };
         let mut b = Sb::default();
         let wide = self.line_width(&w, 0, self.indent);
         let l2x = self.x_of(&w, self.l2_at);
@@ -986,7 +1027,7 @@ impl Tbl {
         let st2 = self.line_width(&w, 2, l2x);
         let has2 = self.cols.iter().any(|c| c.line == 2);
         let row_cells =
-            |r: usize| -> Vec<&[u8]> { self.cells[r].iter().map(|x| x.as_slice()).collect() };
+            |r: usize| -> Vec<&[u8]> { (0..self.nc()).map(|c| cell_of(r, c)).collect() };
         if wide <= ww || (!has2 && ww >= CONSOLE_WIDTH_MIN) {
             self.put(&mut b, &w, 0, self.indent, &heads);
             b.emit(out, RL_HEAD);
@@ -1018,13 +1059,13 @@ impl Tbl {
                 low.push(l);
             }
             for r in 0..self.nr() {
-                let cells = &self.cells[r];
+                let cells = row_cells(r);
                 b.reset();
                 if self.badge >= 0 {
-                    b.a(&cells[self.badge as usize]);
+                    b.a(cells[self.badge as usize]);
                     b.a(b" ");
                 }
-                b.a(&cells[self.title as usize]);
+                b.a(cells[self.title as usize]);
                 let t = b.p.clone();
                 title(ctx, out, &t, self.right[r].as_deref());
                 b.reset();
@@ -1037,7 +1078,7 @@ impl Tbl {
                     } else {
                         RL_NORMAL
                     };
-                    card_line(out, lw, &low[c], Some(&cells[c]), role);
+                    card_line(out, lw, &low[c], Some(cells[c]), role);
                 }
             }
         }
@@ -1195,7 +1236,7 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         );
         return;
     }
-    const COLS: [Col; 14] = [
+    const COLS: [Col; 12] = [
         col("", b'L', 1),
         col("NICK", b'L', 1),
         col("UUID", b'L', 1),
@@ -1207,8 +1248,6 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("HUB", b'L', 2),
         col("ADDRESS", b'L', 2),
         col("SINCE", b'L', 2),
-        col("KEY", b'L', 2),
-        col("AUTH", b'L', 2),
         col("LAST SEEN", b'L', 1),
     ];
     let mut t = Tbl::new(&COLS, 0, 1, 1);
@@ -1223,13 +1262,8 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         let up = span_since(ctx, if on { r.rvi("started", 0) } else { 0 });
         let since = span_since(ctx, if on { r.rvi("since", 0) } else { 0 });
         let seen = bot_last_seen(ctx, r, 64);
-        let fp: &[u8] = if r.rvs("fp").is_some() {
-            r.rv("fp").unwrap_or(b"")
-        } else {
-            b"(no key)"
-        };
         let cron = cron_word(r);
-        let cells: [Option<&[u8]>; 14] = [
+        let cells: [Option<&[u8]>; 12] = [
             Some(glyph(ctx, if on { G_ON } else { G_OFF })),
             r.rv("nick"),
             r.rv("uuid"),
@@ -1241,8 +1275,6 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             r.rv("hub_name"),
             r.rv("ip"),
             Some(&since),
-            Some(fp),
-            Some(if r.rvb("auth") { b"yes" } else { b"no" }),
             Some(&seen),
         ];
         let right: &[u8] = if on { b"online" } else { b"offline" };
@@ -1486,21 +1518,18 @@ fn render_bot_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     } else {
         card(out, L, "hub", b"not connected to any hub", RL_DIM);
     }
-    card(out, L, "key", r.rvs("fp").unwrap_or(b"(no key)"), RL_NORMAL);
+    card(
+        out,
+        L,
+        "fingerprint",
+        r.rvs("fp").unwrap_or(b"(no key)"),
+        RL_NORMAL,
+    );
     if let Some(cron) = r.rvs("cron") {
         card(out, L, "cron", cron, RL_NORMAL);
     }
     let v = bot_last_seen(ctx, r, 512);
     card(out, L, "last seen", &v, RL_NORMAL);
-    let v: Vec<u8> = if r.rvb("auth") && r.rvi("auth_ts", 0) > 0 {
-        let a = when(r.rvi("auth_ts", 0), ctx.now);
-        snp(512, cat(&[b"yes ", dot, b" ", &a]))
-    } else if r.rvb("auth") {
-        b"yes".to_vec()
-    } else {
-        b"no".to_vec()
-    };
-    card(out, L, "authorized", &v, RL_NORMAL);
     if let Some(u) = u {
         let a = snp(64, when(u.rvi("started", 0), ctx.now));
         let v = snp(
@@ -1525,8 +1554,8 @@ fn render_bot_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     }
     const KNOWN: &[&str] = &[
         "uuid", "nick", "online", "ver", "base", "started", "server", "hub", "hub_uuid",
-        "hub_name", "ip", "since", "fp", "seen", "auth", "auth_ts", "mask", "network", "link",
-        "place", "of", "chans", "cron",
+        "hub_name", "ip", "since", "fp", "seen", "mask", "network", "link", "place", "of", "chans",
+        "cron",
     ];
     unknown_keys(ctx, out, r, KNOWN, L);
     if let Some(hu) = r.rvs("hub_uuid") {
@@ -2103,7 +2132,7 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         ]),
     );
     title(ctx, out, b"Linked hubs", Some(&right));
-    const COLS: [Col; 12] = [
+    const COLS: [Col; 11] = [
         col("#", b'R', 1),
         col("NAME", b'L', 1),
         col("ADDRESS", b'L', 1),
@@ -2114,7 +2143,6 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("CRON", b'L', 1),
         col("BOTS", b'R', 1),
         col("LINK", b'L', 1),
-        col("KEY", b'L', 1),
         col("FROM", b'L', 2),
     ];
     let mut t = Tbl::new(&COLS, -1, 1, 1);
@@ -2139,7 +2167,6 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             Some(&cron),
             Some(&bots),
             Some(&link),
-            r.rv("fp"),
             None,
         ];
         t.row(ctx, RL_NORMAL, Some(b"self"), &cells);
@@ -2174,7 +2201,6 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             Some(&cron),
             Some(&bots),
             Some(&link),
-            r.rv("fp"),
             from,
         ];
         let isup = r.rvb("up");
@@ -2193,7 +2219,7 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         empty_note(
             out,
             "no other hubs linked: this hub runs alone",
-            Some("hub add <ip> <port> <uuid> <name|-> <key>"),
+            Some("hub add <ip|host> <port> <uuid> <name|-> <key>"),
         );
     }
     if conf == 0 {
@@ -2340,7 +2366,7 @@ fn render_peer_refs(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         ]),
     );
     title(ctx, out, &ttl, Some(&v));
-    const L: i32 = 8;
+    const L: i32 = 12;
     card(
         out,
         L,
@@ -2349,7 +2375,13 @@ fn render_peer_refs(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         RL_NORMAL,
     );
     card(out, L, "address", &addr_of(t, 160), RL_NORMAL);
-    card(out, L, "key", t.rvs("fp").unwrap_or(b"(no key)"), RL_NORMAL);
+    card(
+        out,
+        L,
+        "fingerprint",
+        t.rvs("fp").unwrap_or(b"(no key)"),
+        RL_NORMAL,
+    );
 
     let (mut hrefs, mut hunrep, mut brefs, mut bunrep) = (0i64, 0i64, 0i64, 0i64);
     for r in &rep.r {
@@ -2618,6 +2650,42 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         None => cat(&[&a, b" (configured)"]),
     };
     card(out, L, "address", &snp(512, v), RL_NORMAL);
+    // 2.5.6: a host name's last lookup (looked up again on every dial)
+    if r.rvb("named") {
+        let res = r.rvs("resolved");
+        if let Some(res) = res {
+            let mut q = Vec::new();
+            for &ch in res {
+                if ch == b',' {
+                    q.extend_from_slice(b", ");
+                } else {
+                    q.push(ch);
+                }
+            }
+            let w = snp(48, when(r.rvi("resolved_at", 0), ctx.now));
+            let v = cat(&[&q, b" ", dot, b" ", &w]);
+            card(out, L, "resolved", &snp(512, v), RL_NORMAL);
+        }
+        if let Some(e) = r.rvs("resolve_err") {
+            let w = snp(48, when(r.rvi("resolve_err_at", 0), ctx.now));
+            let v = cat(&[e, b" ", dot, b" ", &w]);
+            card(
+                out,
+                L,
+                if res.is_some() { "" } else { "resolved" },
+                &snp(512, v),
+                RL_WARN,
+            );
+        } else if res.is_none() {
+            card(
+                out,
+                L,
+                "resolved",
+                b"not looked up yet (at the next connection attempt)",
+                RL_DIM,
+            );
+        }
+    }
     let mut sb = Sb::default();
     sb.a(r.rvs("ver").unwrap_or(b"unknown version"));
     if let Some(base) = r.rvs("base") {
@@ -2633,7 +2701,13 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if let Some(k) = r.rvs("key") {
         card(out, L, "public key", k, RL_NORMAL);
     }
-    card(out, L, "key", r.rvs("fp").unwrap_or(b"(no key)"), RL_NORMAL);
+    card(
+        out,
+        L,
+        "fingerprint",
+        r.rvs("fp").unwrap_or(b"(no key)"),
+        RL_NORMAL,
+    );
     if let Some(nid) = r.rvs("net_id") {
         let sealed = r.rvs("net_state") == Some(b"sealed".as_slice());
         let st: &[u8] = if sealed { b"sealed" } else { b"provisional" };
@@ -2723,6 +2797,11 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         "key",
         "net_id",
         "net_state",
+        "named",
+        "resolved",
+        "resolved_at",
+        "resolve_err",
+        "resolve_err_at",
     ];
     unknown_keys(ctx, out, r, KNOWN, L);
 }
@@ -2801,7 +2880,7 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
     card(
         out,
         L,
-        "key",
+        "fingerprint",
         h.rvs("fp").unwrap_or(glyph(ctx, G_DASH)),
         RL_NORMAL,
     );
@@ -2993,7 +3072,7 @@ fn render_hub_settings(ctx: &Ctx, h: &Crec, out: &mut Flines) {
     );
     hint(
         out,
-        b"hub set ssh | hub set conn \xc2\xb7 hub set <#|uuid|name> key <key> \xc2\xb7 hub set cron <global|#|uuid|name> <on|off>",
+        b"hub set ssh | hub set conn \xc2\xb7 hub set <#|uuid|name> key <key> \xc2\xb7 hub set <#|uuid|name> address <ip|host> [<port>] \xc2\xb7 hub set cron <global|#|uuid|name> <on|off>",
     );
 }
 
@@ -3289,7 +3368,7 @@ fn render_hub_rekeyed(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b" ",
         r.rvs("fp").unwrap_or(b"?"),
     ]);
-    card(out, L, "key", &snp(256, v), RL_NORMAL);
+    card(out, L, "fingerprint", &snp(256, v), RL_NORMAL);
     let v = cat(&[
         b"now ",
         r.rvs("ssh_fp").unwrap_or(b"?"),
@@ -3568,6 +3647,7 @@ fn opname(op: u64) -> Option<&'static str> {
         0xA2 => "CMD_NET_HELD",
         0x9F => "CMD_ADMIN_ACL_UNBLOCK",
         0xA3 => "CMD_ADMIN_NETWORK",
+        0xA5 => "CMD_ADMIN_SET_PEER_ADDR",
         0xA4 => "CMD_BOT_IRC_SRC",
         _ => return None,
     })
@@ -3594,7 +3674,7 @@ fn delta_kv(b: &mut Sb, r: &Crec) {
 
 /// The maintenance countdowns of a stats reply ("timer" records).
 fn render_timers(ctx: &Ctx, rep: &Creply, ld: Option<&Crec>, out: &mut Flines) {
-    const NAMES: [(&str, &str); 10] = [
+    const NAMES: [(&str, &str); 11] = [
         ("gossip", "mesh gossip"),
         ("entropy", "anti-entropy sync"),
         ("scan", "client scan"),
@@ -3605,6 +3685,7 @@ fn render_timers(ctx: &Ctx, rep: &Creply, ld: Option<&Crec>, out: &mut Flines) {
         ("p2record", "presence v2 record"),
         ("bansweep", "ban expiry sweep"),
         ("cron", "crontab line check"),
+        ("tidy", "upgrade leftovers cleanup"),
     ];
     const COLS: [Col; 3] = [
         col("JOB", b'L', 1),
@@ -4086,7 +4167,8 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         }
         let c = fmt4(&v);
         rows.push([
-            code.to_vec(),
+            // C keeps each cell in a char[40] (usnprintf cut)
+            snp(40, code.to_vec()),
             stats_op_name(code).as_bytes().to_vec(),
             c[0].clone(),
             c[1].clone(),
@@ -4465,12 +4547,14 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 b"these addresses are refused"
             }),
         );
-        const COLS: [Col; 6] = [
+        const COLS: [Col; 8] = [
             col("#", b'R', 1),
             col("PATTERN", b'L', 1),
             col("COVERS", b'L', 1),
             col("SCOPE", b'L', 1),
             col("ADDED", b'L', 1),
+            col("LAST HIT", b'L', 1),
+            col("HITS", b'R', 1),
             col("", b'L', 1),
         ];
         let mut t = Tbl::new(&COLS, -1, 1, 1);
@@ -4481,6 +4565,9 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             let nn = snp(16, num(x.rvi("n", 0)));
             let cov = acl_covers_text(x.rv("size"));
             let added = when_ago(ctx, x.rvi("ts", 0), 64);
+            // 2.5.6: the last connection this entry decided, and how many
+            let last = when_ago(ctx, x.rvi("last", 0), 64);
+            let hits = count(x.rvi("hits", 0) as u64);
             let you: &[u8] = if ctx.ascii {
                 b"<- you"
             } else {
@@ -4497,6 +4584,8 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 Some(&cov),
                 Some(x.rv("scope").unwrap_or(b"all")),
                 Some(&added),
+                Some(&last),
+                Some(&hits),
                 Some(cov_you),
             ];
             t.row(ctx, RL_NORMAL, None, &cells);
@@ -4853,7 +4942,7 @@ fn render_user_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("ROLE", b'L', 1),
         col("NAME", b'L', 1),
         col("ACCESS", b'L', 1),
-        col("KEY", b'L', 1),
+        col("FINGERPRINT", b'L', 1),
         col("LAST SEEN", b'L', 1),
         col("MASKS", b'R', 1),
         col("CONSOLES", b'R', 1),
@@ -4947,7 +5036,13 @@ fn render_user_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             };
             card(out, L, "channels", &v, lv);
         }
-        card(out, L, "key", u.rvs("fp").unwrap_or(b"(no key)"), RL_NORMAL);
+        card(
+            out,
+            L,
+            "fingerprint",
+            u.rvs("fp").unwrap_or(b"(no key)"),
+            RL_NORMAL,
+        );
         let v = user_seen(ctx, u, true, 160);
         card(out, L, "last seen", &v, RL_NORMAL);
         if u.rv("sessions").is_some() {
@@ -4994,7 +5089,7 @@ fn render_user_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if code == b"user.added" {
         let subj = snp(256, cat(&[name, b"   ", r.rv("role").unwrap_or(b"?")]));
         ok(ctx, b"User added", Some(&subj), out);
-        res_kv(out, "key", r.rvs("fp").unwrap_or(b"?"));
+        res_kv(out, "fingerprint", r.rvs("fp").unwrap_or(b"?"));
         res_kv(out, "mask", r.rvs("mask").unwrap_or(b"?"));
         if r.rv("flags").is_some() {
             let fw = flags_words(r.rv("flags"), 160);
@@ -5053,7 +5148,7 @@ fn render_user_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     } else if code == b"user.set" {
         let what = snp(96, cat(&[b"User ", name]));
         let subj = cat(&[
-            b"key   ",
+            b"fingerprint   ",
             r.rvs("old").unwrap_or(b"(none)"),
             b" ",
             glyph(ctx, G_ARROW),
@@ -6873,7 +6968,7 @@ fn render_network_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if rep.r.iter().any(|x| x.typ == b"hub") {
         const COLS: [Col; 4] = [
             col("HUB", b'L', 1),
-            col("KEY", b'L', 1),
+            col("FINGERPRINT", b'L', 1),
             col("UUID", b'L', 2),
             col("ANNOUNCED", b'L', 2),
         ];
@@ -8473,7 +8568,7 @@ fn render_bot_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if code == b"bot.added" {
         let subj = cat(&[r.rv("nick").unwrap_or(b"?"), b"  ", uuid]);
         ok(ctx, b"Bot registered", Some(&snp(256, subj)), out);
-        res_kv(out, "key", r.rvs("fp").unwrap_or(b"?"));
+        res_kv(out, "fingerprint", r.rvs("fp").unwrap_or(b"?"));
         effect(
             ctx,
             out,
@@ -8635,7 +8730,7 @@ fn render_peer_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         ]);
         ok(ctx, b"Hub added", Some(&snp(256, subj)), out);
         res_kv(out, "uuid", r.rvs("uuid").unwrap_or(glyph(ctx, G_DASH)));
-        res_kv(out, "key", r.rvs("fp").unwrap_or(b"?"));
+        res_kv(out, "fingerprint", r.rvs("fp").unwrap_or(b"?"));
         let subj = cat(&[
             b"the link comes up on the next dial (within 2 min) once ",
             peer_name(r),
@@ -8676,15 +8771,36 @@ fn render_peer_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             r.rvs("value").unwrap_or(b"?"),
         ]);
         ok(ctx, &what, Some(&snp(256, subj)), out);
-        effect(
-            ctx,
-            out,
-            if r.rvb("relinked") {
-                b"the link was dropped and comes back with the new key"
+        if r.rv("setting") == Some(b"address".as_slice()) {
+            if r.rvb("unchanged") {
+                effect(ctx, out, b"unchanged: it already had that address");
             } else {
-                b"the next connection uses the new key"
-            },
-        );
+                effect(
+                    ctx,
+                    out,
+                    if r.rvb("relinked") {
+                        b"the link this hub dialled was dropped; dialling the new address now"
+                    } else {
+                        b"dialling the new address now (a link it dialled in stays up)"
+                    },
+                );
+                effect(
+                    ctx,
+                    out,
+                    b"on this hub only: every hub that dials it needs the same",
+                );
+            }
+        } else {
+            effect(
+                ctx,
+                out,
+                if r.rvb("relinked") {
+                    b"the link was dropped and comes back with the new key"
+                } else {
+                    b"the next connection uses the new key"
+                },
+            );
+        }
     } else {
         let peers = r.rvi("peers", 0);
         let mut names = Sb::default();

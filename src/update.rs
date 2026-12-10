@@ -1344,7 +1344,7 @@ cron_edit() { # add|remove|orphan tag line
     n=$((n + 1))
     cron_read "$T.cur" || break
     if [ "$1" = remove ] && ! grep -qF "$2" "$T.cur"; then rc=0; break; fi
-    if [ "$1" = add ] && grep -qF "$2" "$T.cur"; then rc=0; break; fi
+    if [ "$1" = add ] && grep -qxF "$3" "$T.cur"; then rc=0; break; fi
     cron_sweep "$T.cur" "$T.swept"
     grep -vF "$2" "$T.swept" >"$T.rest"
     cp "$T.rest" "$T.new"
@@ -1383,8 +1383,8 @@ fail_line() {
     "$D" "$SELF" "$D" "$SELF" "$FAILTAG"
 }
 prod_line() {
-  printf "*/5 * * * * touch '%s/.cron.seen'; [ -x '%s' ] && '%s' >/dev/null 2>&1 %s\n" \
-    "$D" "$EXE" "$EXE" "$PRODTAG"
+  printf "*/5 * * * * [ -x '%s' ] && IRC_CRON=1 '%s' >/dev/null 2>&1 %s\n" \
+    "$EXE" "$EXE" "$PRODTAG"
 }
 # What this instance's production line is: 0 ours, 10 a hand-written line runs
 # this binary, 11 none, 3 no crontab tool, 1 it cannot be read.
@@ -1400,6 +1400,19 @@ cron_status() {
   return "$rc"
 }
 safe_path() { case "$D" in *[!A-Za-z0-9._/-]*) return 1 ;; esac; }
+# 2.5.6: a tagged line in an older form (it touched .cron.seen) is rewritten;
+# the copy cron starts now stamps the pid file instead (IRC_CRON=1).
+cron_fresh() {
+  safe_path || return 0
+  T=".upgrade.cron.$$"
+  if cron_read "$T.ln" && ! grep -qxF "$(prod_line)" "$T.ln"; then
+    rm -f "$T".*
+    [ -f "$PIDF" ] && touch "$PIDF"
+    rm -f .cron.seen
+    cron_edit add "$PRODTAG" "$(prod_line)"
+  fi
+  rm -f "$T".*
+}
 
 # keep = leave the state file, for the build that has to report it
 finish() {
@@ -1483,13 +1496,16 @@ case "${1:-tick}" in
   # A loop names its upgrade: a loop that outlived it stops here, touching nothing.
   tick) [ -n "${2:-}" ] && [ "$2" != "$ID" ] && exit 1
     take_lock "$LOCK" 2 || exit 0; tick ;;
-  cron-status) orphan_or_busy; cron_status; rc=$?; rm -f "$SELF"; exit "$rc" ;;
+  cron-status) orphan_or_busy; cron_status; rc=$?
+    [ "$rc" = 0 ] && { cron_fresh; cron_status; rc=$?; }
+    rm -f "$SELF"; exit "$rc" ;;
   cron-on)
     orphan_or_busy
     cron_status; rc=$?
+    [ "$rc" = 0 ] && { cron_fresh; cron_status; rc=$?; }
     if [ "$rc" = 11 ]; then
       if safe_path; then
-        touch .cron.seen
+        [ -f "$PIDF" ] && touch "$PIDF"  # the stamp starts now
         cron_edit add "$PRODTAG" "$(prod_line)" && cron_status; rc=$?
       else
         rc=4
@@ -1500,7 +1516,7 @@ case "${1:-tick}" in
     orphan_or_busy
     rc=0
     cron_edit remove "$PRODTAG" || rc=$?
-    if [ "$rc" = 0 ]; then rm -f .cron.seen; cron_status; rc=$?; fi
+    if [ "$rc" = 0 ]; then cron_status; rc=$?; fi
     rm -f "$SELF"; exit "$rc" ;;
 esac
 exit 0
@@ -1744,10 +1760,12 @@ pub fn cron_tick(exe: &str) -> bool {
             c.next = now + CRON_CHECK_SECS;
         }
     }
-    // The line stamps .cron.seen each time it runs: no stamp, no cron daemon.
+    // Each run of the line (IRC_CRON=1) stamps the pid file: the copy cron
+    // starts finds it locked and sets its mtime before it exits, and a start
+    // by cron writes it afresh.  No stamp for CRON_SILENT_SECS: no cron daemon.
     if c.ours && now.saturating_sub(c.stat) >= 60 {
         c.stat = now;
-        let seen = std::fs::metadata(".cron.seen")
+        let seen = std::fs::metadata(HUB_PID_FILE)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
@@ -2408,17 +2426,114 @@ pub fn stage_tick() -> Option<(String, String)> {
 
 /// A stage belongs to one process: whatever a dead one left is rubbish.
 pub fn stage_boot_clean() {
-    stage_rm();
+    // On this thread, before daemonize(): a removal thread would die with
+    // the parent at the fork and leave .upgrade.stage.old.* behind for good
+    // (seen on a production hub, 2026-12-06).  The C build forks a detached
+    // rm, which outlives its parent; a dead stage is small enough to wait for.
+    let _ = std::fs::remove_dir_all(STAGE_DIR);
     // and what an earlier process had set aside but not finished removing
     if let Ok(rd) = std::fs::read_dir(".") {
         for e in rd.flatten() {
             if let Some(n) = e.file_name().to_str()
                 && n.starts_with(STAGE_ASIDE)
             {
-                stage_rm_detached(n.to_string());
+                let _ = std::fs::remove_dir_all(n);
             }
         }
     }
+}
+
+/// Upgrade tidy (2.5.6, hub_update.c): <exe>.prev and .irchub.cnf.prev
+/// (abort / failback) and any set-aside stage go HUB_UPGRADE_TIDY_SECS after
+/// the newest of them, once no upgrade runs here.  The files' own times are the
+/// clock: nothing to store, and a restart does not reset it.
+fn tidy_newest(exe: &str) -> (i64, String, String) {
+    use std::os::unix::fs::MetadataExt;
+    let prev_exe = format!("{exe}{HUB_UPGRADE_PREV_SUFFIX}");
+    let prev_cfg = format!("{HUB_CONFIG_FILE}{HUB_UPGRADE_PREV_SUFFIX}");
+    let mut t = 0i64;
+    if !exe.is_empty()
+        && let Ok(m) = std::fs::symlink_metadata(&prev_exe)
+    {
+        t = t.max(m.mtime());
+    }
+    if let Ok(m) = std::fs::symlink_metadata(&prev_cfg) {
+        t = t.max(m.mtime());
+    }
+    // the build a failback took out (the script's mv "$EXE" "$EXE.failed")
+    if !exe.is_empty()
+        && let Ok(m) = std::fs::symlink_metadata(format!("{exe}.failed"))
+    {
+        t = t.max(m.mtime());
+    }
+    if let Ok(rd) = std::fs::read_dir(".") {
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(STAGE_ASIDE))
+                && let Ok(m) = std::fs::symlink_metadata(e.path())
+            {
+                t = t.max(m.ctime()); // rename sets ctime
+            }
+        }
+    }
+    (t, prev_exe, prev_cfg)
+}
+
+/// When the leftovers go (0: there are none).
+pub fn tidy_due(exe: &str) -> i64 {
+    let (t, _, _) = tidy_newest(exe);
+    if t > 0 { t + HUB_UPGRADE_TIDY_SECS } else { 0 }
+}
+
+/// Once a minute from the hub tick.  `busy`: an upgrade or plan is active on
+/// this hub; a marker, an install or a stage here count too.  True when it
+/// removed something.
+pub fn tidy_tick(exe: &str, busy: bool) -> bool {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = crate::cstr::now();
+    if now < NEXT.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    NEXT.store(now + 60, std::sync::atomic::Ordering::Relaxed);
+    let staging = STAGE
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_ref().is_some_and(|s| s.running));
+    if busy
+        || staging
+        || std::path::Path::new(HUB_UPGRADE_MARKER_FILE).exists()
+        || install_in_progress()
+    {
+        return false;
+    }
+    let (t, prev_exe, prev_cfg) = tidy_newest(exe);
+    if t == 0 || now < t + HUB_UPGRADE_TIDY_SECS {
+        return false;
+    }
+    let had_exe = !exe.is_empty() && std::fs::remove_file(&prev_exe).is_ok();
+    let had_cfg = std::fs::remove_file(&prev_cfg).is_ok();
+    let had_failed = !exe.is_empty() && std::fs::remove_file(format!("{exe}.failed")).is_ok();
+    let mut stages = 0;
+    if let Ok(rd) = std::fs::read_dir(".") {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str()
+                && n.starts_with(STAGE_ASIDE)
+            {
+                stage_rm_detached(n.to_string());
+                stages += 1;
+            }
+        }
+    }
+    crate::hlog_info!(
+        "[UPGRADE] Removed what the last upgrade kept for rollback (previous build: {}, previous config: {}, failed build: {}, set-aside stages: {}) after {} days\n",
+        if had_exe { "yes" } else { "no" },
+        if had_cfg { "yes" } else { "no" },
+        if had_failed { "yes" } else { "no" },
+        stages,
+        HUB_UPGRADE_TIDY_SECS / 86400
+    );
+    true
 }
 
 /// The staged build for this run, ready to swap in.

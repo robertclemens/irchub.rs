@@ -342,6 +342,19 @@ pub struct ChanElectHub {
     pub tried: bool,
 }
 
+/// A hub add / network join naming a host name, waiting on its lookup
+/// (2.5.6); the command runs again (`addr_ok` set) when the answer lands.
+#[derive(Clone, Debug, Default)]
+pub struct AddrWait {
+    pub active: bool,
+    pub job: u64,
+    pub admin_fd: i32,
+    pub admin_serial: u64,
+    pub cmd: u8,
+    pub payload: String,
+    pub deadline: i64,
+}
+
 /// `bot move` asked here for a bot on another hub (CMD_BOT_MOVE_REQ): the
 /// console waiting on the home hub's answer.  C `bot_move_wait[]`.
 #[derive(Clone, Debug, Default)]
@@ -475,6 +488,11 @@ pub struct IpAcl {
     pub added: i64,
     /// D27: applies only once the first bytes say SSH (`wc|`/`xc|` lines).
     pub console: bool,
+    /// 2.5.6: the last connection this entry decided and how many it decided
+    /// (acl list LAST HIT / HITS).  Kept in memory; written (ah| lines) with
+    /// the next config write, at the latest on a graceful shutdown.
+    pub last_hit: i64,
+    pub hits: u64,
 }
 
 impl IpAcl {
@@ -502,7 +520,8 @@ pub enum IpAclAdd {
 
 #[derive(Clone, Debug)]
 pub struct PeerConfig {
-    /// Configured/advertised IP.
+    /// The address as configured: an IP literal (canonical text) or, since
+    /// 2.5.6, a lowercase host name (addr::addr_canon), looked up per dial.
     pub ip: String,
     pub port: i32,
     /// Remote peer's UUID.
@@ -539,6 +558,20 @@ pub struct PeerConfig {
     /// 'P' / 'S' / '\0'
     pub net_flag: char,
     pub net_bad: bool,
+    /// 2.5.6, a host-name address only (volatile): the lookup in flight for
+    /// the next dial (0 = none), the last good answer (hub show's resolved
+    /// row, ip_known) and the last failure.  `dial_next` rotates the dial
+    /// through the answer's addresses, one per attempt.
+    pub resolve_job: u64,
+    pub resolved: Vec<String>,
+    pub resolved_at: i64,
+    /// resolve::OK.. of the last lookup
+    pub resolve_err: i32,
+    pub resolve_err_at: i64,
+    pub dial_next: u32,
+    /// hub set <hub> address (volatile): dial at the next check_peers, not
+    /// at the next PEER_RECONNECT_INTERVAL round.
+    pub dial_now: bool,
 }
 
 /// One entry of the known-hub set: the fingerprint (hl| form) of a hub key
@@ -580,6 +613,13 @@ impl Default for PeerConfig {
             net_id: String::new(),
             net_flag: '\0',
             net_bad: false,
+            resolve_job: 0,
+            resolved: Vec::new(),
+            resolved_at: 0,
+            resolve_err: 0,
+            resolve_err_at: 0,
+            dial_next: 0,
+            dial_now: false,
         }
     }
 }
@@ -1724,6 +1764,10 @@ pub struct HubState {
     pub chan_elections: Vec<ChanElect>,
     /// Remote `bot move`s in flight (admin::bot_move_tick).
     pub bot_move_wait: Vec<BotMoveWait>,
+    /// Console hub adds waiting on a host-name lookup (admin::addr_wait_*).
+    pub addr_wait: Vec<AddrWait>,
+    /// The finished lookup a re-run hub add / network join may use.
+    pub addr_ok: Option<crate::resolve::Resolved>,
     /// "Election table full": when the last warning went out, and the
     /// refusals counted since (elect::full_note / full_flush).
     pub ce_full_at: i64,
@@ -1813,6 +1857,9 @@ pub struct HubState {
     pub ip_allow: Vec<IpAcl>,
     pub ip_deny: Vec<IpAcl>,
     pub ip_acl_changed: bool,
+    /// 2.5.6: an entry's hits changed since the config was last written; the
+    /// graceful shutdown writes it then (never on the hit path).
+    pub acl_hits_dirty: bool,
 
     /// `hub set ssh` / `hub set conn`; the console thread gets a copy
     /// (`console::limits_changed`).
@@ -2004,6 +2051,8 @@ impl HubState {
             pending_chan_requests: vec![PendingChanRequest::default(); MAX_PENDING_CHAN_REQUESTS],
             chan_elections: vec![ChanElect::default(); MAX_CHAN_ELECTIONS],
             bot_move_wait: vec![BotMoveWait::default(); BOT_MOVE_SLOTS],
+            addr_wait: vec![AddrWait::default(); ADDR_WAIT_SLOTS],
+            addr_ok: None,
             ce_full_at: 0,
             ce_full_n: 0,
             rollcalls: vec![HubRollcall::default(); MAX_ROLLCALLS],
@@ -2034,6 +2083,7 @@ impl HubState {
             ip_allow: Vec::new(),
             ip_deny: Vec::new(),
             ip_acl_changed: false,
+            acl_hits_dirty: false,
             conn_cfg: crate::connlimits::ConnCfg::default(),
             ssh_ips: Vec::new(),
             known_ips: Vec::new(),

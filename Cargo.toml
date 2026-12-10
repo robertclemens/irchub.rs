@@ -69,12 +69,15 @@ region = { version = "4", default-features = false }
 memmap2 = "0.9"
 
 # The SSH admin console (src/console/, docs/console.md): the hub's only admin
-# interface.  russh 0.65 needs a crypto backend; `ring` is the lighter one
+# interface.  russh needs a crypto backend; `ring` is the lighter one
 # (aws-lc-rs builds a large C library).  ring compiles a little C/asm, which
 # is why .cargo/config.toml names a C compiler for the musl target.  Pinned
 # exactly: this code runs before authentication.  russh runs on its own
-# single-threaded tokio runtime on the console thread.
-russh = { version = "0.65.0", default-features = false, features = ["ring"] }
+# single-threaded tokio runtime on the console thread.  Since 0.66 every
+# optional algorithm is a feature: kex-mlkem and cipher-aes-gcm keep the
+# console's offer (mlkem768x25519 + curve25519; chacha20-poly1305, aes256-gcm)
+# and nothing else (no DH/ECDH-NIST kex, no CBC/CTR, no SHA-1).
+russh = { version = "0.66.1", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-gcm"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time", "macros", "io-util"] }
 signal-hook = { version = "0.4", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

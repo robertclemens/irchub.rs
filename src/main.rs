@@ -50,6 +50,11 @@ fn lock_pid_file() -> Option<fs::File> {
         .open(HUB_PID_FILE)
         .ok()?;
     if f.try_lock().is_err() {
+        // Started by the production cron line: stamp the running node's pid
+        // file, its proof that cron fires (cron_tick).
+        if std::env::var_os("IRC_CRON").is_some_and(|v| v == "1") {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
         let mut existing = String::new();
         let _ = f.read_to_string(&mut existing);
         let existing = existing.lines().next().unwrap_or("");
@@ -347,70 +352,193 @@ fn peer_handshake(state: &mut HubState, ci: usize, pi: usize) {
     activity::send_bans(state, ci);
 }
 
+/// peer_dial(): start a non-blocking dial of peer `pi` at `ip` (an IP
+/// literal: the address itself, or one its host name resolved to).  false =
+/// it could not start.
+fn peer_dial(state: &mut HubState, pi: usize, ip: &str, t: i64) -> bool {
+    let (addr, port, uuid) = (
+        state.peers[pi].ip.clone(),
+        state.peers[pi].port,
+        state.peers[pi].uuid.clone(),
+    );
+    let hp = irchub::addr::hostport(&addr, i64::from(port));
+    let Some(peer_addr) = irchub::addr::sockaddr_from_ip(ip, i64::from(port)) else {
+        return false;
+    };
+    // Review 16: non-blocking, finished by finish_dials from the main loop.
+    let sock = match net::start_connect(peer_addr) {
+        Ok(sock) => sock,
+        Err(e) => {
+            if ip != addr {
+                hlog_warning!("[PEER] Failed to connect to {hp} ({ip}): {e}\n");
+            } else {
+                hlog_warning!("[PEER] Failed to connect to {hp}\n");
+            }
+            return false;
+        }
+    };
+    if state.clients.len() >= MAX_CLIENTS {
+        hlog_warning!("[PEER] Client limit reached.\n");
+        return false;
+    }
+    let fd = {
+        use std::os::fd::AsRawFd;
+        sock.as_raw_fd()
+    };
+    // D2: outbound peers immediately exchange bulk anti-entropy sync, so
+    // allocate full-size buffers up front.  The address dialed: rate limits,
+    // logs and ACLs see the IP.
+    let mut c = HubClient::new(sock, fd, ip, MAX_BUFFER);
+    c.typ = ClientType::Hub;
+    // Named as an inbound peer is once it authenticates, so what logs a
+    // link's id names this one too.
+    c.id = trunc_string(
+        if state.peers[pi].friendly_name.is_empty() {
+            "HUB-PEER"
+        } else {
+            &state.peers[pi].friendly_name
+        },
+        64,
+    );
+    c.last_pong_sent = 0;
+    c.dialing = true;
+    c.dial_started = t;
+    c.dial_uuid = uuid;
+    state.clients.push(c);
+    true
+}
+
+/// A dial to the peer with this uuid is in flight.
+fn peer_dialing(state: &HubState, uuid: &str) -> bool {
+    state
+        .clients
+        .iter()
+        .any(|c| c.dialing && c.dial_uuid == uuid)
+}
+
+/// peer_dial_resolved(): dial peer `pi` at the addresses its host name
+/// resolved to: the next one in turn (dial_next), then the rest of the answer
+/// while a connect fails at once (no route for that family).
+fn peer_dial_resolved(state: &mut HubState, pi: usize, t: i64) {
+    let n = state.peers[pi].resolved.len();
+    for _ in 0..n {
+        let idx = state.peers[pi].dial_next as usize % n;
+        state.peers[pi].dial_next = state.peers[pi].dial_next.wrapping_add(1);
+        let ip = state.peers[pi].resolved[idx].clone();
+        let hp = irchub::addr::hostport(&state.peers[pi].ip, i64::from(state.peers[pi].port));
+        hlog_debug!("[PEER] Attempting to connect to {hp} ({ip})...\n");
+        if peer_dial(state, pi, &ip, t) {
+            return;
+        }
+    }
+}
+
+/// hub_resolve_poll() (2.5.6): answers of the resolver thread.  A dial
+/// lookup feeds its peer (the dial goes out at once); a console hub add's is
+/// admin's.
+fn resolve_poll(state: &mut HubState) {
+    use irchub::resolve;
+    let t = now();
+    while let Some(res) = resolve::take() {
+        if irchub::admin::addr_wait_answer(state, &res) {
+            continue;
+        }
+        let Some(pi) = state.peers.iter().position(|p| p.resolve_job == res.id) else {
+            continue; // the peer was deleted meanwhile
+        };
+        state.peers[pi].resolve_job = 0;
+        if state.peers[pi].ip != res.name {
+            continue; // its address changed
+        }
+        let hp = irchub::addr::hostport(&state.peers[pi].ip, i64::from(state.peers[pi].port));
+        if res.err != resolve::OK {
+            state.peers[pi].resolve_err = res.err;
+            state.peers[pi].resolve_err_at = t;
+            let who = state.who('h', &state.peers[pi].uuid);
+            hlog_warning!(
+                "[PEER] Cannot dial {hp} for {who}: {}\n",
+                resolve::err_text(res.err)
+            );
+            continue;
+        }
+        if res.addr != state.peers[pi].resolved {
+            if !state.peers[pi].resolved.is_empty() {
+                hlog_info!(
+                    "[PEER] {} now resolves to {}{}\n",
+                    state.peers[pi].ip,
+                    res.addr[0],
+                    if res.addr.len() > 1 {
+                        " (and more)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            state.peers[pi].resolved = res.addr.clone();
+            state.peers[pi].dial_next = 0;
+        }
+        state.peers[pi].resolved_at = t;
+        state.peers[pi].resolve_err = resolve::OK;
+        let uuid = state.peers[pi].uuid.clone();
+        if state.peers[pi].connected || peer_dialing(state, &uuid) {
+            continue;
+        }
+        peer_dial_resolved(state, pi, t);
+    }
+    irchub::admin::addr_wait_tick(state, t);
+}
+
 /// hub_check_peers(): reconnect to any peer we are not linked to.
 fn check_peers(state: &mut HubState) {
     let t = now();
-    if t - state.timers.last_peer_check < PEER_RECONNECT_INTERVAL {
+    resolve_poll(state);
+    // hub set <hub> address marks its peer dial_now: that one goes out at
+    // once; the round over every peer keeps its interval.
+    let round = t - state.timers.last_peer_check >= PEER_RECONNECT_INTERVAL;
+    if !round && !state.peers.iter().any(|p| p.dial_now) {
         return;
     }
-    state.timers.last_peer_check = t;
+    if round {
+        state.timers.last_peer_check = t;
+    }
 
     for pi in 0..state.peers.len() {
+        if !round && !state.peers[pi].dial_now {
+            continue;
+        }
+        state.peers[pi].dial_now = false;
         let uuid = state.peers[pi].uuid.clone();
-        if state.peers[pi].connected
-            || state
-                .clients
-                .iter()
-                .any(|c| c.dialing && c.dial_uuid == uuid)
-        {
+        if state.peers[pi].connected || peer_dialing(state, &uuid) {
             continue;
         }
         let (ip, port) = (state.peers[pi].ip.clone(), state.peers[pi].port);
         let hp = irchub::addr::hostport(&ip, i64::from(port));
+        // 2.5.6: a host name is looked up again for every attempt, on the
+        // resolver thread (a lookup blocks; this is the event loop); the dial
+        // goes out from resolve_poll when the answer lands.
+        if irchub::addr::addr_is_name(&ip) {
+            if state.peers[pi].resolve_job != 0 {
+                continue; // still being looked up
+            }
+            state.peers[pi].resolve_job = irchub::resolve::start(&ip);
+            if state.peers[pi].resolve_job == 0 {
+                hlog_warning!(
+                    "[PEER] Cannot look up {hp} for {}: resolver busy\n",
+                    state.who('h', &uuid)
+                );
+            }
+            continue;
+        }
         hlog_debug!("[PEER] Attempting to connect to {hp}...\n");
-        // 2.5.5 H4: the peer address is an IPv4 or IPv6 literal.  A DNS name
-        // is refused, never resolved: a lookup blocks, and this runs on the
-        // event loop.
-        let Some(peer_addr) = irchub::addr::sockaddr_from_ip(&ip, i64::from(port)) else {
+        if irchub::addr::ip_parse(&ip).is_none() {
             hlog_warning!(
-                "[PEER] Bad address {ip} for peer {}: not an IPv4 or IPv6 address (host names \
-                 are not resolved)\n",
+                "[PEER] Bad address {ip} for peer {}: not an IPv4 or IPv6 address or a host \
+                 name\n",
                 state.who('h', &uuid)
             );
             continue;
-        };
-        // Review 16: non-blocking, finished by finish_dials from the main loop.
-        let Ok(sock) = net::start_connect(peer_addr) else {
-            hlog_warning!("[PEER] Failed to connect to {hp}\n");
-            continue;
-        };
-        if state.clients.len() >= MAX_CLIENTS {
-            hlog_warning!("[PEER] Client limit reached.\n");
-            continue;
         }
-        let fd = {
-            use std::os::fd::AsRawFd;
-            sock.as_raw_fd()
-        };
-        // D2: outbound peers immediately exchange bulk anti-entropy sync, so
-        // allocate full-size buffers up front.
-        let mut c = HubClient::new(sock, fd, &ip, MAX_BUFFER);
-        c.typ = ClientType::Hub;
-        // Named as an inbound peer is once it authenticates, so what logs a
-        // link's id names this one too.
-        c.id = trunc_string(
-            if state.peers[pi].friendly_name.is_empty() {
-                "HUB-PEER"
-            } else {
-                &state.peers[pi].friendly_name
-            },
-            64,
-        );
-        c.last_pong_sent = 0;
-        c.dialing = true;
-        c.dial_started = t;
-        c.dial_uuid = uuid;
-        state.clients.push(c);
+        peer_dial(state, pi, &ip, t);
     }
 }
 
@@ -453,10 +581,16 @@ fn finish_dials(state: &mut HubState, ready: &[(i32, bool, bool)]) {
         };
         if let Err(e) = res {
             let hp = irchub::addr::hostport(&state.peers[pi].ip, i64::from(state.peers[pi].port));
-            if is_ready {
-                hlog_warning!("[PEER] Failed to connect to {hp}: {e}\n");
+            // the address dialed, when the peer's is a host name
+            let via = if state.clients[i].ip != state.peers[pi].ip {
+                format!(" ({})", state.clients[i].ip)
             } else {
-                hlog_warning!("[PEER] Failed to connect to {hp} (timed out)\n");
+                String::new()
+            };
+            if is_ready {
+                hlog_warning!("[PEER] Failed to connect to {hp}{via}: {e}\n");
+            } else {
+                hlog_warning!("[PEER] Failed to connect to {hp}{via} (timed out)\n");
             }
             auth::disconnect_client(state, i);
             continue;
@@ -847,10 +981,21 @@ fn setup_join_network(state: &mut HubState) -> bool {
         if cli::eof() {
             return false;
         }
-        if let Some((_, c)) = irchub::addr::ip_canon(&v) {
-            break c;
+        match irchub::addr::addr_canon(&v) {
+            None => cli::err("an IPv4 or IPv6 address, or a host name"),
+            Some((irchub::addr::AddrKind::Ip(_), c)) => break c,
+            Some((irchub::addr::AddrKind::Name, c)) => {
+                // 2.5.6: a host name is looked up now (blocking: the hub is
+                // not running yet); one that does not resolve is asked again
+                let r = irchub::resolve::now(&c);
+                if r.err == irchub::resolve::OK {
+                    cli::note(&format!("{c} resolves to {}", r.addr.join(", ")));
+                    state.addr_ok = Some(r);
+                    break c;
+                }
+                cli::err(&format!("{c}: {}", irchub::resolve::err_text(r.err)));
+            }
         }
-        cli::err("an IPv4 or IPv6 address (no host names: the hub never resolves them)");
     };
     let port = loop {
         let v = cli::ask("port", 16);
@@ -910,7 +1055,9 @@ fn setup_join_network(state: &mut HubState) -> bool {
             "the 88-character public key (the \"public key\" line)"
         });
     };
-    if let Err(e) = irchub::admin::peer_add(state, &canon, port, &uuid, &name, &key) {
+    let added = irchub::admin::peer_add(state, &canon, port, &uuid, &name, &key);
+    state.addr_ok = None;
+    if let Err(e) = added {
         cli::err(&e.msg);
         return false;
     }
@@ -924,6 +1071,12 @@ fn setup_join_network(state: &mut HubState) -> bool {
 }
 
 fn run_setup(state: &mut HubState) -> i32 {
+    // as ircbot -setup: never write over a config, this hub's or a file
+    // copied or renamed into its place, without reading it first
+    if std::path::Path::new(HUB_CONFIG_FILE).exists() {
+        eprintln!("Error: Config file '{HUB_CONFIG_FILE}' already exists.");
+        return 1;
+    }
     cli::header("irchub", HUB_VERSION, "setup");
     cli::note(&format!(
         "No {HUB_CONFIG_FILE} here yet: these steps write one, encrypted with a config password."
@@ -1816,6 +1969,11 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
         auth::disconnect_client(&mut state, last);
     }
     irchub::console::stop(&mut state);
+    // 2.5.6: the ACL hits are only ever written here or with a config write
+    // made for something else: a hit never writes the file by itself.
+    if state.acl_hits_dirty {
+        state.config_dirty = true;
+    }
     if state.config_dirty {
         config::write(&mut state);
         state.config_dirty = false;
@@ -1873,7 +2031,12 @@ fn selftest() -> i32 {
     state.config_pass.wipe();
     state.config_key_forget();
     if !ok {
-        return fail("the config did not load (see the log)");
+        let why = config::refusal();
+        return fail(if why.is_empty() {
+            "the config did not load (see the log)"
+        } else {
+            &why
+        });
     }
     println!(
         "selftest: OK irchub {HUB_VERSION} {}",
@@ -1903,7 +2066,12 @@ fn identity(password: Zeroizing<String>) -> i32 {
     state.hub_ed25519_priv.wipe();
     state.hub_x25519_priv.wipe();
     if !ok {
-        eprintln!("Cannot load {HUB_CONFIG_FILE} (wrong password?).");
+        let why = config::refusal();
+        if why.is_empty() {
+            eprintln!("Cannot load {HUB_CONFIG_FILE} (wrong password?).");
+        } else {
+            eprintln!("Cannot load {why}");
+        }
         return 1;
     }
     let Some(pub64) = pub64.filter(|_| !state.hub_uuid.is_empty()) else {

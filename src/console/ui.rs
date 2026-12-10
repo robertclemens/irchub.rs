@@ -796,6 +796,7 @@ use Confirm as Cf;
 const CMDS: &[CmdDef] = &[
     cmd!("help", None, 0, B::Local, 0, 4, Cf::None, Pre::None, "", "help [group [command [topic ...]]]", "the command groups, one group's commands, one command in full, or one of its topics (? does the same)", None),
     cmd!("quit", None, 0, B::Local, 0, 0, Cf::None, Pre::None, "", "quit", "close this console", None),
+    cmd!("exit", None, 0, B::Local, 0, 0, Cf::None, Pre::None, "", "exit", "the same as quit: close this console", None),
     cmd!("bot", Some("list"), CMD_ADMIN_LIST_FULL, B::None, 0, 0, Cf::None, Pre::None, "", "bot list", "every registered bot: state, hub, version, last seen", None),
     cmd!("bot", Some("show"), CMD_ADMIN_LIST_FULL, B::Arg, 1, 0, Cf::None, Pre::None, "", "bot show <uuid|nick>", "one bot in detail", None),
     cmd!("bot", Some("summary"), CMD_ADMIN_LIST_SUMMARY, B::None, 0, 0, Cf::None, Pre::None, "", "bot summary", "every bot's nick and uuid", None),
@@ -807,11 +808,11 @@ const CMDS: &[CmdDef] = &[
     cmd!("bot", Some("resync"), CMD_ADMIN_BOT_RESYNC, B::Arg, 1, 0, Cf::None, Pre::None, "", "bot resync <uuid|nick|all>", "send a bot (or every bot) its whole config again, from whichever hub it is on", None),
     cmd!("bot", Some("tree"), CMD_CONSOLE, B::Fixed, 0, 0, Cf::None, Pre::None, "get|tree", "bot tree", "every hub and bot as a tree", None),
     cmd!("bot", Some("set"), CMD_ADMIN_NET_SET, B::NetSet, 0, 3, Cf::None, Pre::None, "", "bot set [flood <cmd|msg|ctcp> <N:S|off|default> | ignoretime <min|default> | sendq <B:I|default> | cron <global|nick|uuid> <on|off>]", "show the bot settings, or change one (every bot gets it; cron: every bot, or one until the next global)", None),
-    cmd!("hub", Some("show"), CMD_ADMIN_GET_PUBKEY, B::HubShow, 0, 1, Cf::None, Pre::None, "", "hub show [#|uuid|name]", "this hub (identity, key, listener, counts), or one linked hub in detail", None),
+    cmd!("hub", Some("show"), CMD_ADMIN_GET_PUBKEY, B::HubShow, 0, 1, Cf::None, Pre::None, "", "hub show [#|uuid|name]", "this hub (identity, key, listener, counts), alone or by its own uuid / name, or one linked hub in detail", None),
     cmd!("hub", Some("list"), CMD_ADMIN_LIST_PEERS, B::None, 0, 0, Cf::None, Pre::None, "", "hub list", "the other hubs, the mesh links and their health", None),
-    cmd!("hub", Some("add"), CMD_ADMIN_ADD_PEER, B::PeerAdd, 5, 0, Cf::None, Pre::None, "", "hub add <ip> <port> <uuid> <name|-> <key>", "link another hub", Some("uuid and key: hub show or ./irchub -id on that hub")),
+    cmd!("hub", Some("add"), CMD_ADMIN_ADD_PEER, B::PeerAdd, 5, 0, Cf::None, Pre::None, "", "hub add <ip|host> <port> <uuid> <name|-> <key>", "link another hub", Some("uuid and key: hub show or ./irchub -id on that hub")),
     cmd!("hub", Some("del"), CMD_ADMIN_DEL_PEER, B::Arg, 1, 0, Cf::Yn, Pre::PeerDel, "", "hub del <uuid|name>", "unlink a hub from this hub only (shows which hubs and bots still list it; asks y/N)", None),
-    cmd!("hub", Some("set"), 0, B::HubSet, 0, 3, Cf::None, Pre::None, "", "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, bindip6, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; cron: every hub, or one until the next global", None),
+    cmd!("hub", Some("set"), 0, B::HubSet, 0, 4, Cf::None, Pre::None, "", "hub set <setting> <value> | hub set ssh|conn [<name> <value|default>] | hub set <#|uuid|name> key <key> | hub set <#|uuid|name> address <ip|host> [<port>] | hub set cron <global|#|uuid|name> <on|off>", "name, bindip, bindip6, port, pubkey or autopurge; ssh and conn: this hub's connection limits (alone: the table); <hub> key: replace a linked hub's key; <hub> address: a linked hub that moved; cron: every hub, or one until the next global", None),
     cmd!("hub", Some("sync"), CMD_ADMIN_SYNC_MESH, B::None, 0, 0, Cf::None, Pre::None, "", "hub sync", "send a full sync to every linked hub", None),
     cmd!("hub", Some("stats"), CMD_ADMIN_STATS, B::None, 0, 0, Cf::None, Pre::None, "", "hub stats", "traffic, connections and maintenance timers", None),
     cmd!("hub", Some("rekey"), CMD_ADMIN_REGEN_KEYS, B::None, 0, 0, Cf::Type, Pre::None, "", "hub rekey", "new hub keypair; every other hub and bot must re-learn it", None),
@@ -854,7 +855,7 @@ const CMDS: &[CmdDef] = &[
     cmd!("server", Some("rebalance"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server rebalance [force|stop]", "how many bots are off their assigned server; force moves them there in waves", None),
     cmd!("server", Some("network"), CMD_ADMIN_POOL, B::Pool, 0, 4, Cf::None, Pre::None, "", "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", None),
     cmd!("network", Some("show"), CMD_ADMIN_NETWORK, B::Fixed, 0, 0, Cf::None, Pre::None, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", None),
-    cmd!("network", Some("join"), CMD_ADMIN_NETWORK, B::NetJoin, 6, 0, Cf::Yn, Pre::NetJoin, "", "network join <netid> <ip> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", Some("netid: network show on a hub of it; the rest as hub add")),
+    cmd!("network", Some("join"), CMD_ADMIN_NETWORK, B::NetJoin, 6, 0, Cf::Yn, Pre::NetJoin, "", "network join <netid> <ip|host> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", Some("netid: network show on a hub of it; the rest as hub add")),
     cmd!("ban", Some("list"), CMD_ADMIN_BAN, B::Ban, 0, 1, Cf::None, Pre::None, "", "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", None),
     cmd!("ban", Some("add"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "list a ban; one opped bot sets it on the channel now (never on a bot or user)", None),
     cmd!("ban", Some("del"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban del <#chan|*> <mask>", "remove a listed ban", None),
@@ -1016,6 +1017,7 @@ const CMD_HELP: &[CmdHelp] = &[
            ?\ttyped in place of help it does the same; Tab completes every level"),
      "help\nhelp bot\nhelp bot set\nhelp bot set cron\nhelp hub set ssh preauth\n? upgrade start"),
     ("quit", None, None, "quit"),
+    ("exit", None, Some("(alias)\tthe same command as quit"), "exit"),
     ("bot", Some("list"), None, "bot list"),
     ("bot", Some("show"), Some("uuid|nick\tthe bot's uuid or its current nick (Tab completes both)"),
      concat!("bot show alpha\nbot show ", ex_uuid!())),
@@ -1062,12 +1064,14 @@ const CMD_HELP: &[CmdHelp] = &[
            cron can be set per bot"),
      "bot set\nbot set flood cmd 10:30\nbot set flood msg off\nbot set ignoretime 20\nbot set sendq 5:250\nbot set sendq default\n\
       bot set cron global on\nbot set cron alpha off"),
-    ("hub", Some("show"), Some("#|uuid|name\talone: this hub; else a linked hub by the number hub list \
-                                shows, its uuid, or its name"),
+    ("hub", Some("show"), Some("#|uuid|name\talone or this hub's own uuid / name: this hub; else a linked \
+                                hub by the number hub list shows, its uuid, or its name"),
      "hub show\nhub show 1\nhub show east"),
     ("hub", Some("list"), None, "hub list"),
     ("hub", Some("add"),
-     Some("ip\tthe other hub's address (no ':', so an IPv4 address or a host name)\n\
+     Some("ip|host\tthe other hub's address: an IPv4 or IPv6 address, or a host name.  A host name \
+           is looked up before the hub is added (a name that does not resolve is refused) and again \
+           for every connection attempt; hub show <hub> shows what it resolved to\n\
            port\tits listening port, 1-65535\n\
            uuid\tits uuid.  Where to get it: hub show in that hub's console, or ./irchub -id in \
            that hub's directory on its host (it asks for the config password unless .irchub.pass \
@@ -1076,7 +1080,8 @@ const CMD_HELP: &[CmdHelp] = &[
            key\tits 88-character public key, from the same hub show or ./irchub -id.  Its \
            hub_public.b64 is only -setup's copy and goes stale after a hub rekey there"),
      concat!("hub add 203.0.113.7 6697 ", ex_uuid!(), " east ", ex_key!(), "\n",
-             "hub add 203.0.113.7 6697 ", ex_uuid!(), " - ", ex_key!())),
+             "hub add 203.0.113.7 6697 ", ex_uuid!(), " - ", ex_key!(), "\n",
+             "hub add east.example.org 6697 ", ex_uuid!(), " east ", ex_key!())),
     ("hub", Some("del"), Some("uuid|name\tthe hub's uuid or name, as hub list shows it. It is unlinked on this \
                                 hub only: first you see which other hubs link to it and which bots list it, with what \
                                 to run on each (hub del there, -hub on the bot)"),
@@ -1257,7 +1262,7 @@ const CMD_HELP: &[CmdHelp] = &[
     ("network", Some("show"), None, "network show"),
     ("network", Some("join"),
      Some("netid\tthe network's id: network show on a hub of it\n\
-           ip port uuid name key\tone hub of that network, as hub add takes it"),
+           ip|host port uuid name key\tone hub of that network, as hub add takes it"),
      "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"),
     ("server", Some("add"),
      Some("host[:port]\tthe server; no port = 6667; 6697 is TLS\n\
@@ -1360,7 +1365,7 @@ const ARG_COMP: &[ArgComp] = &[
         Ck::Words("flood ignoretime sendq cron"),
     ),
     ("bot", Some("set"), None, Ck::NetSet),
-    ("hub", Some("show"), Some(0), Ck::HubName),
+    ("hub", Some("show"), Some(0), Ck::HubSelf),
     ("hub", Some("del"), Some(0), Ck::HubName),
     ("hub", Some("set"), None, Ck::HubSet),
     ("hub", Some("purge"), Some(0), Ck::Words("now")),
@@ -1457,7 +1462,8 @@ fn netset_words(p1: &[u8], p2: &[u8]) -> &'static str {
     }
 }
 
-/// hub set <setting> | ssh <name> <value> | conn <name> <value> | <hub> key <key>
+/// hub set <setting> | ssh <name> <value> | conn <name> <value> | <hub> key <key> |
+/// <hub> address <ip|host> [<port>]
 fn hubset_words(pos: usize, p1: &[u8], p2: &[u8]) -> &'static str {
     if pos == 0 {
         "name bindip bindip6 port pubkey autopurge ssh conn cron"
@@ -1474,8 +1480,8 @@ fn hubset_words(pos: usize, p1: &[u8], p2: &[u8]) -> &'static str {
             .iter()
             .any(|w| eq_ic(p1, w))
     {
-        // hub set <#|uuid|name> key <key>
-        "key"
+        // hub set <#|uuid|name> key <key> | address <ip|host> [<port>]
+        "key address"
     } else if pos == 2 && (eq_ic(p2, "ssh") || eq_ic(p2, "conn")) {
         "default"
     } else {
@@ -2757,7 +2763,7 @@ fn flag_cmds(f: u8) -> String {
 
 /// (path, brief, usage, text, examples): generated from irchub hub_console_ui.c TOPICS
 #[rustfmt::skip]
-const TOPICS: &[(&str, &str, &str, &str, &str); 61] = &[
+const TOPICS: &[(&str, &str, &str, &str, &str); 62] = &[
     ("bot set flood", "how many commands, messages or CTCPs a bot takes before it acts", "bot set flood <cmd|msg|ctcp> <N:S|off|default>", "N:S = more than N in S seconds trips it (N 1-1000, S 1-3600); off = no limit; default = back to the built-in.\ncmd counts per user: extras are dropped, 3x the rate ignores the user.  msg and ctcp count per host: the host is ignored for ignoretime.  Every bot on every hub gets the same values.", "bot set flood cmd 10:30\nbot set flood msg off\nbot set flood ctcp default"),
     ("bot set ignoretime", "how long a flooding host or user stays ignored", "bot set ignoretime <min|default>", "Minutes, 1-1440; default = back to the built-in 10 min.  Every bot gets the same value.", "bot set ignoretime 20\nbot set ignoretime default"),
     ("bot set sendq", "how fast a bot talks to its IRC server", "bot set sendq <B:I|default>", "B lines (1-100) at once, then one every I ms (0-10000, 0 = no delay); default = back to the built-in 10:100.  Every bot gets the same value.", "bot set sendq 5:250\nbot set sendq default"),
@@ -2772,6 +2778,7 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 61] = &[
     ("hub set ssh", "this hub's SSH console limits", "hub set ssh [<name> <value|default>]", "Alone it shows every limit, its value and its built-in.  A change applies to the next connection.  N:S is N per S seconds.", "hub set ssh\nhub set ssh preauth 16\nhub set ssh authfail 3:3600"),
     ("hub set conn", "this hub's connection limits (bots, hubs and SSH)", "hub set conn [<name> <value|default>]", "Alone it shows every limit, its value and its built-in.  A change applies to the next connection.  N:S is N per S seconds; B is seconds blocked.", "hub set conn\nhub set conn perip 8\nhub set conn churn 30:10:30"),
     ("hub set key", "replace a linked hub's public key", "hub set <#|uuid|name> key <key>", "The hub by its number in hub list, its uuid or its name (Tab completes names and uuids), then its new 88-character public key: hub show or ./irchub -id on that hub.", "hub set east key O7Eu2jwpjbXeJVl/VNkk8uF+eKJq2JU+2CGO5oLwu76QIeLzAJ0VLJEb8fJexoOpAnFBZnZ6+9jlvQ+wEk7Lig=="),
+    ("hub set address", "a linked hub's new address (it moved)", "hub set <#|uuid|name> address <ip|host> [<port>]", "The hub by its number in hub list, its uuid or its name (Tab completes names and uuids), then its new address: an IPv4 or IPv6 address, or a host name, as hub add takes it; no port keeps the one it has.  A host name is looked up first (a name that does not resolve is refused) and again for every connection attempt.  A link this hub dialled is dropped and the new address dialled at once; a link the other hub dialled in stays up.  Its uuid, name and key stay.  On this hub only: every hub that dials it needs the same.", "hub set east address east.example.org\nhub set east address 203.0.113.7 6697\nhub set 2 address 2001:db8::7"),
     ("hub set cron", "the keepalive crontab line on each hub's host (default off)", "hub set cron <global|#|uuid|name> <on|off>", "The keepalive crontab line on each hub's host: every 5 minutes it starts the hub if it is not running (the line ends # irchub:production:<dir>:).\non adds the line, off removes only that tagged line; no other crontab line is ever changed.  A hand-written line that runs the same binary path is left alone and shows as manual.  The hub needs .irchub.pass in its directory to start unattended.\nA hub looks at its line once an hour, and at once when its setting changes.  The CRON column of hub list shows what it found: yes, silent (cron has not run the line for 15 min), manual, no, busy (another node held the crontab lock; it tries again in 10-30 s) or failed (hub show has why).\nglobal = every hub; a hub list number, uuid or name (this hub's too) = that hub only, until the next global (Tab completes names and uuids).", "hub set cron global on\nhub set cron east off\nhub set cron global off"),
     ("hub purge now", "every tombstone, whatever its age", "hub purge now", "Asks y/N.  Deleted bots stay on bot revoked.", "hub purge now"),
     ("log set file", "the log file's level", "log set file <level>", "none error warning info debug, or 0-4: that level and worse are written.", "log set file info"),
@@ -3222,7 +3229,7 @@ fn peer_add_payload(a: [&[u8]; 5]) -> Result<Vec<u8>, &'static str> {
         ip = &ip[1..ip.len() - 1];
     }
     if ip.contains(&b'[') || ip.contains(&b']') {
-        return Err("the address is an IPv4 or IPv6 address");
+        return Err("the address is an IPv4 or IPv6 address or a host name");
     }
     if a[1..].iter().any(|x| x.contains(&b':')) {
         return Err("':' is not allowed in an argument here");
@@ -3734,7 +3741,14 @@ fn build_payload(
                 b.payload = o;
                 return Ok(b);
             }
-            if na == 3 && eq_ic(a(1), "key") {
+            if (na == 3 || na == 4) && (eq_ic(a(1), "address") || eq_ic(a(1), "addr")) {
+                // hub set <#|uuid|name> address <ip|host> [<port>]: a linked hub that moved
+                if (0..na).any(|i| a(i).contains(&b'|')) {
+                    return bad("'|' is not allowed in an argument here", hint);
+                }
+                b.op = CMD_ADMIN_SET_PEER_ADDR;
+                fmtb(&[a(0), b"|", a(2), b"|", if na == 4 { a(3) } else { b"" }])
+            } else if na == 3 && eq_ic(a(1), "key") {
                 // hub set <#|uuid|name> key <key>: a linked hub's key
                 if a(0).contains(&b':') || a(2).contains(&b':') {
                     return bad("':' is not allowed in an argument here", hint);
@@ -3743,7 +3757,14 @@ fn build_payload(
                 fmtb(&[a(0), b":", a(2)])
             } else {
                 if na > 2 {
-                    return bad("hub set takes a setting and one value", hint);
+                    return bad(
+                        if na == 4 {
+                            "usage: hub set <#|uuid|name> address <ip|host> [<port>]"
+                        } else {
+                            "hub set takes a setting and one value"
+                        },
+                        hint,
+                    );
                 }
                 const HS: [(&str, u8); 6] = [
                     ("name", CMD_ADMIN_SET_HUB_NAME),
@@ -3758,7 +3779,7 @@ fn build_payload(
                     return Err((
                         c_cut(&m, 96).to_vec(),
                         Some(
-                            "name, bindip, bindip6, port, pubkey, autopurge, ssh, conn, or <hub> key <key>",
+                            "name, bindip, bindip6, port, pubkey, autopurge, ssh, conn, <hub> key <key>, or <hub> address <ip|host> [<port>]",
                         ),
                     ));
                 };
@@ -4079,7 +4100,7 @@ impl Ui {
                     dot,
                     b" ? does the same ",
                     dot,
-                    b" quit",
+                    b" quit (or exit)",
                 ]);
                 fmt::flines_add(&mut f, RL_NORMAL, &l);
                 if !self.line_mode {
@@ -4242,7 +4263,8 @@ impl Ui {
                     self.show_help(a1, one);
                 }
             }
-            ("quit", _) => {
+            // exit = quit
+            ("quit" | "exit", _) => {
                 if !self.raw {
                     let s = ((self.now_ms - self.start_ms) / 1000).max(0);
                     let d = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);

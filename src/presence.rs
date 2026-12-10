@@ -360,13 +360,17 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
             continue;
         }
         let mut body = String::new();
+        // a host name is cut to the 63 bytes an older hub's field holds
         p2_body_add(
             &mut body,
-            if peer.friendly_name.is_empty() {
-                &peer.ip
-            } else {
-                &peer.friendly_name
-            },
+            &crate::cstr::trunc_string(
+                if peer.friendly_name.is_empty() {
+                    &peer.ip
+                } else {
+                    &peer.friendly_name
+                },
+                64,
+            ),
         );
         p2_body_add(
             &mut body,

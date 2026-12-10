@@ -45,6 +45,22 @@ pub const BOT_PROTO_USER_FLAGS: i32 = 3;
 /// request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
 /// detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5.
 pub const MESH_MIN_VERSION: &str = "2.5.5";
+/// Config version line (docs/plans/2026-12-06_config_version_plan.md): every
+/// .irchub.cnf starts "cv|<product>|<writer>|<min_reader>" and config::load checks it
+/// before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
+/// reads: the newest MIN_FROM floor below HUB_VERSION, raised with every legacy
+/// removal.  CFG_MIN_READER goes into every config this build writes and never
+/// exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
+/// CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
+/// without one predates it and is refused once the floor reaches it (hub.h).
+pub const CFG_READ_FLOOR: &str = "2.5.5";
+pub const CFG_MIN_READER: &str = "2.5.5";
+pub const CFG_VERSION_LINE_SINCE: &str = "2.5.6";
+pub const CFG_VERSION_MAX: usize = 15; // "NNNNN.NNNNN.NNN"
+/// The line's first field: a config of the other program (renamed or copied)
+/// is refused before anything in it is read or written.
+pub const CFG_PRODUCT: &str = "irchub";
+pub const CFG_PRODUCT_MAX: usize = 6;
 pub const KEY_FP_LEN: usize = 19; // "ab12:cd34:ef56:7890"
 pub const HUB_PID_FILE: &str = ".irchub.pid";
 pub const HUB_PASS_FILE: &str = ".irchub.pass";
@@ -171,6 +187,11 @@ pub const HUB_UPGRADE_MARKER_FILE: &str = ".irchub.upgrade";
 /// Retained previous binary/config, kept (not deleted) after an upgrade so
 /// CMD_UPGRADE_ABORT can put this hub back.
 pub const HUB_UPGRADE_PREV_SUFFIX: &str = ".prev";
+/// How long an upgrade's leftovers stay (<exe>.prev, .irchub.cnf.prev — what
+/// upgrade abort and the failback restore — and any .upgrade.stage.old.*): from
+/// the newest of them, then update::tidy_tick removes them once no upgrade is
+/// running here.  Shown in hub stats as the "tidy" timer (hub.h).
+pub const HUB_UPGRADE_TIDY_SECS: i64 = 7 * 86400;
 /// The generated installer, written 0700 and exec'd once the old process has
 /// let go of its pid lock.
 pub const HUB_UPGRADE_SCRIPT: &str = "hub_upgrade.sh";
@@ -567,6 +588,10 @@ pub const CMD_NET_HELD: u8 = 0xA2;
 /// presence 'b' item's 10th field): maxperhost counts bots of one source as
 /// one host (server order plan §12).
 pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
+/// CMD_ADMIN_SET_PEER_ADDR "<#|uuid|name>|<ip|host>|<port|>" (console -> its
+/// own hub, 2.5.6): a linked hub's address; an empty port keeps the current
+/// one.  Answered with peer.set setting=address.
+pub const CMD_ADMIN_SET_PEER_ADDR: u8 = 0xA5;
 /// console: "show" -- this hub's network id, state, known hubs, held bots;
 /// "join|<hex>|<hub add payload>" -- an empty hub (no peers, no bots, no
 /// revoked bots) drops its synced store and joins that network (§6).
@@ -584,6 +609,12 @@ pub const KNOWN_HUB_RESTAMP: i64 = 6 * 3600;
 pub const BOT_MOVE_WAIT: i64 = 15;
 /// remote moves in flight on one hub.
 pub const BOT_MOVE_SLOTS: usize = 8;
+/// console hub adds waiting on a lookup (2.5.6).
+pub const ADDR_WAIT_SLOTS: usize = 4;
+/// their payload, "join|" + netid + hub add.
+pub const ADDR_WAIT_PAYLOAD: usize = 768;
+/// longest a console waits for one lookup.
+pub const ADDR_WAIT_SECS: i64 = 30;
 /// reply text carried back.
 pub const BOT_MOVE_ANS_MAX: usize = 2048;
 /// Bots moved at once (and <= a quarter of those up).
@@ -1134,6 +1165,7 @@ pub const HUB_CONFIG_FIXED_MAX: usize = 8192
     + REVOKE_RECORDS_MAX
     + MAX_BANS_TOTAL * BU_LINE_MAX
     + 2 * MAX_IP_ACL_ENTRIES * IP_ACL_LINE_MAX
+    + 2 * MAX_IP_ACL_ENTRIES * IP_ACL_HIT_LINE_MAX
     + MAX_PEERS * 512;
 pub const HUB_CONFIG_PER_BOT_MAX: usize = MAX_BOT_ENTRIES * 1100;
 
@@ -1230,14 +1262,25 @@ pub const MAX_IP_ACL_ENTRIES: usize = 64;
 pub const IP_ACL_PATTERN_MAX: usize = 44; // canonical: 39-char IPv6 + "/128" + NUL
 pub const IP_ACL_INPUT_MAX: usize = 50; // typed / loaded: 45-char IPv6 text + "/128" + NUL
 pub const IP_ACL_LINE_MAX: usize = 72; // xc|<pattern>|<20-char ts>\n + NUL (C IP_ACK_LINE_MAX)
+/// ah|xc|<pattern>|<20-char ts>|<20-digit hits>\n + NUL (C IP_ACL_HIT_LINE_MAX, 2.5.6)
+pub const IP_ACL_HIT_LINE_MAX: usize = 96;
 
 // ---- IP literals and host:port text (hub_addr.h, 2.5.5 H4) ------------------
 /// Longest canonical IP text + NUL ("ffff:...:ffff" is 39; INET6_ADDRSTRLEN).
 pub const HUB_IP_TEXT_MAX: usize = 46;
 /// Longest IP literal text taken as input (bound before any parse).
 pub const HUB_IP_INPUT_MAX: usize = 64;
-/// "[" + 63-byte host + "]:" + 5 port digits + NUL: any ip[64] field fits.
-pub const HUB_HOSTPORT_MAX: usize = 72;
+/// A peer address (hub add, -setup, the config's peer| line): an IP literal
+/// or a host name of at most 253 bytes, + NUL (2.5.6).
+pub const HUB_ADDR_MAX: usize = 254;
+/// "[" + the longest address + "]:" + 5 port digits + NUL.
+pub const HUB_HOSTPORT_MAX: usize = HUB_ADDR_MAX + 8;
+
+// ---- peer host-name lookups (hub_resolve.h, 2.5.6) ---------------------------
+/// Addresses kept from one lookup, in the resolver's order.
+pub const HUB_RESOLVE_MAX: usize = 4;
+/// Lookups queued or running at once.
+pub const HUB_RESOLVE_JOBS: usize = 16;
 
 pub const CONFIG_WRITE_DEBOUNCE_S: i64 = 5;
 
