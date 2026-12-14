@@ -15,6 +15,7 @@ use crate::presence::{bot_nick_from_config, roster_clean};
 use crate::reply::Reply;
 use crate::state::{
     ChanElect, ChanElectBot, ChanElectHub, ChanElectPhase, ChanElectTarget, ClientType, HubState,
+    Lane, QueuedMsg,
 };
 use crate::{client, crypto, queue};
 
@@ -128,6 +129,23 @@ fn bot(state: &HubState, uuid: &str) -> Option<usize> {
 fn send_peer(state: &mut HubState, fd: i32, serial: u64, cmd: u8, payload: &str) -> bool {
     match peer(state, fd, serial) {
         Some(pi) => queue::send_urgent(&mut state.clients[pi], cmd, payload),
+        None => false,
+    }
+}
+
+/// ELECT_DO for an election of `kind` to the peer on `fd`.  A `mode` job reads
+/// the C| modes and c| key the console stored just before the election
+/// started, and those travel as CMD_PEER_BCAST on the DELTA lane: the DO goes
+/// on the same lane so it stays behind them on every link (URGENT jumped them,
+/// and the bot set the previous key -- nightly ring 2026-12-12).  Every other
+/// kind stays URGENT.
+fn send_do(state: &mut HubState, fd: i32, serial: u64, kind: &str, payload: &str) -> bool {
+    if kind != "mode" {
+        return send_peer(state, fd, serial, CMD_CHAN_ELECT_DO, payload);
+    }
+    match peer(state, fd, serial) {
+        Some(pi) => QueuedMsg::new(CMD_CHAN_ELECT_DO, Lane::Delta, payload.as_bytes())
+            .is_some_and(|m| queue::enqueue(&mut state.clients[pi], m)),
         None => false,
     }
 }
@@ -1251,7 +1269,8 @@ fn try_hub(state: &mut HubState, ei: usize) {
             buf.push_str(&list.join(","));
         }
         let buf = trunc_string(&buf, 160 + CHAN_ELECT_BATCH_MAX * 65);
-        if !send_peer(state, fd, serial, CMD_CHAN_ELECT_DO, &buf) {
+        let kind = state.chan_elections[ei].kind.clone();
+        if !send_do(state, fd, serial, &kind, &buf) {
             continue; // that hub's link went away: the next one
         }
         let e = &mut state.chan_elections[ei];
@@ -1770,7 +1789,8 @@ pub fn process_elect_do(state: &mut HubState, ci: usize, payload: &str) {
     if hub != state.hub_uuid {
         if let Some(h) = e.hubs.iter().find(|h| h.uuid == hub) {
             let (hfd, hserial) = (h.fd, h.serial);
-            send_peer(state, hfd, hserial, CMD_CHAN_ELECT_DO, payload);
+            let kind = e.kind.clone();
+            send_do(state, hfd, hserial, &kind, payload);
         }
         return;
     }

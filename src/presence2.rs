@@ -90,7 +90,7 @@ pub const P2_JUMP_TRUST_MS: i64 = P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000;
 // ---- Presence v2 detail (G1, 2.5.5) -- C hub.h: one item per entity of
 // each origin (h hub, l peer link, b bot, i its IRC link, j its channels),
 // counted in a per-origin iseq; only on links whose peer's own S said caps d.
-pub const P2_CAPS_SELF: &str = "d";
+pub const P2_CAPS_SELF: &str = "d,g"; // d: detail (G1); g: global ACL (2.5.7)
 /// b has 9; room for later fields.
 pub const P2_BODY_FIELDS_MAX: usize = 12;
 /// The longest: a j body.
@@ -507,7 +507,36 @@ fn pull(state: &mut HubState, ri: usize, ci: usize) {
 // ---------- detail (G1): items ----------
 
 fn caps_has_d(caps: &str) -> bool {
-    caps.split(',').any(|t| t == "d")
+    caps_has(caps, "d")
+}
+
+/// A presence caps list ("d,g") holds the one-letter capability `cap`.
+pub fn caps_has(caps: &str, cap: &str) -> bool {
+    caps.split(',').any(|t| t == cap)
+}
+
+/// 2.5.7: the hubs whose presence record lacks capability `cap` (g = global
+/// ACL), names comma-separated, at most `outcap - 1` bytes (C
+/// `hub_p2_hubs_without`, 256-byte buffer).  Their count and the text.
+pub fn hubs_without(state: &HubState, cap: &str, outcap: usize) -> (usize, String) {
+    let mut out = String::new();
+    let mut n = 0;
+    let Some(p) = state.p2.as_ref() else {
+        return (0, out);
+    };
+    for r in p.recs.iter().filter(|r| !caps_has(&r.caps, cap)) {
+        let nm = crate::presence::mesh_hub_find(state, &r.origin)
+            .map(|i| state.mesh_hubs[i].name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&r.origin);
+        let piece = format!("{}{nm}", if n > 0 { ", " } else { "" });
+        if out.len() + 1 < outcap {
+            let room = outcap - 1 - out.len();
+            out.push_str(&crate::cstr::trunc_string(&piece, room + 1));
+        }
+        n += 1;
+    }
+    (n, out)
 }
 
 /// One body field: 1..P2_BODY_MAX bytes, no control byte (the N part splits
@@ -1271,6 +1300,7 @@ fn dhandshake(state: &mut HubState, from: usize, origin: &str, caps: &str) -> bo
     if origin != peer_uuid(state, from) {
         return true;
     }
+    state.clients[from].p2_g = caps_has(caps, "g"); // 2.5.7: gets gx| lines and digests
     if !caps_has_d(caps) {
         crate::hlog_warning!(
             "[MESH] {} at {} sends no presence detail (a hub before {MESH_MIN_VERSION}): link \

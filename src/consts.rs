@@ -1095,9 +1095,21 @@ pub const HL_ENTRIES_MAX: usize = 10;
 pub const HL_VALUE_MAX: usize = HL_ENTRIES_MAX * (HL_ADDR_MAX + 1 + HL_FP_LEN + 1);
 /// b|<uuid>|hl|<value>|<ts>
 pub const HL_LINE_MAX: usize = HL_VALUE_MAX + 64;
-/// What rv| and hs| add to a bulk payload at their caps.
-pub const REVOKE_RECORDS_MAX: usize =
-    MAX_REVOKED * RV_LINE_MAX + (HUB_GSETTINGS_MAX + MAX_CRON_RECS) * HS_LINE_MAX;
+/// 2.5.7 global deny list (gacl.rs): live entries, live + tombstones, fields
+/// of a gx| line, and one gx| line at its caps (C hub.h).
+pub const MAX_GLOBAL_ACL_LIVE: usize = 64;
+pub const MAX_GLOBAL_ACL: usize = 128;
+pub const GACL_FIELDS: usize = 9;
+pub const GACL_LINE_MAX: usize = 640;
+const _: () = assert!(
+    3 + IP_ACL_PATTERN_MAX + 3 + 2 * 20 + 3 * 37 + 3 * ACL_BY_NAME_MAX + ACL_REASON_MAX + 12
+        <= GACL_LINE_MAX,
+    "GACL_LINE_MAX fits a whole gx| line"
+);
+/// What rv| and hs| (and, 2.5.7, gx|) add to a bulk payload at their caps.
+pub const REVOKE_RECORDS_MAX: usize = MAX_REVOKED * RV_LINE_MAX
+    + (HUB_GSETTINGS_MAX + MAX_CRON_RECS) * HS_LINE_MAX
+    + MAX_GLOBAL_ACL * GACL_LINE_MAX;
 pub const PAYLOAD_SLACK: usize = 8192;
 
 /// Bot config payload (`storage::generate_bot_payload`): globals + users +
@@ -1166,6 +1178,8 @@ pub const HUB_CONFIG_FIXED_MAX: usize = 8192
     + MAX_BANS_TOTAL * BU_LINE_MAX
     + 2 * MAX_IP_ACL_ENTRIES * IP_ACL_LINE_MAX
     + 2 * MAX_IP_ACL_ENTRIES * IP_ACL_HIT_LINE_MAX
+    + 2 * MAX_IP_ACL_ENTRIES * ACL_META_LINE_MAX
+    + MAX_GLOBAL_ACL * IP_ACL_HIT_LINE_MAX
     + MAX_PEERS * 512;
 pub const HUB_CONFIG_PER_BOT_MAX: usize = MAX_BOT_ENTRIES * 1100;
 
@@ -1264,6 +1278,18 @@ pub const IP_ACL_INPUT_MAX: usize = 50; // typed / loaded: 45-char IPv6 text + "
 pub const IP_ACL_LINE_MAX: usize = 72; // xc|<pattern>|<20-char ts>\n + NUL (C IP_ACK_LINE_MAX)
 /// ah|xc|<pattern>|<20-char ts>|<20-digit hits>\n + NUL (C IP_ACL_HIT_LINE_MAX, 2.5.6)
 pub const IP_ACL_HIT_LINE_MAX: usize = 96;
+/// 2.5.7: who set an entry and why (am| lines, acl list BY / REASON).  The
+/// reason is typed text: at most ACL_REASON_MAX bytes, no control characters
+/// and no '|' (as a ban reason); the name rides field_codec, so its stored
+/// form is up to 3x.
+pub const ACL_REASON_MAX: usize = 120;
+pub const ACL_BY_NAME_MAX: usize = 63;
+/// am|xc|<pattern>|<uuid>|<name esc>|<reason>\n + NUL
+pub const ACL_META_LINE_MAX: usize = 512;
+const _: () = assert!(
+    6 + IP_ACL_PATTERN_MAX + 37 + 3 * ACL_BY_NAME_MAX + ACL_REASON_MAX + 4 <= ACL_META_LINE_MAX,
+    "ACL_META_LINE_MAX fits a whole am| line"
+);
 
 // ---- IP literals and host:port text (hub_addr.h, 2.5.5 H4) ------------------
 /// Longest canonical IP text + NUL ("ffff:...:ffff" is 39; INET6_ADDRSTRLEN).

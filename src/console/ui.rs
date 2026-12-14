@@ -823,8 +823,8 @@ const CMDS: &[CmdDef] = &[
     cmd!("log", Some("off"), 0, B::Local, 0, 0, Cf::None, Pre::None, "", "log off", "line mode: stop the log lines", None),
     cmd!("log", Some("filter"), 0, B::Local, 1, 64, Cf::None, Pre::None, "", "log filter <text|clear>", "full screen: log view lines containing <text>", None),
     cmd!("acl", Some("list"), CMD_ADMIN_LIST_ALLOWLIST, B::None, 0, 0, Cf::None, Pre::None, "", "acl list", "the allow and deny lists, and the temporary blocks in force", None),
-    cmd!("acl", Some("add"), 0, B::Acl, 2, 1, Cf::None, Pre::None, "", "acl add allow|deny <ip[/n]> [console]", "add an address or network (console: applies only to SSH logins)", None),
-    cmd!("acl", Some("del"), 0, B::Acl, 2, 1, Cf::Yn, Pre::None, "", "acl del allow|deny <ip[/n]> [console]", "remove an address or network (asks y/N)", None),
+    cmd!("acl", Some("add"), 0, B::Acl, 2, 1, Cf::None, Pre::None, "", "acl add allow|deny <ip[/n]> [console] [global] [reason]", "add an address or network (console: applies only to SSH logins; global: deny on every hub), with an optional reason", None),
+    cmd!("acl", Some("del"), 0, B::Acl, 2, 2, Cf::Yn, Pre::None, "", "acl del allow|deny <ip[/n]> [console] [global]", "remove an address or network (asks y/N; global: from every hub)", None),
     cmd!("acl", Some("unblock"), CMD_ADMIN_ACL_UNBLOCK, B::Arg, 1, 0, Cf::None, Pre::None, "", "acl unblock <ip>", "lift a temporary block now and forget its repeats", Some("acl list shows the blocks")),
     cmd!("option", Some("list"), CMD_ADMIN_GET_OPT_FLAGS, B::None, 0, 0, Cf::None, Pre::None, "", "option list", "the network option flags", None),
     cmd!("option", Some("set"), CMD_ADMIN_SET_OPT_FLAGS, B::OptSet, 1, 0, Cf::Yn, Pre::Opt, "", "option set <flags|->", "set the network option flags (- clears)", None),
@@ -1133,13 +1133,18 @@ const CMD_HELP: &[CmdHelp] = &[
      Some("allow|deny\twhich list\n\
            ip[/n]\tan IPv4 or IPv6 address, or a network as address/prefix\n\
            console\toptional scope word: the entry applies only once the connection says SSH \
-           (bots and other hubs are not affected); without it the entry applies to everything"),
-     "acl add allow 203.0.113.0/24\nacl add deny 198.51.100.9\nacl add allow 203.0.113.7 console"),
+           (bots and other hubs are not affected); without it the entry applies to everything\n\
+           global\toptional, deny only: the entry goes to every hub of the network and wins over \
+           their allow lists; never your own address, a hub's or a bot's\n\
+           reason\toptional, the rest of the line (120 bytes, no |); quote it if it starts with \
+           console or global.  acl list shows it, and who added the entry"),
+     "acl add allow 203.0.113.0/24\nacl add deny 198.51.100.9 port scanner\nacl add allow 203.0.113.7 console\nacl add deny 192.0.2.0/24 global scanners"),
     ("acl", Some("del"),
      Some("allow|deny\twhich list\n\
            ip[/n]\tthe entry exactly as acl list shows it\n\
-           console\tgive it for an entry that was added with it (asks y/N)"),
-     "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console"),
+           console\tgive it for an entry that was added with it (asks y/N)\n\
+           global\ta global entry: removed from every hub"),
+     "acl del deny 198.51.100.9\nacl del allow 203.0.113.7 console\nacl del deny 192.0.2.0/24 global"),
     ("acl", Some("unblock"),
      Some("ip\tthe address as acl list shows it under Blocked (IPv6: any address of the /64, or \
            the /64 itself); lifts its block on everything and on the console, and its next block \
@@ -1376,8 +1381,10 @@ const ARG_COMP: &[ArgComp] = &[
     ("log", Some("filter"), Some(0), Ck::Words("clear")),
     ("acl", Some("add"), Some(0), Ck::Words("allow deny")),
     ("acl", Some("del"), Some(0), Ck::Words("allow deny")),
-    ("acl", Some("add"), Some(2), Ck::Words("console")),
-    ("acl", Some("del"), Some(2), Ck::Words("console")),
+    ("acl", Some("add"), Some(2), Ck::Words("console global")),
+    ("acl", Some("del"), Some(2), Ck::Words("console global")),
+    ("acl", Some("add"), Some(3), Ck::Words("global")),
+    ("acl", Some("del"), Some(3), Ck::Words("global")),
     ("user", Some("list"), Some(0), Ck::Words("admin oper")),
     ("user", Some("add"), Some(0), Ck::Words("admin oper")),
     ("user", Some("set"), Some(1), Ck::Words("key flags")),
@@ -2763,7 +2770,7 @@ fn flag_cmds(f: u8) -> String {
 
 /// (path, brief, usage, text, examples): generated from irchub hub_console_ui.c TOPICS
 #[rustfmt::skip]
-const TOPICS: &[(&str, &str, &str, &str, &str); 62] = &[
+const TOPICS: &[(&str, &str, &str, &str, &str); 65] = &[
     ("bot set flood", "how many commands, messages or CTCPs a bot takes before it acts", "bot set flood <cmd|msg|ctcp> <N:S|off|default>", "N:S = more than N in S seconds trips it (N 1-1000, S 1-3600); off = no limit; default = back to the built-in.\ncmd counts per user: extras are dropped, 3x the rate ignores the user.  msg and ctcp count per host: the host is ignored for ignoretime.  Every bot on every hub gets the same values.", "bot set flood cmd 10:30\nbot set flood msg off\nbot set flood ctcp default"),
     ("bot set ignoretime", "how long a flooding host or user stays ignored", "bot set ignoretime <min|default>", "Minutes, 1-1440; default = back to the built-in 10 min.  Every bot gets the same value.", "bot set ignoretime 20\nbot set ignoretime default"),
     ("bot set sendq", "how fast a bot talks to its IRC server", "bot set sendq <B:I|default>", "B lines (1-100) at once, then one every I ms (0-10000, 0 = no delay); default = back to the built-in 10:100.  Every bot gets the same value.", "bot set sendq 5:250\nbot set sendq default"),
@@ -2785,12 +2792,15 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 62] = &[
     ("log set console", "the console log ring's level", "log set console <level>", "none error warning info debug, or 0-4: what the log view and log on can show.", "log set console debug"),
     ("log set size", "the log file's size limit", "log set size <MB|<n>k|<n>b>", "<MB>, <n>k or <n>b, at most 1024 MB.", "log set size 50\nlog set size 512k"),
     ("log filter clear", "drop the log view filter", "log filter clear", "The log view shows every line again.", "log filter clear"),
-    ("acl add allow", "the allow list", "acl add allow <ip[/n]> [console]", "Once the allow list has an entry, only the addresses on it may connect (console entries: only SSH logins).", "acl add allow 203.0.113.0/24"),
-    ("acl add deny", "the deny list", "acl add deny <ip[/n]> [console]", "A listed address is refused, and an open inbound connection from it is closed.", "acl add deny 198.51.100.9"),
+    ("acl add allow", "the allow list", "acl add allow <ip[/n]> [console] [reason]", "Once the allow list has an entry, only the addresses on it may connect (console entries: only SSH logins).", "acl add allow 203.0.113.0/24"),
+    ("acl add deny", "the deny list", "acl add deny <ip[/n]> [console] [global] [reason]", "A listed address is refused, and an open inbound connection from it is closed.", "acl add deny 198.51.100.9"),
     ("acl add console", "the entry applies to SSH logins only", "acl add allow|deny <ip[/n]> console", "Bots and other hubs are not affected; without it the entry applies to everything.", "acl add allow 203.0.113.7 console"),
+    ("acl add global", "deny on every hub of the network", "acl add deny <ip[/n]> [console] global [reason]", "Deny only. Every hub gets the entry and it wins over their own allow lists; a hub never refuses its own peers by it. Refused when it covers your address, a hub's or a bot's.", "acl add deny 192.0.2.0/24 global scanners"),
+    ("acl add reason", "why the entry is there", "acl add allow|deny <ip[/n]> [console] [global] <reason>", "The rest of the line, at most 120 bytes and no |; quote it if it starts with console or global. acl list shows it with the admin who added the entry.", "acl add deny 198.51.100.9 port scanner"),
     ("acl del allow", "remove an allow list entry", "acl del allow <ip[/n]> [console]", "The entry exactly as acl list shows it (asks y/N).", "acl del allow 203.0.113.0/24"),
-    ("acl del deny", "remove a deny list entry", "acl del deny <ip[/n]> [console]", "The entry exactly as acl list shows it (asks y/N).", "acl del deny 198.51.100.9"),
+    ("acl del deny", "remove a deny list entry", "acl del deny <ip[/n]> [console] [global]", "The entry exactly as acl list shows it (asks y/N).", "acl del deny 198.51.100.9"),
     ("acl del console", "an entry that was added with console", "acl del allow|deny <ip[/n]> console", "Give it for an entry that was added with it.", "acl del allow 203.0.113.7 console"),
+    ("acl del global", "a global entry, from every hub", "acl del deny <ip[/n]> [console] global", "Removes it on every hub of the network (asks y/N).", "acl del deny 192.0.2.0/24 global"),
     ("user list admin", "admins only", "user list admin", "Every admin with key, last seen and masks.", "user list admin"),
     ("user list oper", "opers only", "user list oper", "Every oper with key, last seen and masks.", "user list oper"),
     ("user add admin", "an admin, with flags", "user add admin <name> <key> <mask> <flags>", "flags: +a for a full admin (every command), or the letters of what they may change: b bots, c channels, h hub, o opers, u upgrades (+chu).  Every admin may log in and view everything.", "user add admin dana O7Eu2jwpjbXeJVl/VNkk8uF+eKJq2JU+2CGO5oLwu76QIeLzAJ0VLJEb8fJexoOpAnFBZnZ6+9jlvQ+wEk7Lig== dana!*@* +chu"),
@@ -3813,13 +3823,45 @@ fn build_payload(
             } else {
                 return bad("say which list", hint);
             }
-            if na > 3 || (na == 3 && !eq_ic(a(2), "console")) {
-                return bad(
-                    "the only scope word is console",
-                    Some("acl add allow|deny <ip[/n]> [console]"),
-                );
+            // <ip[/n]> [console] [global] [reason...] (2.5.7): global = the
+            // mesh-wide deny list; the reason is the rest of the line as
+            // typed, add only; quoted, it may start with a scope word
+            let mut i = 2;
+            let (mut cscope, mut global) = (false, false);
+            if i < na && eq_ic(a(i), "console") {
+                cscope = true;
+                i += 1;
             }
-            if na == 3 {
+            if i < na && eq_ic(a(i), "global") {
+                global = true;
+                i += 1;
+            }
+            let mut reason: &[u8] = b"";
+            if i < na {
+                if !add {
+                    return bad(
+                        "the scope words are console and global",
+                        Some("acl del allow|deny <ip[/n]> [console] [global]"),
+                    );
+                }
+                let start = ws.w[argi + i].0;
+                let mut rest = c_cut(&ws.buf[start..], 4096);
+                while rest.last() == Some(&b' ') {
+                    rest = &rest[..rest.len() - 1];
+                }
+                if rest.len() >= 2 && rest[0] == b'"' && rest[rest.len() - 1] == b'"' {
+                    rest = &rest[1..rest.len() - 1];
+                }
+                if rest.len() > ACL_REASON_MAX || rest.contains(&b'|') {
+                    return bad("an acl reason is at most 120 bytes and has no '|'", None);
+                }
+                reason = rest;
+            }
+            let cs: &[u8] = if cscope { b"console" } else { b"" };
+            if !reason.is_empty() || global {
+                let g: &[u8] = if global { b"global" } else { b"" };
+                fmtb(&[a(1), b"|", cs, b"|", g, b"|", reason])
+            } else if cscope {
                 fmtb(&[a(1), b"|console"])
             } else {
                 a(1).to_vec()
@@ -5216,7 +5258,8 @@ impl Ui {
         let na = ws.n() - argi;
         let rest_arg = (c.build == B::Local && c.sub == Some("filter"))
             || (c.build == B::Ban && c.sub != Some("list") && c.sub != Some("del"))
-            || c.build == B::ChanKick;
+            || c.build == B::ChanKick
+            || (c.build == B::Acl && c.sub == Some("add"));
         if na < c.nargs || (!rest_arg && na > c.nargs + c.optargs) {
             let m = format!("usage: {}", c.usage);
             self.refuse(seq, "cmd.usage", c_cut(m.as_bytes(), 160), None);
@@ -5398,6 +5441,15 @@ impl Ui {
                     b" days, here and on all other hubs? (y/N)",
                 ])
             }
+        } else if (op == CMD_ADMIN_DEL_ALLOWLIST || op == CMD_ADMIN_DEL_DENYLIST)
+            && built.payload.windows(7).any(|w| w == b"|global")
+        {
+            // 2.5.7: a global entry says so
+            fmtb(&[
+                b"Remove ",
+                a2,
+                b" from the global deny list, on every hub? (y/N)",
+            ])
         } else if op == CMD_ADMIN_DEL_ALLOWLIST || op == CMD_ADMIN_DEL_DENYLIST {
             fmtb(&[
                 b"Remove ",

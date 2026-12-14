@@ -493,6 +493,26 @@ pub struct IpAcl {
     /// the next config write, at the latest on a graceful shutdown.
     pub last_hit: i64,
     pub hits: u64,
+    /// 2.5.7: the admin who added it (uuid, and the name it had then) and
+    /// the reason typed; all empty for an entry from an older config.
+    pub by_uuid: String,
+    pub by_name: String,
+    pub reason: String,
+}
+
+/// 2.5.7: a mesh-wide deny entry (gacl.rs), synced as
+///   gx|<pattern>|<a|c>|<add_ts>|<del_ts>|<by_uuid>|<by_name>|<by_hub>|<reason>|<del_by>
+/// `e` carries pattern/net/scope, who added it and why, and this hub's own
+/// hits (never synced; saved as ah|g / ah|gc).  Live when add_ts > del_ts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubGacl {
+    pub e: IpAcl,
+    pub add_ts: i64,
+    pub del_ts: i64,
+    /// the hub the add was typed on
+    pub by_hub: String,
+    /// the admin who removed it (uuid)
+    pub del_by: String,
 }
 
 impl IpAcl {
@@ -1254,6 +1274,8 @@ pub struct HubClient {
     pub p2_seen: bool,
     /// Peer: its own S said caps d (G1 detail).
     pub p2_d: bool,
+    /// peer: its own S said caps g (2.5.7 gx| lines and digests)
+    pub p2_g: bool,
     /// ... and our detail snapshot went to it.
     pub p2_dsent: bool,
     /// Peer: a frame from it opened (a dialled link is not up until the far
@@ -1482,6 +1504,7 @@ impl HubClient {
             superseded: false,
             p2_seen: false,
             p2_d: false,
+            p2_g: false,
             p2_dsent: false,
             peer_heard: false,
             result_relayed: false,
@@ -1856,6 +1879,8 @@ pub struct HubState {
     /// `maintenance` close inbound connections the lists no longer permit.
     pub ip_allow: Vec<IpAcl>,
     pub ip_deny: Vec<IpAcl>,
+    /// 2.5.7: the mesh-wide deny list (gacl.rs), live + tombstones.
+    pub gacl: Vec<HubGacl>,
     pub ip_acl_changed: bool,
     /// 2.5.6: an entry's hits changed since the config was last written; the
     /// graceful shutdown writes it then (never on the hit path).
@@ -2082,6 +2107,7 @@ impl HubState {
             ip_limits: Vec::new(),
             ip_allow: Vec::new(),
             ip_deny: Vec::new(),
+            gacl: Vec::new(),
             ip_acl_changed: false,
             acl_hits_dirty: false,
             conn_cfg: crate::connlimits::ConnCfg::default(),
@@ -2358,6 +2384,19 @@ impl HubState {
             return who_clean(format!("? ({id})"));
         }
         who_clean(format!("{word} {} ({id})", trunc(name.unwrap_or("?"), 64)))
+    }
+
+    /// hub_bot_addr() (2.5.7): a bot's address as the network sees it --
+    /// its link's address, but this hub's public address when the bot came
+    /// in over loopback (same host) and that address is known.  Shown in
+    /// bot list, sent in its presence item, and what maxperhost groups by.
+    /// ACLs, limits and logs keep `c.ip`.
+    pub fn bot_addr<'a>(&'a self, c: &'a HubClient) -> &'a str {
+        if !self.public_ip.is_empty() && crate::addr::ip_is_loopback(&c.ip) {
+            &self.public_ip
+        } else {
+            &c.ip
+        }
     }
 
     /// Log label for connection `ci` (hub_who_client): a bot by its uuid, a

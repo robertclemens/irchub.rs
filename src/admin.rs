@@ -193,7 +193,7 @@ fn bot_move_act(
     if kind == "hub" && to.is_empty() {
         let uuid = state.bots[bi].uuid.clone();
         let since = state.clients[bc].connected_at;
-        let ip = trunc_string(&state.clients[bc].ip, 64);
+        let ip = trunc_string(state.bot_addr(&state.clients[bc]), 64);
         crate::hlog_warning!("[HUB] {by}: dropping bot {who}'s link (bot move hub)\n");
         auth::disconnect_client(state, bc);
         r.ok("bot.kicked");
@@ -944,7 +944,7 @@ fn reply_bot(state: &HubState, r: &mut Reply, b: &BotConfig) {
         r.kv("hub", "local");
         opt(r, "hub_uuid", &state.hub_uuid);
         r.kv("hub_name", hub_display_name(state));
-        r.kv("ip", &c.ip);
+        r.kv("ip", state.bot_addr(c));
         r.kvi("since", c.connected_at);
     } else if let Some(e) = e {
         opt(r, "ver", &e.version);
@@ -1779,26 +1779,64 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
             ci,
             "acl.usage",
             "say which address",
-            Some("acl add|del allow|deny <ip[/n]> [console]"),
+            Some("acl add|del allow|deny <ip[/n]> [console] [reason]"),
         );
     }
-    // "<pattern>" or "<pattern>|console" (D27: the entry applies only once the
-    // first bytes say SSH).  Anything else after the pattern is refused.
-    let (pat, console_scope) = match payload.find('|') {
-        Some(bar) => {
-            if &payload[bar + 1..] != "console" || bar >= IP_ACL_INPUT_MAX + 2 {
-                return admin_err(
-                    state,
-                    ci,
-                    "acl.bad_scope",
-                    "the only scope word is console",
-                    Some("acl add allow <ip[/n]> console"),
-                );
-            }
-            (&payload[..bar], true)
-        }
-        None => (payload, false),
-    };
+    // "<pattern>[|<console>[|<where>[|<reason>]]]": scope "" or console (D27:
+    // the entry applies only once the first bytes say SSH); where "" (this
+    // hub) or global (2.5.7); reason (2.5.7, add only) at most ACL_REASON_MAX
+    // bytes, no control characters, no '|'.  Anything else is refused.
+    const BAD_REASON: &str = "an acl reason is at most 120 bytes with no control characters or |";
+    if payload.len() >= IP_ACL_INPUT_MAX + 32 + ACL_REASON_MAX {
+        return admin_err(state, ci, "acl.bad_reason", BAD_REASON, None);
+    }
+    let fld: Vec<&str> = payload.splitn(4, '|').collect();
+    let f = |i: usize| fld.get(i).copied().unwrap_or("");
+    if fld.len() == 4 && f(3).contains('|') {
+        return admin_err(state, ci, "acl.bad_reason", BAD_REASON, None);
+    }
+    if !f(1).is_empty() && f(1) != "console" {
+        return admin_err(
+            state,
+            ci,
+            "acl.bad_scope",
+            "the only scope word is console",
+            Some("acl add allow <ip[/n]> console"),
+        );
+    }
+    if !f(2).is_empty() && f(2) != "global" {
+        return admin_err(
+            state,
+            ci,
+            "acl.bad_scope",
+            "unknown acl place word",
+            Some("acl add deny <ip[/n]> [console] [global] [reason]"),
+        );
+    }
+    let global = !f(2).is_empty();
+    if global && list != 'x' {
+        return admin_err(
+            state,
+            ci,
+            "acl.bad_scope",
+            "global entries are deny only",
+            Some("acl add deny <ip[/n]> [console] global [reason]"),
+        );
+    }
+    let reason = f(3);
+    if reason.len() > ACL_REASON_MAX || (!reason.is_empty() && !add) {
+        let msg = if add {
+            BAD_REASON
+        } else {
+            "acl del takes no reason"
+        };
+        return admin_err(state, ci, "acl.bad_reason", msg, None);
+    }
+    if reason.bytes().any(|c| c < 0x20 || c == 0x7f) {
+        return admin_err(state, ci, "acl.bad_reason", BAD_REASON, None);
+    }
+    let console_scope = !f(1).is_empty();
+    let pat = f(0);
     let Some(mut e) = crate::addr::ip_acl_parse(pat) else {
         let msg = format!("{} is not an IP address or CIDR", trunc_string(pat, 51));
         return admin_err(
@@ -1810,6 +1848,16 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
         );
     };
     e.console = console_scope;
+    // 2.5.7: who (from this session, never the payload) and why
+    let me = admin_of_client(state, ci);
+    if let Some(u) = me {
+        e.by_uuid = state.user_records[u].uuid.clone();
+        e.by_name = trunc_string(&state.user_records[u].name, ACL_BY_NAME_MAX + 1);
+    }
+    e.reason = reason.to_string();
+    if global {
+        return gacl_change(state, ci, add, e, me);
+    }
 
     let saved_allow = state.ip_allow.clone();
     let saved_deny = state.ip_deny.clone();
@@ -1873,11 +1921,20 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
         .count();
     state.ip_acl_changed = true;
     state.config_dirty = true;
+    let by = match me {
+        Some(u) => state.who('u', &state.user_records[u].uuid),
+        None => state.who_client(ci),
+    };
+    let why = if e.reason.is_empty() {
+        String::new()
+    } else {
+        format!(" reason \"{}\"", e.reason)
+    };
     crate::hlog_info!(
-        "[ACCESS_CONTROL] {} {} {name}list by {}\n",
+        "[ACCESS_CONTROL] {} {} {name}list{} by {by}{why}\n",
         e.pattern(),
         if add { "added to" } else { "removed from" },
-        state.who_client(ci)
+        if console_scope { " (console)" } else { "" }
     );
     let in_scope = crate::addr::ip_acl_scope_count(
         if list == 'w' {
@@ -1895,11 +1952,182 @@ fn ip_acl_change(state: &mut HubState, ci: usize, list: char, add: bool, payload
     if console_scope {
         r.kv("scope", "console");
     }
+    if add && !e.reason.is_empty() {
+        r.kv("reason", &e.reason);
+    }
     if list == 'w' && add && in_scope == 1 {
         r.kvb("first", true);
     }
     if list == 'w' && !add && in_scope == 0 {
         r.kvb("empty", true);
+    }
+    r.kvi("closing", closing as i64);
+    send_reply(state, ci, &mut r)
+}
+
+/// What a new global entry e (all scope) would cut off, "" when nothing: a
+/// peer of this hub (configured, looked up or linked from), this hub's own
+/// public address, a linked hub or bot, or a bot in the roster (plan §4).
+/// C `gacl_lockout_what`.
+fn gacl_lockout_what(state: &HubState, e: &crate::state::IpAcl) -> String {
+    use crate::addr::ip_acl_covers;
+    for p in &state.peers {
+        let hit = ip_acl_covers(e, &p.ip)
+            || (!p.remote_ip.is_empty() && ip_acl_covers(e, &p.remote_ip))
+            || p.resolved
+                .iter()
+                .take(HUB_RESOLVE_MAX)
+                .any(|r| ip_acl_covers(e, r));
+        if hit {
+            return state.who('h', &p.uuid);
+        }
+    }
+    if !state.public_ip.is_empty() && ip_acl_covers(e, &state.public_ip) {
+        return format!("this hub's public address {}", state.public_ip);
+    }
+    for (i, c) in state.clients.iter().enumerate() {
+        if matches!(c.typ, ClientType::Hub | ClientType::Bot)
+            && c.authenticated
+            && ip_acl_covers(e, &c.ip)
+            && !crate::gacl::trusted_lo(&c.ip)
+        {
+            return format!("{} at {}", state.who_client(i), c.ip);
+        }
+    }
+    for b in &state.roster {
+        if !b.ip.is_empty() && ip_acl_covers(e, &b.ip) {
+            return format!("{} at {}", state.who('b', &b.bot_uuid), b.ip);
+        }
+    }
+    String::new()
+}
+
+/// acl add|del deny <ip[/n]> [console] global [reason] (2.5.7): the
+/// mesh-wide deny list.  e is parsed and carries scope, who and why.  C
+/// `admin_gacl_change`.
+fn gacl_change(
+    state: &mut HubState,
+    ci: usize,
+    add: bool,
+    e: crate::state::IpAcl,
+    me: Option<usize>,
+) -> bool {
+    use crate::gacl;
+    let cur = gacl::find(state, &e);
+    let now = now();
+    let cscope = |w: &str| {
+        if e.console {
+            w.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let mut rec = crate::state::HubGacl {
+        e: e.clone(),
+        ..Default::default()
+    };
+    if add {
+        if cur.is_some_and(|i| gacl::live(&state.gacl[i])) {
+            let msg = format!(
+                "{} is already on the global deny list{}",
+                e.pattern,
+                cscope(" (console scope)")
+            );
+            return admin_err(state, ci, "acl.exists", &msg, Some("acl list"));
+        }
+        if gacl::live_count(state) >= MAX_GLOBAL_ACL_LIVE {
+            let msg = format!("the global deny list is full ({MAX_GLOBAL_ACL_LIVE} entries)");
+            return admin_err(
+                state,
+                ci,
+                "acl.full",
+                &msg,
+                Some("acl del deny <ip[/n]> global to make room"),
+            );
+        }
+        // never your own address, in either scope (loopback is never matched)
+        let my_ip = state.clients[ci].ip.clone();
+        if crate::addr::ip_acl_covers(&e, &my_ip) && !gacl::trusted_lo(&my_ip) {
+            let msg = format!("refused: this would lock out your own address {my_ip}");
+            return admin_err(state, ci, "acl.self_lockout", &msg, None);
+        }
+        if !e.console {
+            let what = gacl_lockout_what(state, &e);
+            if !what.is_empty() {
+                let msg = trunc_string(&format!("refused: {} covers {what}", e.pattern), 300);
+                return admin_err(state, ci, "acl.lockout", &msg, Some("ban a narrower range"));
+            }
+        }
+        let (c_del, c_by) = cur.map_or((0, String::new()), |i| {
+            (state.gacl[i].del_ts, state.gacl[i].del_by.clone())
+        });
+        // after a delete in this same second the tie would keep it deleted
+        rec.add_ts = if cur.is_some() && c_del >= now {
+            c_del + 1
+        } else {
+            now
+        };
+        rec.del_ts = c_del;
+        rec.del_by = c_by;
+        rec.by_hub = state.hub_uuid.clone();
+        rec.e.added = rec.add_ts;
+    } else {
+        let Some(i) = cur.filter(|&i| gacl::live(&state.gacl[i])) else {
+            let msg = format!(
+                "{} is not on the global deny list{}",
+                e.pattern,
+                cscope(" with the console scope")
+            );
+            return admin_err(state, ci, "acl.not_found", &msg, Some("acl list"));
+        };
+        rec = state.gacl[i].clone();
+        rec.del_ts = rec.add_ts.max(now);
+        rec.del_by = me
+            .map(|u| state.user_records[u].uuid.clone())
+            .unwrap_or_default();
+    }
+    let Some((gi, _)) = gacl::merge(state, &rec) else {
+        return admin_err(state, ci, "acl.full", "the global deny list is full", None);
+    };
+    let line = gacl::format(&state.gacl[gi]);
+    crate::mesh::broadcast_sync_to_peers(state, &line, -1);
+    state.ip_acl_changed = true;
+    state.config_dirty = true;
+    let here = state.who('h', &state.hub_uuid);
+    crate::mesh::gacl_log_change(
+        state,
+        gi,
+        if add {
+            gacl::Change::Added
+        } else {
+            gacl::Change::Removed
+        },
+        Some(&here),
+    );
+
+    let admin_fd = state.clients[ci].fd;
+    let closing = state
+        .clients
+        .iter()
+        .filter(|c| c.fd != admin_fd && c.inbound && !crate::addr::ip_acl_permits(state, &c.ip))
+        .count();
+    let g = state.gacl[gi].clone();
+    let mut r = Reply::new();
+    r.ok(if add { "acl.added" } else { "acl.removed" });
+    r.kv("list", "deny");
+    r.kv("pattern", &g.e.pattern);
+    r.kv("size", &crate::addr::acl_size_text(&g.e));
+    if g.e.console {
+        r.kv("scope", "console");
+    }
+    r.kv("where", "global");
+    if add && !g.e.reason.is_empty() {
+        r.kv("reason", &g.e.reason);
+    }
+    r.kvi("hubs", linked_peer_count(state));
+    let (nw, without) = crate::presence2::hubs_without(state, "g", 256);
+    if nw > 0 {
+        r.kv("not_on", &without);
     }
     r.kvi("closing", closing as i64);
     send_reply(state, ci, &mut r)
@@ -2001,12 +2229,30 @@ fn acl_unblock(state: &mut HubState, ci: usize, payload: &str) -> bool {
     send_reply(state, ci, &mut r)
 }
 
+/// by / by_uuid / reason of a local entry, each only when set (2.5.7).
+fn acl_meta_kv(r: &mut Reply, e: &crate::state::IpAcl) {
+    if !e.by_name.is_empty() {
+        r.kv("by", &e.by_name);
+    }
+    if !e.by_uuid.is_empty() {
+        r.kv("by_uuid", &e.by_uuid);
+    }
+    if !e.reason.is_empty() {
+        r.kv("reason", &e.reason);
+    }
+}
+
 fn list_acl(state: &mut HubState, ci: usize) -> bool {
     let ip = state.clients[ci].ip.clone();
     let mut r = Reply::new();
     r.ok("acl.list");
     r.kvi("allow", state.ip_allow.len() as i64);
     r.kvi("deny", state.ip_deny.len() as i64);
+    r.kvi("global", crate::gacl::live_count(state) as i64);
+    let (nw, without) = crate::presence2::hubs_without(state, "g", 256);
+    if nw > 0 {
+        r.kv("not_on", &without);
+    }
     let now = crate::cstr::now();
     let nb = state
         .ip_limits
@@ -2022,7 +2268,10 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
     r.kv("self_ip", &ip);
     r.kv(
         "self",
-        if state.ip_allow.is_empty() && state.ip_deny.is_empty() {
+        if state.ip_allow.is_empty()
+            && state.ip_deny.is_empty()
+            && crate::gacl::live_count(state) == 0
+        {
             "open"
         } else if crate::addr::ip_acl_permits(state, &ip)
             && crate::addr::ip_acl_permits_console(state, &ip)
@@ -2049,6 +2298,42 @@ fn list_acl(state: &mut HubState, ci: usize) -> bool {
             if e.hits > 0 {
                 r.kvi("last", e.last_hit);
             }
+            // 2.5.7: who added it and why (none on an entry from an older config)
+            acl_meta_kv(&mut r, e);
+        }
+    }
+    // 2.5.7: the global deny list (live entries), this hub's own hits
+    for (n, g) in state
+        .gacl
+        .iter()
+        .filter(|g| crate::gacl::live(g))
+        .enumerate()
+    {
+        r.rec("acl");
+        r.kv("list", "deny");
+        r.kv("where", "global");
+        r.kvi("n", n as i64 + 1);
+        r.kv("pattern", g.e.pattern());
+        r.kv("size", &crate::addr::acl_size_text(&g.e));
+        if g.e.console {
+            r.kv("scope", "console");
+        }
+        r.kvi("ts", g.add_ts);
+        r.kvi("hits", i64::try_from(g.e.hits).unwrap_or(i64::MAX));
+        if g.e.hits > 0 {
+            r.kvi("last", g.e.last_hit);
+        }
+        if !g.e.by_name.is_empty() {
+            r.kv("by", &g.e.by_name);
+        }
+        if !g.e.by_uuid.is_empty() {
+            r.kv("by_uuid", &g.e.by_uuid);
+        }
+        if !g.by_hub.is_empty() {
+            r.kv("by_hub", &g.by_hub);
+        }
+        if !g.e.reason.is_empty() {
+            r.kv("reason", &g.e.reason);
         }
     }
     // 2.5.5: the temporary blocks in force (rate limits and strikes; never

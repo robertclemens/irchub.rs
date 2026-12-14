@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::connlimits::Group;
 use crate::consts::*;
 use crate::cstr::{atoll, now, split_fields, trunc_string};
-use crate::state::{HubState, IpAclAdd, MaskRecord, UserRecord, lww_next_ts, parse_uint};
+use crate::state::{HubState, IpAcl, IpAclAdd, MaskRecord, UserRecord, lww_next_ts, parse_uint};
 use crate::{access, crypto, storage};
 
 // ---------------------------------------------------------------------------
@@ -195,6 +195,8 @@ pub fn write(state: &mut HubState) {
     }
     // The revoke list: permanent, never purged.
     crate::revoke::append(state, &mut buf);
+    // 2.5.7: the global deny list, live entries and tombstones.
+    crate::gacl::append(state, &mut buf);
 
     // D3: persist the loopback-trust flag.  Always written so the security
     // posture is explicit in the config file rather than implied by absence.
@@ -312,6 +314,33 @@ pub fn write(state: &mut HubState) {
                 e.pattern(),
                 e.last_hit,
                 e.hits
+            ));
+        }
+    }
+    for g in state.gacl.iter().filter(|g| g.e.hits > 0) {
+        buf.push_str(&format!(
+            "ah|g{}|{}|{}|{}\n",
+            if g.e.console { "c" } else { "" },
+            g.e.pattern(),
+            g.e.last_hit,
+            g.e.hits
+        ));
+    }
+    // 2.5.7: am|<list>|<pattern>|<by_uuid>|<by_name>|<reason>, who added an
+    // entry and why: a key of its own for the same reason as ah|.  The name
+    // rides field_codec; a reason never holds '|' (refused when typed).
+    for (k, l) in [("w", &state.ip_allow), ("x", &state.ip_deny)] {
+        for e in l
+            .iter()
+            .filter(|e| !e.by_uuid.is_empty() || !e.reason.is_empty())
+        {
+            buf.push_str(&format!(
+                "am|{k}{}|{}|{}|{}|{}\n",
+                if e.console { "c" } else { "" },
+                e.pattern(),
+                e.by_uuid,
+                crate::field_codec::escape(&e.by_name),
+                e.reason
             ));
         }
     }
@@ -457,18 +486,66 @@ pub fn write(state: &mut HubState) {
 /// the hits of the loaded entry it names (list, scope and canonical
 /// pattern).  A line that does not parse, or names no entry, is dropped
 /// silently: the next write leaves it out.  C `load_ip_acl_hits`.
+/// The loaded entry an ah| / am| line names: list + scope field ("w", "x",
+/// "wc", "xc", 2.5.7 "g" / "gc" for a global entry) and canonical pattern.
+/// C `acl_line_entry`.
+fn acl_line_entry<'a>(state: &'a mut HubState, k: &str, pat: &str) -> Option<&'a mut IpAcl> {
+    let console = k.len() == 2;
+    if k.is_empty() || k.len() > 2 || (console && !k.ends_with('c')) {
+        return None;
+    }
+    let l = match k.as_bytes()[0] {
+        b'w' => &mut state.ip_allow,
+        b'x' => &mut state.ip_deny,
+        b'g' => {
+            return state
+                .gacl
+                .iter_mut()
+                .map(|g| &mut g.e)
+                .find(|e| e.console == console && e.pattern == pat);
+        }
+        _ => return None,
+    };
+    l.iter_mut()
+        .find(|e| e.console == console && e.pattern() == pat)
+}
+
+/// Body of an am| line (2.5.7), "<w|x|wc|xc>|<pattern>|<by_uuid>|<by_name>|
+/// <reason>": who added the loaded entry it names, and why.  A field out of
+/// bounds drops the line silently (the entry stays, without them).  C
+/// `load_ip_acl_meta`.
+fn load_ip_acl_meta(state: &mut HubState, v: &str) {
+    let f = split_fields(v, 5);
+    if f.len() != 5 || f[0].starts_with('g') {
+        return;
+    }
+    if !(f[2].is_empty()
+        || (f[2].len() == 36 && f[2].bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')))
+    {
+        return;
+    }
+    if f[3].len() > 3 * ACL_BY_NAME_MAX || f[4].len() > ACL_REASON_MAX {
+        return;
+    }
+    let name = crate::field_codec::unescape(f[3]);
+    let ctl = |s: &str| s.bytes().any(|c| c < 0x20 || c == 0x7f);
+    if name.len() > ACL_BY_NAME_MAX || ctl(&name) || ctl(f[4]) {
+        return;
+    }
+    let (uuid, reason) = (f[2].to_string(), f[4].to_string());
+    let name = name.into_owned();
+    if let Some(e) = acl_line_entry(state, f[0], f[1]) {
+        e.by_uuid = uuid;
+        e.by_name = name;
+        e.reason = reason;
+    }
+}
+
 fn load_ip_acl_hits(state: &mut HubState, v: &str) {
     let f = split_fields(v, 4);
     if f.len() != 4 {
         return;
     }
-    let (list, console) = match f[0] {
-        "w" => ('w', false),
-        "x" => ('x', false),
-        "wc" => ('w', true),
-        "xc" => ('x', true),
-        _ => return,
-    };
     let digits = |s: &str, max: usize| {
         !s.is_empty() && s.len() < max && s.bytes().all(|b| b.is_ascii_digit())
     };
@@ -479,15 +556,7 @@ fn load_ip_acl_hits(state: &mut HubState, v: &str) {
     let Ok(hits) = f[3].parse::<u64>() else {
         return;
     };
-    let l = if list == 'w' {
-        &mut state.ip_allow
-    } else {
-        &mut state.ip_deny
-    };
-    if let Some(e) = l
-        .iter_mut()
-        .find(|e| e.console == console && e.pattern() == f[1])
-    {
+    if let Some(e) = acl_line_entry(state, f[0], f[1]) {
         e.last_hit = last;
         e.hits = hits;
     }
@@ -1228,6 +1297,18 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
                 cfg_acl_fixed += 1;
             }
             "ah" => load_ip_acl_hits(state, v),
+            "am" => load_ip_acl_meta(state, v),
+            "gx" => match crate::gacl::parse(v) {
+                Some(g) => {
+                    crate::gacl::merge(state, &g);
+                }
+                None => {
+                    crate::hlog_warning!(
+                        "[CONFIG] Dropping invalid gx| line '{}'\n",
+                        crate::cstr::trunc_string(v, 61)
+                    );
+                }
+            },
             // An invalid line leaves the built-in: a damaged file never
             // loosens a limit below its floor.
             "ssh" | "conn" => {

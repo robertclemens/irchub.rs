@@ -396,7 +396,7 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
         p2_body_add(&mut body, &c.bot_started.to_string());
         p2_body_add(&mut body, &c.bot_variant);
         p2_body_add(&mut body, &c.connected_at.to_string());
-        p2_body_add(&mut body, &c.ip);
+        p2_body_add(&mut body, state.bot_addr(c));
         p2_body_add(&mut body, &c.bot_cron);
         p2_body_add(&mut body, &c.bot_link_ord.to_string());
         p2_body_add(&mut body, &c.bot_irc_src); // 2.5.5: maxperhost source

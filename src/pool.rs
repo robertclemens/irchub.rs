@@ -913,7 +913,7 @@ fn ord_src(state: &HubState, bot_uuid: &str) -> String {
         .find(|c| c.typ == ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid)
     {
         return ord_addr_key(if c.bot_irc_src.is_empty() {
-            &c.ip
+            state.bot_addr(c)
         } else {
             &c.bot_irc_src
         });

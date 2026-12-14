@@ -1,0 +1,274 @@
+//! Mesh-wide ACL bans (2.5.7, irchub docs/plans/2026-12-13_global_acl_plan.md;
+//! C hub_gacl.c).
+//!
+//!   gx|<pattern>|<a|c>|<add_ts>|<del_ts>|<by_uuid>|<by_name>|<by_hub>|<reason>|<del_by>
+//!
+//! Deny only.  One record per (pattern, scope), merged field-wise: the
+//! newest add_ts carries by_uuid / by_name / by_hub / reason, the newest
+//! del_ts carries del_by.  Live when add_ts > del_ts (same second: deleted,
+//! the LWW tie rule).  by_name rides field_codec; a reason never holds '|'
+//! (refused when typed, dropped when read).  Synced to peers whose presence S
+//! says caps g; written to the config as the same line.
+
+use crate::consts::*;
+use crate::state::{HubGacl, HubState, IpAcl};
+
+/// What a merge did (C GACL_SAME / STORED / ADDED / REMOVED).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Same,
+    Stored,
+    Added,
+    Removed,
+}
+
+pub fn live(g: &HubGacl) -> bool {
+    g.add_ts > g.del_ts
+}
+
+pub fn live_count(state: &HubState) -> usize {
+    state.gacl.iter().filter(|g| live(g)).count()
+}
+
+/// hub_gacl_find(): family + net + prefix + scope.
+pub fn find(state: &HubState, e: &IpAcl) -> Option<usize> {
+    state.gacl.iter().position(|g| g.e.same_net(e))
+}
+
+/// "" or a 36-character uuid of hex digits and '-'.
+fn uuid_field_ok(s: &str) -> bool {
+    s.is_empty() || (s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+}
+
+fn text_ok(s: &str) -> bool {
+    s.bytes().all(|c| c >= 0x20 && c != 0x7f && c != b'|')
+}
+
+fn ts_field(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 19 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// hub_gacl_parse(): rest = the line after "gx|".  None on any field out of
+/// bounds.  A later version's extra fields are ignored.
+pub fn parse(rest: &str) -> Option<HubGacl> {
+    let rest = rest.split('\n').next().unwrap_or("");
+    let f: Vec<&str> = rest.splitn(GACL_FIELDS + 1, '|').collect();
+    if f.len() < GACL_FIELDS {
+        return None;
+    }
+    if f[0].is_empty() || f[0].len() >= IP_ACL_INPUT_MAX {
+        return None;
+    }
+    let mut e = crate::addr::ip_acl_parse(f[0])?;
+    if e.pattern != f[0] {
+        return None;
+    }
+    e.console = match f[1] {
+        "a" => false,
+        "c" => true,
+        _ => return None,
+    };
+    let add_ts = ts_field(f[2])?;
+    let del_ts = ts_field(f[3])?;
+    if (add_ts == 0 && del_ts == 0)
+        || crate::state::ts_ahead(add_ts)
+        || crate::state::ts_ahead(del_ts)
+    {
+        return None;
+    }
+    if !uuid_field_ok(f[4]) || !uuid_field_ok(f[6]) || !uuid_field_ok(f[8]) {
+        return None;
+    }
+    if f[5].len() > 3 * ACL_BY_NAME_MAX || f[7].len() > ACL_REASON_MAX || !text_ok(f[7]) {
+        return None;
+    }
+    let name = crate::field_codec::unescape(f[5]);
+    if name.len() > ACL_BY_NAME_MAX || name.bytes().any(|c| c < 0x20 || c == 0x7f) {
+        return None;
+    }
+    e.by_uuid = f[4].to_string();
+    e.by_name = name.into_owned();
+    e.reason = f[7].to_string();
+    e.added = add_ts;
+    // the last field stops at a later version's next '|'
+    let del_by = f[8].split('|').next().unwrap_or("");
+    if !uuid_field_ok(del_by) {
+        return None;
+    }
+    Some(HubGacl {
+        e,
+        add_ts,
+        del_ts,
+        by_hub: f[6].to_string(),
+        del_by: del_by.to_string(),
+    })
+}
+
+/// hub_gacl_format(): the whole "gx|...\n" line.
+pub fn format(g: &HubGacl) -> String {
+    format!(
+        "gx|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+        g.e.pattern,
+        if g.e.console { 'c' } else { 'a' },
+        g.add_ts,
+        g.del_ts,
+        g.e.by_uuid,
+        crate::field_codec::escape(&g.e.by_name),
+        g.by_hub,
+        g.e.reason,
+        g.del_by
+    )
+}
+
+/// Room for one more record: the oldest tombstone goes; never a live one.
+fn make_room(state: &mut HubState) -> bool {
+    if state.gacl.len() < MAX_GLOBAL_ACL {
+        return true;
+    }
+    let mut old: Option<usize> = None;
+    for (i, g) in state.gacl.iter().enumerate() {
+        if !live(g) && old.is_none_or(|o| g.del_ts < state.gacl[o].del_ts) {
+            old = Some(i);
+        }
+    }
+    match old {
+        Some(i) => {
+            state.gacl.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// hub_gacl_merge(): merge one record.  The stored record's index and what
+/// changed; None when dropped.
+pub fn merge(state: &mut HubState, inc: &HubGacl) -> Option<(usize, Change)> {
+    let Some(i) = find(state, &inc.e) else {
+        // a tombstone a purge just removed is not re-created (PURGE_FLOOR_HOLD)
+        if !live(inc) && crate::storage::purge_floor_blocks(state, inc.del_ts) {
+            return None;
+        }
+        if !make_room(state) {
+            crate::hlog_warning!(
+                "[ACCESS_CONTROL] Global deny list full ({} entries); dropping {}\n",
+                MAX_GLOBAL_ACL,
+                inc.e.pattern
+            );
+            return None;
+        }
+        let mut g = inc.clone();
+        g.e.last_hit = 0;
+        g.e.hits = 0;
+        let ch = if live(&g) {
+            Change::Added
+        } else {
+            Change::Stored
+        };
+        state.gacl.push(g);
+        return Some((state.gacl.len() - 1, ch));
+    };
+    let cur = &mut state.gacl[i];
+    let was = live(cur);
+    let mut touched = false;
+    if inc.add_ts > cur.add_ts {
+        cur.add_ts = inc.add_ts;
+        cur.e.added = inc.add_ts;
+        cur.e.by_uuid = inc.e.by_uuid.clone();
+        cur.e.by_name = inc.e.by_name.clone();
+        cur.by_hub = inc.by_hub.clone();
+        cur.e.reason = inc.e.reason.clone();
+        touched = true;
+    }
+    if inc.del_ts > cur.del_ts {
+        cur.del_ts = inc.del_ts;
+        cur.del_by = inc.del_by.clone();
+        touched = true;
+    }
+    if !touched {
+        return Some((i, Change::Same));
+    }
+    let now = live(cur);
+    let ch = if was == now {
+        Change::Stored
+    } else if now {
+        Change::Added
+    } else {
+        Change::Removed
+    };
+    Some((i, ch))
+}
+
+/// hub_gacl_append(): every record (sync packet, config).
+pub fn append(state: &HubState, out: &mut String) {
+    for g in &state.gacl {
+        out.push_str(&format(g));
+    }
+}
+
+/// hub_gacl_purge(): tombstones older than cutoff (0 = all).
+pub fn purge(state: &mut HubState, cutoff: i64) -> usize {
+    let before = state.gacl.len();
+    state
+        .gacl
+        .retain(|g| live(g) || !(cutoff == 0 || g.del_ts < cutoff));
+    let purged = before - state.gacl.len();
+    if purged > 0 {
+        state.config_dirty = true;
+    }
+    purged
+}
+
+/// The trusted loopback addresses: same host, as the console's loopback
+/// trust (127.0.0.1, ::1).  Other 127/8 addresses are ordinary.
+pub fn trusted_lo(ip: &str) -> bool {
+    ip == "127.0.0.1" || ip == "::1"
+}
+
+/// hub_gacl_exempt(): one of this hub's configured peers -- its literal
+/// address, its last lookup answers, or the address it last linked from --
+/// or 127.0.0.1 / ::1.  A global entry never refuses it (plan D3).
+pub fn exempt(state: &HubState, ip: &str) -> bool {
+    trusted_lo(ip)
+        || state.peers.iter().any(|p| {
+            p.ip == ip
+                || (!p.remote_ip.is_empty() && p.remote_ip == ip)
+                || p.resolved.iter().take(HUB_RESOLVE_MAX).any(|r| r == ip)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const U: &str = "77f4ca7f-f8a7-493c-babf-be70e5bb8ca1";
+
+    #[test]
+    fn round_trip() {
+        let line = format!("10.0.0.0/8|a|100|0|{U}|bob%7Cx|{U}|scanners|");
+        let g = parse(&line).expect("parses");
+        assert_eq!(g.e.by_name, "bob|x");
+        assert_eq!(format(&g), format!("gx|{line}\n"));
+        assert!(live(&g));
+    }
+
+    #[test]
+    fn refuses() {
+        assert!(parse("10.0.0.1/8|a|100|0||||x|").is_none()); // not canonical
+        assert!(parse("10.0.0.0/8|z|100|0||||x|").is_none()); // scope
+        assert!(parse("10.0.0.0/8|a|0|0||||x|").is_none()); // no ts
+        assert!(parse("10.0.0.0/8|a|100|0|nope||||").is_none()); // uuid
+        assert!(parse("10.0.0.0/8|a|100|0||||x\u{1}|").is_none()); // control
+        assert!(parse("10.0.0.0/8|a|100|0||||").is_none()); // short
+        // a later version's extra field
+        assert!(parse("10.0.0.0/8|a|100|0||||x||more").is_some());
+    }
+
+    #[test]
+    fn tie_is_deleted() {
+        let g = parse("10.0.0.0/8|a|100|100||||x|").unwrap();
+        assert!(!live(&g));
+    }
+}

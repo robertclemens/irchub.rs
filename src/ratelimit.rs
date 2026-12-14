@@ -498,10 +498,10 @@ pub fn check_ip_access_lists(state: &mut HubState, ip: &str) -> bool {
     }
     crate::hlog_warning!(
         "[ACCESS_CONTROL] IP {ip} denied ({})\n",
-        if verdict == 1 {
-            "denylist"
-        } else {
-            "not in allowlist"
+        match verdict {
+            1 => "denylist",
+            3 => "global denylist",
+            _ => "not in allowlist",
         }
     );
     false

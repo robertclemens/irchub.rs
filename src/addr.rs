@@ -399,6 +399,18 @@ pub fn limit_key(ip: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// hub_ip_is_loopback(): 127.0.0.0/8 or ::1 (accepted addresses are
+/// already unmapped).
+pub fn ip_is_loopback(ip: &str) -> bool {
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    match ip_parse(ip) {
+        Some((IpFam::V4, a)) => a[0] == 127,
+        Some((IpFam::V6, a)) => a == one,
+        None => false,
+    }
+}
+
 /// hub_ip_is_wild(): "", "0.0.0.0" or an all-zero IPv6 literal ("::"):
 /// every address.
 pub fn ip_is_wild(ip: &str) -> bool {
@@ -590,6 +602,7 @@ pub fn ip_acl_parse(input: &str) -> Option<IpAcl> {
         console: false,
         last_hit: 0,
         hits: 0,
+        ..Default::default()
     })
 }
 
@@ -622,17 +635,42 @@ fn ip_acl_first_match(list: &[IpAcl], fam: IpFam, a: &[u8; 16], console: bool) -
     })
 }
 
+/// The first live global entry of that scope covering the address (2.5.7).
+fn gacl_first_match(state: &HubState, fam: IpFam, a: &[u8; 16], console: bool) -> Option<usize> {
+    state.gacl.iter().position(|g| {
+        crate::gacl::live(g)
+            && g.e.console == console
+            && g.e.family == fam
+            && prefix_eq(a, &g.e.net, u32::from(g.e.prefix))
+    })
+}
+
+/// hub_ip_acl_covers() (2.5.7): entry e covers address ip (any scope).
+pub fn ip_acl_covers(e: &IpAcl, ip: &str) -> bool {
+    ip_parse(ip)
+        .map(|(f, a)| unmap(f, a))
+        .is_some_and(|(f, a)| f == e.family && prefix_eq(&a, &e.net, u32::from(e.prefix)))
+}
+
 /// hub_ip_acl_scope_count(): entries of one scope in a list.
 pub fn ip_acl_scope_count(list: &[IpAcl], console: bool) -> usize {
     list.iter().filter(|e| e.console == console).count()
 }
 
 /// hub_ip_acl_verdict(): 0 = permitted, 1 = on the denylist, 2 = not on a
-/// non-empty allowlist, over the entries of one scope of the client's
+/// non-empty allowlist, 3 = on the global deny list (2.5.7, checked first), over the entries of one scope of the client's
 /// family.  An address that does not parse is refused whenever either list
 /// has entries: policy that cannot be evaluated is policy that failed.
 pub fn ip_acl_verdict(state: &HubState, ip: &str, console: bool) -> i32 {
     let parsed = ip_parse(ip).map(|(f, a)| unmap(f, a)); // never stored mapped; be sure
+    // 2.5.7: a live global deny wins over everything local (plan D4); never
+    // over this hub's own peers or 127.0.0.1 / ::1 (D3).  3 = refused by it.
+    if let Some((f, a)) = parsed
+        && gacl_first_match(state, f, &a, console).is_some()
+        && !crate::gacl::exempt(state, ip)
+    {
+        return 3;
+    }
     let hit = |l: &[IpAcl]| parsed.is_some_and(|(f, a)| ip_acl_match(l, f, &a, console));
     if ip_acl_scope_count(&state.ip_deny, console) > 0 && (parsed.is_none() || hit(&state.ip_deny))
     {
@@ -659,6 +697,15 @@ pub fn ip_acl_check(state: &mut HubState, ip: &str, console: bool) -> i32 {
     let Some((f, a)) = ip_parse(ip).map(|(f, a)| unmap(f, a)) else {
         return v;
     };
+    if v == 3 {
+        if let Some(g) = gacl_first_match(state, f, &a, console) {
+            let e = &mut state.gacl[g].e;
+            e.last_hit = crate::cstr::now();
+            e.hits = e.hits.saturating_add(1);
+            state.acl_hits_dirty = true;
+        }
+        return v;
+    }
     let l = if v == 1 {
         &mut state.ip_deny
     } else {
@@ -944,6 +991,20 @@ mod tests {
             ip_is_wild("") && ip_is_wild("0.0.0.0") && ip_is_wild("::") && ip_is_wild("0:0::0")
         );
         assert!(!ip_is_wild("::1") && !ip_is_wild("1.2.3.4"));
+        for lo in ["127.0.0.1", "127.255.0.9", "::1", "0:0::1"] {
+            assert!(ip_is_loopback(lo), "{lo}");
+        }
+        for not in [
+            "",
+            "128.0.0.1",
+            "10.0.0.1",
+            "::",
+            "::2",
+            "::ffff:127.0.0.1",
+            "localhost",
+        ] {
+            assert!(!ip_is_loopback(not), "{not}");
+        }
         let sa = sockaddr_from_ip("::1", 6000).unwrap();
         assert!(sa.is_ipv6());
         assert_eq!(sockaddr_ip(&sa), "::1");

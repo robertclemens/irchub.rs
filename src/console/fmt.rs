@@ -4523,6 +4523,10 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         &num(r.rvi("deny", 0)),
         b" ",
         dot,
+        b" global ",
+        &num(r.rvi("global", 0)),
+        b" ",
+        dot,
         b" blocked ",
         &num(r.rvi("blocked", 0)),
         b" ",
@@ -4535,19 +4539,27 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         selfv,
     ]);
     title(ctx, out, b"Access lists", Some(&snp(160, right)));
-    for pass in 0..2 {
+    // pass 2 (2.5.7): the global deny list, the same on every hub
+    for pass in 0..3 {
         let list: &[u8] = if pass == 0 { b"allow" } else { b"deny" };
+        let gpass = pass == 2;
         title(
             ctx,
             out,
-            if pass == 0 { b"Allow" } else { b"Deny" },
-            Some(if pass == 0 {
-                b"only these addresses may connect"
-            } else {
-                b"these addresses are refused"
+            match pass {
+                0 => b"Allow".as_slice(),
+                1 => b"Deny",
+                _ => b"Global deny",
+            },
+            Some(match pass {
+                0 => b"only these addresses may connect".as_slice(),
+                1 => b"these addresses are refused",
+                _ => b"refused on every hub, before the lists above",
             }),
         );
-        const COLS: [Col; 8] = [
+        // 2.5.7: BY (the admin who added it) and REASON go to line 2 when
+        // the table is stacked
+        const COLS: [Col; 10] = [
             col("#", b'R', 1),
             col("PATTERN", b'L', 1),
             col("COVERS", b'L', 1),
@@ -4556,10 +4568,15 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             col("LAST HIT", b'L', 1),
             col("HITS", b'R', 1),
             col("", b'L', 1),
+            col("BY", b'L', 2),
+            col("REASON", b'L', 2),
         ];
         let mut t = Tbl::new(&COLS, -1, 1, 1);
         for x in &rep.r {
             if !x.is("acl") || x.rv("list") != Some(list) {
+                continue;
+            }
+            if (x.rv("where") == Some(b"global")) != gpass {
                 continue;
             }
             let nn = snp(16, num(x.rvi("n", 0)));
@@ -4587,6 +4604,8 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 Some(&last),
                 Some(&hits),
                 Some(cov_you),
+                x.rv("by"),
+                x.rv("reason"),
             ];
             t.row(ctx, RL_NORMAL, None, &cells);
         }
@@ -4604,6 +4623,10 @@ fn render_acl_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             );
         } else {
             line(out, RL_DIM, &[b"  (empty)"]);
+        }
+        if gpass && let Some(n) = r.rv("not_on") {
+            let w = snp(320, cat(&[b"not enforced on hubs before 2.5.7: ", n]));
+            warn(ctx, out, &w);
         }
     }
     // 2.5.5: temporary blocks (rate limits and strikes), never in the lists
@@ -4709,8 +4732,15 @@ fn render_acl_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let add = rep.code == b"acl.added";
     let list = r.rv("list").unwrap_or(b"?");
     let cscope = r.rv("scope") == Some(b"console");
+    let global = r.rv("where") == Some(b"global");
     let what = cat(&[
-        if list == b"allow" { b"Allow" } else { b"Deny" },
+        if global {
+            b"Global deny".as_slice()
+        } else if list == b"allow" {
+            b"Allow"
+        } else {
+            b"Deny"
+        },
         b" list",
         if cscope { b" (console)" } else { b"" },
     ]);
@@ -4724,12 +4754,39 @@ fn render_acl_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b")",
     ]);
     ok(ctx, &what, Some(&snp(160, subj)), out);
-    effect(ctx, out, b"local to this hub (the lists are not synced)");
+    if let Some(why) = r.rv("reason") {
+        effect(
+            ctx,
+            out,
+            &snp(crate::consts::ACL_REASON_MAX + 16, cat(&[b"reason: ", why])),
+        );
+    }
+    if global {
+        let n = r.rvi("hubs", 0);
+        let e = cat(&[
+            b"every hub of the network: sent to ",
+            &num(n),
+            b" linked hub",
+            pl(n),
+        ]);
+        effect(ctx, out, &snp(96, e));
+        if let Some(nw) = r.rv("not_on") {
+            let w = snp(320, cat(&[b"not enforced on hubs before 2.5.7: ", nw]));
+            warn(ctx, out, &w);
+        }
+    } else {
+        effect(ctx, out, b"local to this hub (the lists are not synced)");
+    }
     if cscope {
         effect(
             ctx,
             out,
-            b"console scope: applies to SSH logins only, bots and other hubs are not affected",
+            if global {
+                b"console scope: applies to SSH logins only, bots and hub links are not affected"
+                    .as_slice()
+            } else {
+                b"console scope: applies to SSH logins only, bots and other hubs are not affected"
+            },
         );
     }
     if r.rvb("first") {
@@ -5271,12 +5328,12 @@ fn render_channel_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b" bots online",
     ]);
     title(ctx, out, b"Channels", Some(&snp(96, right)));
-    // CHANNEL, the registry's settings, ADDED / CHANGED, OTHER (unknown set.*)
+    // CHANNEL, the registry's settings, MODIFIED, OTHER (unknown set.*)
     let mut cols: Vec<Col> = vec![col("CHANNEL", b'L', 1)];
     for cs in CHAN_SETTINGS {
         cols.push(col(cs.1, b'L', 2));
     }
-    cols.push(col("ADDED / CHANGED", b'L', 1));
+    cols.push(col("MODIFIED", b'L', 1));
     let other = rep
         .r
         .iter()
@@ -6415,7 +6472,7 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("ASSIGNED", b'R', 1),
         col("WEIGHT", b'R', 2),
         col("MAX", b'R', 2),
-        col("ADDED", b'L', 2),
+        col("MODIFIED", b'L', 2),
     ];
     let mut t = Tbl::new(&COLS, -1, 1, 1);
     for c in rows {
@@ -7172,7 +7229,7 @@ fn render_ban_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("STICKY", b'L', 2),
         col("BY", b'L', 2),
         col("REASON", b'L', 2),
-        col("ADDED", b'L', 2),
+        col("MODIFIED", b'L', 2),
     ];
     let mut t = Tbl::new(&COLS, -1, 1, 1);
     for c in rows {

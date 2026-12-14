@@ -430,18 +430,89 @@ fn sd_push(state: &mut HubState, ci: usize, packet: &str, kinds: &[Vec<u8>], all
     peer_enqueue_sync(state, ci, CMD_PEER_SYNC, lane, &text, None);
 }
 
+/// One [ACCESS_CONTROL] line when a global entry goes live or is removed, on
+/// the hub the admin typed it on and on every hub it reaches (2.5.7 plan
+/// §7): the admin and the origin hub by name + uuid.  C `gacl_log_change`.
+pub fn gacl_log_change(state: &HubState, i: usize, ch: crate::gacl::Change, place: Option<&str>) {
+    let g = &state.gacl[i];
+    let scope = if g.e.console { " (console)" } else { "" };
+    match ch {
+        crate::gacl::Change::Added => {
+            let by = if g.e.by_uuid.is_empty() {
+                "an unknown admin".to_string()
+            } else {
+                state.who('u', &g.e.by_uuid)
+            };
+            let hub = match place {
+                Some(p) => p.to_string(),
+                None if !g.by_hub.is_empty() => state.who('h', &g.by_hub),
+                None => "an unknown hub".to_string(),
+            };
+            let reason = if g.e.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" reason \"{}\"", g.e.reason)
+            };
+            crate::hlog_info!(
+                "[ACCESS_CONTROL] Global deny {}{scope} added by {by} on {hub}{reason}\n",
+                g.e.pattern
+            );
+        }
+        crate::gacl::Change::Removed => {
+            let by = if g.del_by.is_empty() {
+                "an unknown admin".to_string()
+            } else {
+                state.who('u', &g.del_by)
+            };
+            let on = place.map(|p| format!(" on {p}")).unwrap_or_default();
+            crate::hlog_info!(
+                "[ACCESS_CONTROL] Global deny {}{scope} removed by {by}{on}\n",
+                g.e.pattern
+            );
+        }
+        _ => {}
+    }
+}
+
+/// 2.5.7: the sync text a peer compares against.  A peer whose presence S
+/// lacks caps g (a hub before 2.5.7) never stores gx| lines, so they are
+/// left out of what it is digested and pushed against: else the gx kind
+/// would differ every round.  None = use `full` as it is.  C `sync_view_for`.
+fn sync_view_for(state: &HubState, ci: usize, full: &str) -> Option<zeroize::Zeroizing<String>> {
+    if state.clients[ci].p2_g || !full.contains("gx|") {
+        return None;
+    }
+    let mut v = zeroize::Zeroizing::new(String::with_capacity(full.len()));
+    for l in full.split_inclusive('\n').filter(|l| !l.starts_with("gx|")) {
+        v.push_str(l);
+    }
+    Some(v)
+}
+
 /// One periodic anti-entropy round: to each peer the digest of `full`, or
 /// the full state to a peer whose version is not known yet, on every
 /// SYNC_DIGEST_FULL_EVERY-th round (S2, the backstop: 2.5.5 D2) and when the
 /// digest cannot be built.  C `hub_anti_entropy_round`.
 pub fn anti_entropy_round(state: &mut HubState, full: &str) {
-    let dg = crate::sync_digest::digest(full.as_bytes());
+    let dg_all = crate::sync_digest::digest(full.as_bytes());
+    // the digest without gx| for peers before 2.5.7, built on first need
+    let mut dg_old: Option<Option<Vec<u8>>> = None;
     let lane = if full.len() > 1024 {
         Lane::Bulk
     } else {
         Lane::Delta
     };
     for ci in state.peer_clients() {
+        let mut dg = dg_all.clone();
+        if dg.is_some() && !state.clients[ci].p2_g {
+            if dg_old.is_none() {
+                dg_old = Some(match sync_view_for(state, ci, full) {
+                    Some(v) => crate::sync_digest::digest(v.as_bytes()),
+                    None => dg_all.clone(),
+                });
+            }
+            dg = dg_old.clone().flatten();
+        }
         let digest = dg.is_some() && peer_version_level(state, ci) == 2 && {
             let c = &mut state.clients[ci];
             c.sd_rounds = c.sd_rounds.wrapping_add(1);
@@ -498,7 +569,12 @@ fn sd_note_stuck(state: &mut HubState, ci: usize, bad: &[Vec<u8>]) -> bool {
 /// CMD_SYNC_DIGEST from a peer: a digest to compare, or a pull to answer.
 /// C `process_sync_digest`.
 pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
-    let full = zeroize::Zeroizing::new(generate_sync_packet(state));
+    let mut full = zeroize::Zeroizing::new(generate_sync_packet(state));
+    if let Some(v) = sync_view_for(state, ci, &full) {
+        // 2.5.7: no gx| for a peer before it (the old text wiped first)
+        zeroize::Zeroize::zeroize(&mut *full);
+        full.push_str(&v);
+    }
     let p = payload.as_bytes();
     if p.starts_with(b"r|") {
         match crate::sync_digest::parse_pull(p) {
@@ -866,6 +942,9 @@ pub fn generate_sync_packet(state: &HubState) -> String {
     let mut rv = String::new();
     crate::revoke::gsetting_append(state, &mut rv);
     crate::revoke::append(state, &mut rv);
+    // 2.5.7: the global deny list (stripped for a peer without caps g, see
+    // sync_view_for)
+    crate::gacl::append(state, &mut rv);
     if out.len() + rv.len() < max_len {
         out.push_str(&rv);
     }
@@ -1393,6 +1472,32 @@ pub fn process_peer_sync(state: &mut HubState, payload: &str, origin_fd: i32, bc
             continue;
         }
 
+        // gx|...: a global deny entry (2.5.7, gacl), merged field-wise.
+        if let Some(body) = line.strip_prefix("gx|") {
+            match crate::gacl::parse(body) {
+                None => crate::hlog_warning!("[MESH] Dropped malformed gx| line from peer\n"),
+                Some(g) => {
+                    if let Some((i, ch)) = crate::gacl::merge(state, &g)
+                        && ch != crate::gacl::Change::Same
+                    {
+                        cnt.updates += 1;
+                        state.config_dirty = true;
+                        state.ip_acl_changed = true;
+                        if matches!(
+                            ch,
+                            crate::gacl::Change::Added | crate::gacl::Change::Removed
+                        ) {
+                            gacl_log_change(state, i, ch, None);
+                        }
+                        if cnt.forward.len() + GACL_LINE_MAX < MAX_SYNC_PAYLOAD {
+                            cnt.forward.push_str(&crate::gacl::format(&state.gacl[i]));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         // rv|...: a revoked bot, union-merged (revoke).
         if let Some(body) = line.strip_prefix("rv|") {
             match crate::revoke::parse(body) {
@@ -1614,6 +1719,7 @@ pub fn execute_purge(
     // --- Channel-binding tombstones, and flags / bindings whose user is gone
     //     (a live user's "*" del stays: access::purge) ---
     purged_count += access::purge(state, cutoff) as i32;
+    purged_count += crate::gacl::purge(state, cutoff) as i32; // 2.5.7 global deny tombstones
 
     // --- Tombstoned bots (a d|1 entry present, regardless of is_active) ---
     let mut kept_bots = Vec::new();
