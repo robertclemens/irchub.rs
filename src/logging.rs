@@ -36,6 +36,11 @@ struct LogState {
     console_level: i32,
     max_size: i64,
     file: Option<File>,
+    /// HM-10 (review 2026-12-13, C g_log_size / g_log_checked): bytes in the
+    /// file as far as we know, and when the path and size were last checked
+    /// (at most once a second; between checks the cap counts what we write).
+    size: i64,
+    checked: i64,
 }
 
 thread_local! {
@@ -46,6 +51,8 @@ thread_local! {
             console_level: HUB_DEFAULT_CONSOLE_LOG_LEVEL,
             max_size: HUB_LOG_FILE_SIZE,
             file: None,
+            size: 0,
+            checked: 0,
         })
     };
 }
@@ -100,6 +107,7 @@ fn open_log(truncate: bool) -> Option<File> {
         .create(true)
         .truncate(truncate)
         .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(HUB_LOG_FILE)
         .ok()?;
     if let Ok(md) = f.metadata()
@@ -250,44 +258,67 @@ pub fn hub_log_bytes_at(level: i32, msg: &[u8]) {
 /// without writing when the file cannot be opened.
 fn file_write(time_buf: &str, msg: &[u8]) {
     LOG.with_borrow_mut(|l| {
-        // Does the path still point at the same inode as the open handle?  A
-        // plain existence check misses a file that was deleted and recreated:
-        // the old handle would go on writing to the unlinked inode while the
-        // path belongs to a different file.
-        if let Some(f) = &l.file {
-            let same = match (std::fs::metadata(HUB_LOG_FILE), f.metadata()) {
-                (Ok(p), Ok(h)) => p.ino() == h.ino(),
-                _ => false,
-            };
-            if !same {
-                l.file = None;
+        let now = crate::cstr::now();
+        // HM-10: the path/inode and size checks run at most once a second.
+        // The per-line flush stays: the log is read live, and a crash keeps
+        // every line written before it.
+        if l.file.is_some() && now != l.checked {
+            l.checked = now;
+            // Does the path still point at the same inode as the open handle?
+            // A plain existence check misses a file that was deleted and
+            // recreated: the old handle would go on writing to the unlinked
+            // inode while the path belongs to a different file.
+            let f = l.file.as_ref().expect("checked above");
+            match (std::fs::metadata(HUB_LOG_FILE), f.metadata()) {
+                (Ok(p), Ok(h)) if p.ino() == h.ino() && p.dev() == h.dev() => {
+                    l.size = h.len() as i64; // truncated from outside, say
+                }
+                _ => l.file = None,
             }
         }
         if l.file.is_none() {
             l.file = open_log(false);
+            l.size = l
+                .file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map_or(0, |m| m.len() as i64);
+            l.checked = now;
         }
-        let Some(f) = &mut l.file else { return };
+        if l.file.is_none() {
+            return;
+        }
 
         let max_size = if l.max_size > 0 {
             l.max_size
         } else {
             HUB_LOG_FILE_SIZE
         };
-        if let Ok(md) = std::fs::metadata(HUB_LOG_FILE)
-            && md.len() as i64 >= max_size
-        {
+        if l.size >= max_size {
             l.file = open_log(true);
             let Some(f) = &mut l.file else { return };
-            let _ = writeln!(f, "[{time_buf}] Log file truncated (size limit reached)");
-            let _ = f.flush();
+            let note = format!("[{time_buf}] Log file truncated (size limit reached)\n");
+            if f.write_all(note.as_bytes())
+                .and_then(|_| f.flush())
+                .is_err()
+            {
+                l.file = None;
+                return;
+            }
+            l.size = note.len() as i64;
             // The line that tripped the cap is kept, after the notice.
-            let _ = write!(f, "[{time_buf}] {}", sanitize(msg));
-            let _ = f.flush();
-            return;
         }
 
-        let _ = write!(f, "[{time_buf}] {}", sanitize(msg));
-        let _ = f.flush();
+        let line = format!("[{time_buf}] {}", sanitize(msg));
+        let Some(f) = &mut l.file else { return };
+        if f.write_all(line.as_bytes())
+            .and_then(|_| f.flush())
+            .is_err()
+        {
+            l.file = None;
+            return;
+        }
+        l.size += line.len() as i64;
     });
 }
 

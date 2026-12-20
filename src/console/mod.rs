@@ -69,6 +69,8 @@ pub enum FromConsole {
         stream: UnixStream,
         name: String,
         ip: String,
+        /// CO-1: the Ed25519 key that passed auth.
+        key: [u8; 32],
     },
     /// A refused login: fed to the failed-auth rate limiter.
     Fail {
@@ -136,8 +138,19 @@ impl ConsoleLink {
             return true;
         }
         if self.outq_off > 0 {
-            self.outq.drain(..self.outq_off);
+            let pending = self.outq.len() - self.outq_off;
+            self.outq.copy_within(self.outq_off.., 0);
+            crypto::wipe(&mut self.outq[pending..]);
+            self.outq.truncate(pending);
             self.outq_off = 0;
+        }
+        let required = self.outq.len() + need;
+        if required > self.outq.capacity() {
+            let capacity = required.max(self.outq.capacity().saturating_mul(2));
+            let mut next = Vec::with_capacity(capacity.min(CONSOLE_CORE_OUTQ_MAX));
+            next.extend_from_slice(&self.outq);
+            crypto::wipe(&mut self.outq);
+            self.outq = next;
         }
         self.outq
             .extend_from_slice(&((1 + data.len()) as u32).to_be_bytes());
@@ -163,7 +176,11 @@ impl ConsoleLink {
         while self.outq.len() > self.outq_off {
             match self.stream.write(&self.outq[self.outq_off..]) {
                 Ok(0) => return false,
-                Ok(n) => self.outq_off += n,
+                Ok(n) => {
+                    let end = self.outq_off + n;
+                    crypto::wipe(&mut self.outq[self.outq_off..end]);
+                    self.outq_off = end;
+                }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::Interrupted =>
@@ -553,7 +570,13 @@ fn admin_by_name(state: &HubState, name: &str) -> Option<usize> {
         .position(|u| u.typ == 'a' && u.is_active && u.name == name)
 }
 
-fn open_console(state: &mut HubState, stream: UnixStream, name: String, ip: String) {
+fn open_console(
+    state: &mut HubState,
+    stream: UnixStream,
+    name: String,
+    ip: String,
+    key: &[u8; 32],
+) {
     let pk = admin_by_name(state, &name).and_then(|ui| {
         let u = &state.user_records[ui];
         if u.has_pubkey {
@@ -568,6 +591,13 @@ fn open_console(state: &mut HubState, stream: UnixStream, name: String, ip: Stri
         );
         return;
     };
+    // CO-1: the key that logged in must still be the admin's key.
+    if !crypto::ct_eq(key, &pk[..32]) {
+        crate::hlog_warning!(
+            "[CONSOLE] Login for '{name}' from {ip} used a key that is no longer the admin's — closing\n"
+        );
+        return;
+    }
     if state.clients.len() >= MAX_CLIENTS {
         crate::hlog_warning!("[CONSOLE] Console for {name} from {ip} refused: client table full\n");
         return;
@@ -605,6 +635,7 @@ fn open_console(state: &mut HubState, stream: UnixStream, name: String, ip: Stri
     c.internal = true;
     c.inbound = true; // the SSH side came in on the listener
     c.console = Some(Box::new(link));
+    c.conn_counted = true;
     state.clients.push(c);
     ratelimit::increment_active_connections(state, &ip);
 
@@ -625,7 +656,14 @@ fn open_console(state: &mut HubState, stream: UnixStream, name: String, ip: Stri
 /// console exactly as the console thread's Open message makes one.
 #[cfg(feature = "test-hooks")]
 pub fn test_open(state: &mut HubState, stream: UnixStream, name: &str, ip: &str) {
-    open_console(state, stream, name.to_string(), ip.to_string());
+    let mut key = [0u8; 32];
+    if let Some(ui) = admin_by_name(state, name)
+        && let Some(pk) = crypto::pubkey_b64_decode(&state.user_records[ui].pubkey_b64)
+        && pk.len() >= 32
+    {
+        key.copy_from_slice(&pk[..32]);
+    }
+    open_console(state, stream, name.to_string(), ip.to_string(), &key);
 }
 
 /// The wake socket is readable: logins, refusals, audit lines.
@@ -647,7 +685,12 @@ pub fn on_wake(state: &mut HubState) {
     }
     for m in msgs {
         match m {
-            FromConsole::Open { stream, name, ip } => open_console(state, stream, name, ip),
+            FromConsole::Open {
+                stream,
+                name,
+                ip,
+                key,
+            } => open_console(state, stream, name, ip, &key),
             FromConsole::Fail { ip, name, reason } => {
                 crate::hlog_warning!("[CONSOLE] Refused SSH login '{name}' from {ip}: {reason}\n");
                 ratelimit::ssh_failed(state, &ip);

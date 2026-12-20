@@ -29,6 +29,51 @@ pub fn cfg_owed_take() -> bool {
     CFG_OWED.swap(false, Relaxed)
 }
 
+/// Drop the oldest queued message of lane `vl` (HL1-4).  `li` is the lane the
+/// overflow came from, for the log line.  False = that lane was empty.
+fn peer_drop_oldest(client: &mut HubClient, vl: usize, li: usize, keep: Option<&str>) -> bool {
+    let fd = client.fd;
+    let msgs = &mut client.out_lanes[vl].msgs;
+    let skip = usize::from(
+        vl == li
+            && msgs
+                .front()
+                .is_some_and(|m| Some(m.coalesce_key.as_str()) == keep),
+    );
+    let Some(old) = msgs.remove(skip) else {
+        return false;
+    };
+    client.out_lanes[vl].bytes -= old.len();
+    client.out_total_bytes -= old.len();
+    let name = if li == Lane::Delta.index() {
+        "DELTA"
+    } else {
+        "BULK"
+    };
+    let t = now();
+    client.overflow_at = t; // 2.5.7: OVERFLOW_STALL_TIMEOUT
+    if t - client.drop_logged >= QUEUE_DROP_LOG_EVERY {
+        if client.drop_unlogged > 0 {
+            crate::hlog_warning!(
+                "[MESH] queue {name} lane full — dropping oldest (peer fd={fd}); \
+                 {} more dropped in the last {}s\n",
+                client.drop_unlogged,
+                t - client.drop_logged
+            );
+        } else {
+            crate::hlog_warning!(
+                "[MESH] queue {name} lane full — dropping oldest (peer fd={fd})\n"
+            );
+        }
+        client.drop_logged = t;
+        client.drop_unlogged = 0;
+    } else {
+        client.drop_unlogged += 1;
+    }
+    cfg_push_lost(client, &old);
+    true
+}
+
 /// peer_enqueue(): put `m` on the client's lane, coalescing when its key
 /// matches one already queued.
 ///
@@ -42,7 +87,6 @@ pub fn enqueue(client: &mut HubClient, m: QueuedMsg) -> bool {
         return false;
     }
     let li = m.lane.index();
-    let fd = client.fd;
     let lane = &mut client.out_lanes[li];
 
     // Coalescing (Phase 5; harmless when the key is empty).  Walk the lane
@@ -51,11 +95,34 @@ pub fn enqueue(client: &mut HubClient, m: QueuedMsg) -> bool {
     if !m.coalesce_key.is_empty()
         && let Some(cur) = lane
             .msgs
-            .iter_mut()
+            .iter()
             .find(|c| !c.coalesce_key.is_empty() && c.coalesce_key == m.coalesce_key)
     {
         let old_bytes = cur.len();
         let new_bytes = m.len();
+        if li != Lane::Urgent.index()
+            && new_bytes + client.out_lanes[Lane::Urgent.index()].bytes <= MAX_QUEUED_BYTES_PER_PEER
+        {
+            for vl in [li, Lane::Bulk.index(), Lane::Delta.index()] {
+                while client.out_total_bytes - old_bytes + new_bytes > MAX_QUEUED_BYTES_PER_PEER
+                    && peer_drop_oldest(client, vl, li, Some(&m.coalesce_key))
+                {}
+            }
+        }
+        if client.out_total_bytes - old_bytes + new_bytes > MAX_QUEUED_BYTES_PER_PEER {
+            if matches!(m.cmd, CMD_BOT_TREE | CMD_BOT_TREE_DELTA) {
+                client.tree_sent_valid = false;
+            }
+            return false;
+        }
+        let lane = &mut client.out_lanes[li];
+        let Some(cur) = lane
+            .msgs
+            .iter_mut()
+            .find(|c| c.coalesce_key == m.coalesce_key)
+        else {
+            return false;
+        };
         cur.payload = m.payload;
         cur.lamport_seq = m.lamport_seq;
         // The newer frame wins whole: a queued full config may be replaced
@@ -71,41 +138,36 @@ pub fn enqueue(client: &mut HubClient, m: QueuedMsg) -> bool {
         return true;
     }
 
-    if lane.msgs.len() >= MAX_QUEUE_PER_LANE
+    if client.out_lanes[li].msgs.len() >= MAX_QUEUE_PER_LANE
         || client.out_total_bytes + m.len() > MAX_QUEUED_BYTES_PER_PEER
     {
         if li == Lane::Urgent.index() {
             // The caller sees false and decides whether to disconnect.
             return false;
         }
-        if let Some(old) = lane.msgs.pop_front() {
-            lane.bytes -= old.len();
-            client.out_total_bytes -= old.len();
-            let t = now();
-            if t - client.drop_logged >= QUEUE_DROP_LOG_EVERY {
-                if client.drop_unlogged > 0 {
-                    crate::hlog_warning!(
-                        "[MESH] queue {} lane full — dropping oldest (peer fd={fd}); \
-                         {} more dropped in the last {}s\n",
-                        m.lane.name(),
-                        client.drop_unlogged,
-                        t - client.drop_logged
-                    );
-                } else {
-                    crate::hlog_warning!(
-                        "[MESH] queue {} lane full — dropping oldest (peer fd={fd})\n",
-                        m.lane.name()
-                    );
-                }
-                client.drop_logged = t;
-                client.drop_unlogged = 0;
-            } else {
-                client.drop_unlogged += 1;
+        // Drop oldest messages to make room.  The lane's own entry count is
+        // bounded first; the byte cap is a hard bound on the peer total: this
+        // lane, then BULK, then DELTA give way (never URGENT) until the new
+        // message fits.  Reject if urgent traffic leaves insufficient room.
+        if client.out_lanes[li].msgs.len() >= MAX_QUEUE_PER_LANE {
+            peer_drop_oldest(client, li, li, None);
+        }
+        let victims = [None, Some(Lane::Bulk.index()), Some(Lane::Delta.index())];
+        let mut v = 0;
+        while client.out_total_bytes + m.len() > MAX_QUEUED_BYTES_PER_PEER && v < 3 {
+            let vl = victims[v].unwrap_or(li);
+            if vl == Lane::Urgent.index() || !peer_drop_oldest(client, vl, li, None) {
+                v += 1;
             }
-            cfg_push_lost(client, &old);
         }
     }
 
+    if client.out_total_bytes + m.len() > MAX_QUEUED_BYTES_PER_PEER {
+        if matches!(m.cmd, CMD_BOT_TREE | CMD_BOT_TREE_DELTA) {
+            client.tree_sent_valid = false;
+        }
+        return false;
+    }
     // Output waiting where none was: the write-stall clock starts.
     if !client.has_pending_writes() {
         client.write_wait_since = now();
@@ -143,16 +205,12 @@ fn cfg_push_lost(client: &mut HubClient, m: &QueuedMsg) {
 /// cfg_frame_written(): the queued config frame went to the socket, so the
 /// bot will hold its text.
 fn cfg_frame_written(client: &mut HubClient) {
-    if !client.cfg_queued {
-        return;
-    }
-    let Some(next) = client.cfg_next.take() else {
+    let Some(next) = client.cfg_writing.take() else {
         return;
     };
     use sha2::{Digest, Sha256};
     client.cfg_base_hash = Sha256::digest(next.as_slice()).into();
     client.cfg_base = Some(next);
-    client.cfg_queued = false;
 }
 
 /// Review 6: the AAD of frame number `ctr` sent with direction byte `dir` on a
@@ -220,6 +278,8 @@ fn encrypt_into_writing(client: &mut HubClient, m: &QueuedMsg) -> usize {
 fn push_in_flight(client: &mut HubClient) -> bool {
     while client.writing_offset < client.writing_buf.len() {
         let Some(sock) = &client.sock else {
+            client.cfg_writing = None;
+            client.send_dead = true;
             client.writing_buf.clear();
             client.writing_offset = 0;
             return false;
@@ -248,10 +308,14 @@ fn push_in_flight(client: &mut HubClient) -> bool {
                 );
                 client.writing_buf.clear();
                 client.writing_offset = 0;
+                // HL1-3: a part-sent frame breaks the stream; reap
+                client.cfg_writing = None;
+                client.send_dead = true;
                 return false;
             }
         }
     }
+    cfg_frame_written(client);
     client.writing_buf.clear();
     client.writing_offset = 0;
     true
@@ -308,7 +372,8 @@ pub fn drain_writable(client: &mut HubClient) {
             }
             crate::stats::tx(m.cmd, wire_len);
             if m.cfg_frame {
-                cfg_frame_written(client);
+                client.cfg_writing = client.cfg_next.take();
+                client.cfg_queued = false;
             }
             drop(m);
             client.writing_offset = 0;
@@ -340,14 +405,42 @@ pub fn send_urgent(client: &mut HubClient, cmd: u8, payload: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{TcpListener, TcpStream};
-
     fn client() -> HubClient {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        HubClient::new(s, 42, "127.0.0.1", MAX_BUFFER)
+        HubClient::new_detached(42, "127.0.0.1", MAX_BUFFER)
     }
-
+    #[test]
+    fn config_completion_keeps_the_next_queue_entry() {
+        let mut c = client();
+        c.cfg_writing = Some(zeroize::Zeroizing::new(vec![1]));
+        c.cfg_next = Some(zeroize::Zeroizing::new(vec![2]));
+        c.cfg_queued = true;
+        assert!(c.cfg_base.is_none());
+        cfg_frame_written(&mut c);
+        assert_eq!(c.cfg_base.unwrap().as_slice(), &[1]);
+        assert_eq!(c.cfg_next.unwrap().as_slice(), &[2]);
+        assert!(c.cfg_queued);
+    }
+    #[test]
+    fn cap_preserves_coalesced_slot() {
+        let mut c = client();
+        let msg = |data: &[u8]| {
+            let mut m = QueuedMsg::new(CMD_PEER_SYNC, Lane::Bulk, data).unwrap();
+            m.set_coalesce("h", 1, "k");
+            m
+        };
+        assert!(enqueue(&mut c, msg(b"a")));
+        c.out_lanes[Lane::Urgent.index()].bytes = MAX_QUEUED_BYTES_PER_PEER - 1;
+        c.out_total_bytes = MAX_QUEUED_BYTES_PER_PEER;
+        assert!(!enqueue(&mut c, msg(b"ab")));
+        assert_eq!(c.out_lanes[Lane::Bulk.index()].msgs[0].len(), 1);
+        assert!(!enqueue(
+            &mut c,
+            QueuedMsg::new(CMD_PEER_SYNC, Lane::Delta, b"ab").unwrap()
+        ));
+        assert_eq!(c.out_total_bytes, MAX_QUEUED_BYTES_PER_PEER - 1);
+        assert!(enqueue(&mut c, msg(b"a")));
+        assert_eq!(c.out_lanes[Lane::Bulk.index()].msgs[0].len(), 1);
+    }
     #[test]
     fn coalescing_replaces_in_place() {
         let mut c = client();

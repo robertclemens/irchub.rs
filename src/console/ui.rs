@@ -108,7 +108,16 @@ pub fn sanitize(input: &[u8], cap: usize) -> Vec<u8> {
                 continue;
             }
             let cp = utf8_cp(&input[i..], ul);
-            if (0x80..=0x9F).contains(&cp) {
+            // C1 controls, plus UI1-2 / FM1-1: bidi and invisible format
+            // controls (dropped like C1; U+200B-200D stay)
+            if (0x80..=0x9F).contains(&cp)
+                || cp == 0x061C
+                || cp == 0x200E
+                || cp == 0x200F
+                || (0x2028..=0x202E).contains(&cp)
+                || (0x2060..=0x2069).contains(&cp)
+                || cp == 0xFEFF
+            {
                 i += ul;
                 continue;
             }
@@ -184,13 +193,18 @@ fn wrap_end(s: &[u8], start: usize, width: i32) -> usize {
     i
 }
 
+/// At most this many rows of one scrollback line: `sb_layout` draws no more,
+/// and `wrap_rows` counts no more, so `sb_floor` / `scroll_view` page by what
+/// is drawn.
+const SB_LINE_ROWS: usize = 256;
+
 fn wrap_rows(s: &[u8], width: i32) -> i32 {
     if s.is_empty() || width <= 0 {
         return 1;
     }
     let mut rows = 0;
     let mut i = 0;
-    while i < s.len() {
+    while i < s.len() && rows < SB_LINE_ROWS as i32 {
         i = wrap_end(s, i, width);
         rows += 1;
     }
@@ -742,6 +756,7 @@ enum B {
     ChanKick,
     Pool,
     NetJoin,
+    Flood,
 }
 
 struct CmdDef {
@@ -859,6 +874,8 @@ const CMDS: &[CmdDef] = &[
     cmd!("ban", Some("list"), CMD_ADMIN_BAN, B::Ban, 0, 1, Cf::None, Pre::None, "", "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", None),
     cmd!("ban", Some("add"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban add <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "list a ban; one opped bot sets it on the channel now (never on a bot or user)", None),
     cmd!("ban", Some("del"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "ban del <#chan|*> <mask>", "remove a listed ban", None),
+    cmd!("flood", Some("list"), CMD_ADMIN_FLOOD, B::Flood, 0, 1, Cf::None, Pre::None, "", "flood list [bot]", "the ignores bots hold now: command, message and CTCP floods, and quiet mode", None),
+    cmd!("flood", Some("clear"), CMD_ADMIN_FLOOD, B::Flood, 2, 0, Cf::None, Pre::None, "", "flood clear <bot> <host|user|all>", "have a bot drop its ignores of a host or user (all: every ignore and quiet mode; asks y/N)", None),
     cmd!("upgrade", Some("status"), CMD_ADMIN_UPGRADE_STATUS, B::Fixed, 0, 0, Cf::None, Pre::None, "", "upgrade status", "the upgrade run on this hub", None),
     cmd!("upgrade", Some("releases"), CMD_ADMIN_UPGRADE_STATUS, B::UpgReleases, 0, 0, Cf::None, Pre::None, "", "upgrade releases", "releases both products offer, and the nodes", None),
     cmd!("upgrade", Some("history"), CMD_ADMIN_UPGRADE_STATUS, B::UpgHistory, 0, 1, Cf::None, Pre::None, "", "upgrade history [<run>]", "the last upgrade runs; <run> shows one with every node", None),
@@ -878,7 +895,7 @@ const CMDS: &[CmdDef] = &[
 ];
 
 /// The root nouns, in help order, with what each groups.
-const GROUPS: [(&str, &str); 12] = [
+const GROUPS: [(&str, &str); 13] = [
     ("bot", "registered bots"),
     ("hub", "this hub and the hubs it links to"),
     ("log", "the hub log"),
@@ -889,6 +906,7 @@ const GROUPS: [(&str, &str); 12] = [
     ("server", "the IRC server pool and network"),
     ("network", "this hub's network id"),
     ("ban", "listed bans"),
+    ("flood", "bots' flood ignores"),
     ("upgrade", "rolling upgrades"),
     ("display", "this session's screen"),
 ];
@@ -917,6 +935,7 @@ const CMD_FLAGS: &[(&str, &str, &str)] = &[
     ("server", "add", "s"), ("server", "set", "s"), ("server", "del", "s"),
     ("server", "clear", "s"), ("server", "network", "s"), ("server", "rebalance", "s"),
     ("network", "join", "a"),
+    ("flood", "clear", "a"),
     ("upgrade", "start", "u"), ("upgrade", "abort", "u"), ("upgrade", "forget", "u"),
     ("upgrade", "continue", "u"),
     ("upgrade", "keep", "u"),
@@ -1050,6 +1069,15 @@ const CMD_HELP: &[CmdHelp] = &[
                                   each bot is connected to"),
      "bot resync alpha\nbot resync all"),
     ("bot", Some("tree"), None, "bot tree"),
+    ("flood", Some("list"), Some("bot\tone bot's ignores (its uuid or nick; Tab completes both); alone: every \
+                                bot's.  Each row: the kind (cmd: a user's commands, msg / ctcp: a host's messages or CTCPs, \
+                                quiet: the bot's ignore table filled within a minute), the source, the limit it went over, \
+                                and since / until"),
+     "flood list\nflood list alpha"),
+    ("flood", Some("clear"), Some("bot\tthe bot's uuid or nick (Tab completes both)\n\
+                                 host|user|all\tthe host or user name a row of flood list shows, or all: every ignore, and \
+                                 quiet mode ends (asks y/N).  The bot drops them and reports back; flood list shows the rest"),
+     "flood clear alpha evil.example.net\nflood clear alpha all"),
     ("bot", Some("set"),
      Some("(none)\tshows every bot setting: its value, where it comes from, its default\n\
            flood <type>\tcmd, msg or ctcp (below), then N:S = more than N in S seconds trips it \
@@ -1363,6 +1391,9 @@ const ARG_COMP: &[ArgComp] = &[
     ("bot", Some("move"), Some(1), Ck::Words("hub server")),
     ("bot", Some("rekey"), Some(0), Ck::Bot),
     ("bot", Some("resync"), Some(0), Ck::BotNickOr("all")),
+    ("flood", Some("list"), Some(0), Ck::BotNick),
+    ("flood", Some("clear"), Some(0), Ck::BotNick),
+    ("flood", Some("clear"), Some(1), Ck::Words("all")),
     (
         "bot",
         Some("set"),
@@ -1888,7 +1919,7 @@ impl Ui {
             if self.confirming == Confirm::None && !self.rate_ready() {
                 break;
             }
-            let next = self.queued.remove(0);
+            let next = zeroize::Zeroizing::new(self.queued.remove(0));
             if self.confirming != Confirm::None {
                 self.confirm_answer(&next, false);
             } else {
@@ -2202,7 +2233,8 @@ impl Ui {
         }
     }
 
-    /// What changed between two trees, as a line each (D14).
+    /// What changed between two trees, as a line each (D14).  UI1-4: the
+    /// rows' lookups by uuid go through `trow_keys` / `trow_find`.
     fn tree_events(&mut self, old: &[u8], cur: &[u8]) {
         let a = parse_tree(old);
         let b = parse_tree(cur);
@@ -2233,6 +2265,9 @@ impl Ui {
         };
         let hub_a = hubs(&a);
         let hub_b = hubs(&b);
+        // UI1-4 (review 2026-12-13): the B rows of each tree by uuid, so "the
+        // first B row of the other tree with this uuid" is a binary search
+        let (ka, kb) = (trow_keys(&a), trow_keys(&b));
         // other hubs up / down.  A hub out of reach takes its bots out of our
         // tree, but they may still be on it: they are named with the hub as
         // unseen, not as disconnected; a hub back brings its bots in one line.
@@ -2258,7 +2293,7 @@ impl Ui {
                     if bk.typ != b'B' || hub_b[k] != bj.name {
                         continue;
                     }
-                    if a.iter().any(|am| am.typ == b'B' && am.uuid == bk.uuid) {
+                    if trow_find(&ka, &bk.uuid).is_some() {
                         continue; // it was in the tree already
                     }
                     came[k] = true;
@@ -2270,7 +2305,7 @@ impl Ui {
                     if ak.typ != b'B' || hub_a[k] != ai.name {
                         continue;
                     }
-                    if b.iter().any(|bm| bm.typ == b'B' && bm.uuid == ak.uuid) {
+                    if trow_find(&kb, &ak.uuid).is_some() {
                         continue; // still in the tree (moved)
                     }
                     went[k] = true;
@@ -2321,7 +2356,7 @@ impl Ui {
             if bj.typ != b'B' || came[j] {
                 continue;
             }
-            match a.iter().position(|ai| ai.typ == b'B' && ai.uuid == bj.uuid) {
+            match trow_find(&ka, &bj.uuid) {
                 None => {
                     let l = fmtb(&[g_on, b" bot ", &bj.name, b" connected to ", &hub_b[j]]);
                     self.human_event(c_cut(&l, 512), RL_DIM);
@@ -2345,7 +2380,7 @@ impl Ui {
             if ai.typ != b'B' || went[i] {
                 continue;
             }
-            if !b.iter().any(|bj| bj.typ == b'B' && bj.uuid == ai.uuid) {
+            if trow_find(&kb, &ai.uuid).is_none() {
                 let l = fmtb(&[g_off, b" bot ", &ai.name, b" disconnected from ", &hub_a[i]]);
                 self.human_event(c_cut(&l, 512), RL_DIM);
             }
@@ -2621,6 +2656,11 @@ struct Words {
     esc: Vec<Option<Vec<u8>>>,
 }
 
+impl Drop for Words {
+    fn drop(&mut self) {
+        crate::crypto::wipe(&mut self.buf);
+    }
+}
 impl Words {
     fn split(line: &[u8]) -> Words {
         let buf = c_cut(line, CONSOLE_INPUT_MAX).to_vec();
@@ -2667,7 +2707,7 @@ impl Words {
 /// words) a nick, a channel or a mask?  Those may hold '|' and go out
 /// escaped.
 fn name_arg(c: &CmdDef, ws: &Words, argi: usize, k: usize) -> bool {
-    const T: [(&str, &str, u32); 21] = [
+    const T: [(&str, &str, u32); 23] = [
         ("bot", "show", 1),
         ("bot", "del", 1),
         ("bot", "move", 1),
@@ -2689,6 +2729,8 @@ fn name_arg(c: &CmdDef, ws: &Words, argi: usize, k: usize) -> bool {
         ("ban", "list", 1),
         ("ban", "add", 3),
         ("ban", "del", 3),
+        ("flood", "list", 1),
+        ("flood", "clear", 1),
     ];
     let Some(sub) = c.sub else {
         return false;
@@ -3378,7 +3420,7 @@ fn build_payload(
             while i < na {
                 let tok: Vec<u8>;
                 if (a(i)[0] == b'+' || a(i)[0] == b'-') && a(i).len() > 1 {
-                    tok = c_cut(a(i), 96).to_vec();
+                    tok = a(i).to_vec();
                     i += 1;
                 } else if eq_ic(a(i), "flood") {
                     if i + 2 >= na {
@@ -3389,7 +3431,7 @@ fn build_payload(
                             ),
                         );
                     }
-                    tok = c_cut(&fmtb(&[b"flood ", a(i + 1), b"=", a(i + 2)]), 96).to_vec();
+                    tok = fmtb(&[b"flood ", a(i + 1), b"=", a(i + 2)]);
                     i += 3;
                 } else {
                     if i + 1 >= na {
@@ -3403,8 +3445,13 @@ fn build_payload(
                             Some("channel set <#chan|default> <name> <value|default>"),
                         ));
                     }
-                    tok = c_cut(&fmtb(&[a(i), b"=", a(i + 1)]), 96).to_vec();
+                    tok = fmtb(&[a(i), b"=", a(i + 1)]);
                     i += 2;
+                }
+                // C char tok[96]: a token that does not fit is refused, never
+                // sent cut (UI2-3)
+                if tok.len() >= 96 {
+                    return too_long();
                 }
                 o.push(b'|');
                 o.extend_from_slice(&tok.to_ascii_lowercase());
@@ -3456,12 +3503,16 @@ fn build_payload(
                                 hint,
                             );
                         }
-                        if i > 1 && o.len() + 1 < CAP {
+                        // UI2-2: every byte is checked against the cap, the ',' and the copy
+                        if o.len() + 1 >= CAP {
+                            return too_long();
+                        }
+                        if i > 1 {
                             o.push(b',');
                         }
                         for &ch in a(i) {
                             if o.len() + 1 >= CAP {
-                                break;
+                                return too_long();
                             }
                             o.push(if ch == b',' { b';' } else { ch });
                         }
@@ -3522,11 +3573,11 @@ fn build_payload(
                         && pool_set_key(a(i), is_add)
                         && !a(i + 1).contains(&b'=')
                     {
-                        // C usnprintf into char[64]
-                        let mut j = fmtb(&[a(i), b"=", a(i + 1)]);
+                        // C char joined[64]: refused when it does not fit,
+                        // never sent cut (UI2-3)
+                        let j = fmtb(&[a(i), b"=", a(i + 1)]);
                         if j.len() > 63 {
-                            let n = utf8_cut(&j, 63);
-                            j.truncate(n);
+                            return too_long();
                         }
                         joined = j;
                         word = &joined;
@@ -3565,6 +3616,9 @@ fn build_payload(
                 let mut i = 2;
                 let mut dur: Vec<u8> = b"perm".to_vec();
                 let mut sticky = false;
+                if i < na && a(i).len() > 7 && a(i).iter().all(u8::is_ascii_digit) {
+                    return bad("a ban lasts 1 to 5256000 minutes (10 years), or perm", hint);
+                }
                 if i < na && (eq_ic(a(i), "perm") || all_digits(a(i))) {
                     if all_digits(a(i)) {
                         let m = fmt::strtoull(a(i), 10);
@@ -3670,8 +3724,15 @@ fn build_payload(
                     };
                     num.truncate(al - 1);
                 }
-                let v = if all_digits(&num) {
-                    fmt::strtoull(&num, 10).wrapping_mul(mult)
+                // UI2-1: 16+ characters are refused (no cut to 15) and the
+                // product is range-checked before it can wrap
+                let nv = if al < 16 && all_digits(&num) {
+                    fmt::strtoull(&num, 10)
+                } else {
+                    0
+                };
+                let v = if nv <= (1024u64 * 1024 * 1024) / mult {
+                    nv * mult
                 } else {
                     0
                 };
@@ -3960,6 +4021,17 @@ fn build_payload(
             // compiled-in release root, the only one its pinned key can verify.
             fmtb(&[botv, b"|||||", hubv, b"||", nodes])
         }
+        B::Flood => {
+            // 2.5.7 (BF-3): list|[bot] ; clear|<bot>|<source|all> (all asks y/N)
+            if c.sub == Some("list") {
+                fmtb(&[b"list|", if na > 0 { a(0) } else { b"" }])
+            } else if eq_ic(a(1), "all") {
+                b.confirm = Cf::Yn;
+                fmtb(&[b"clear|", a(0), b"|all"])
+            } else {
+                fmtb(&[b"clear|", a(0), b"|", a(1)])
+            }
+        }
     };
     if w.len() >= CAP {
         return too_long();
@@ -4166,6 +4238,8 @@ impl Ui {
     fn send_request(&mut self, op: u8, payload: &[u8], rq: PendingRq) {
         if self.rq.len() >= MAX_PENDING_RQ {
             self.refuse(rq.seq, "cmd.busy", b"too many requests in flight", None);
+            // the prompt comes back, as after any refusal (UI1-6)
+            self.command_done(false);
             return;
         }
         self.rq.push(rq);
@@ -4436,8 +4510,7 @@ impl Ui {
                             return;
                         }
                         let from = VIEW_NAME[self.view];
-                        self.view = usize::from(a1v[0] - b'1');
-                        self.act[self.view] = false;
+                        self.set_view(i64::from(a1v[0] - b'1'), self.now_ms);
                         let s = fmtb(&[
                             b"view   ",
                             from.as_bytes(),
@@ -5023,6 +5096,7 @@ impl Ui {
                         let (mut src, mut prob, mut none, mut down) =
                             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                         let mut secs = 0i64;
+                        let mut longest = 0i64;
                         let mut n_fast = 0;
                         let add = |buf: &mut Vec<u8>, parts: &[&[u8]]| {
                             if buf.len() + 2 < 256 {
@@ -5059,14 +5133,14 @@ impl Ui {
                                 continue;
                             }
                             let stage = nd.rvi("stage_src", 0);
-                            secs = secs.max(stage);
+                            longest = longest.max(stage);
                             if stage > 0 {
                                 add(
                                     &mut src,
                                     &[nm, b" (", stage.to_string().as_bytes(), b" s to build)"],
                                 );
                             }
-                            secs += nd.rvi("restart", 0) / 4;
+                            secs = secs.saturating_add(nd.rvi("restart", 0).max(0) / 4);
                             match cl {
                                 b"f" => n_fast += 1,
                                 b"p" => match nd.rvs("code") {
@@ -5077,6 +5151,7 @@ impl Ui {
                                 _ => {}
                             }
                         }
+                        let secs = secs.saturating_add(longest);
                         if secs > 0 {
                             let v = format!("about {} min", secs / 60 + 1);
                             fmt::card_line(&mut f, 8, b"time", Some(v.as_bytes()), RL_NORMAL);
@@ -5592,6 +5667,16 @@ impl Ui {
         if line.is_empty() {
             return;
         }
+        let words = Words::split(line);
+        if let Some((d, n)) = find_cmd(&words)
+            && match d.build {
+                B::ChanAdd => words.n() > n + 1,
+                B::ChanModes => words.n() > n + 2,
+                _ => false,
+            }
+        {
+            return;
+        }
         if self.hist.last().is_some_and(|h| h == line) {
             return;
         }
@@ -5602,6 +5687,7 @@ impl Ui {
     }
 
     fn in_set(&mut self, s: &[u8]) {
+        crate::crypto::wipe(&mut self.input);
         self.input = c_cut(s, CONSOLE_INPUT_MAX).to_vec();
         self.in_cur = self.input.len();
     }
@@ -5610,7 +5696,7 @@ impl Ui {
         if self.input.len() + bytes.len() >= CONSOLE_INPUT_MAX {
             return;
         }
-        let tail = self.input.split_off(self.in_cur);
+        let tail = zeroize::Zeroizing::new(self.input.split_off(self.in_cur));
         self.input.extend_from_slice(bytes);
         self.input.extend_from_slice(&tail);
         self.in_cur += bytes.len();
@@ -5945,7 +6031,7 @@ impl Ui {
     }
 
     fn on_enter(&mut self) {
-        let line = std::mem::take(&mut self.input);
+        let line = zeroize::Zeroizing::new(std::mem::take(&mut self.input));
         self.in_cur = 0;
         self.in_scroll = 0;
         self.hist_pos = self.hist.len();
@@ -5984,6 +6070,7 @@ impl Ui {
         if self.line_mode {
             self.term.extend_from_slice(b"^C\r\n");
         }
+        crate::crypto::wipe(&mut self.input);
         self.input.clear();
         self.in_cur = 0;
         self.in_scroll = 0;
@@ -6166,6 +6253,7 @@ impl Ui {
                 }
                 if k.t == K::Up && self.hist_pos > 0 {
                     if self.hist_pos == self.hist.len() {
+                        crate::crypto::wipe(&mut self.hist_stash);
                         self.hist_stash = c_cut(&self.input, CONSOLE_INPUT_MAX).to_vec();
                     }
                     self.hist_pos -= 1;
@@ -6174,11 +6262,11 @@ impl Ui {
                 } else if k.t == K::Down && self.hist_pos < self.hist.len() {
                     self.hist_pos += 1;
                     let h = if self.hist_pos == self.hist.len() {
-                        self.hist_stash.clone()
+                        std::mem::take(&mut self.hist_stash)
                     } else {
                         self.hist[self.hist_pos].clone()
                     };
-                    self.in_set(&h);
+                    self.in_set(&zeroize::Zeroizing::new(h));
                 }
             }
             K::PgUp | K::PgDn => {
@@ -6310,6 +6398,11 @@ impl Ui {
                     self.esc.clear(); // garbage: dropped
                 }
                 continue;
+            }
+            // UI2-5: a byte that is not a continuation (10xxxxxx) ends the
+            // pending sequence unfinished; it is handled below as a fresh byte.
+            if !self.utf8.is_empty() && (b & 0xC0) != 0x80 {
+                self.utf8.clear();
             }
             if !self.utf8.is_empty() {
                 self.utf8.push(b);
@@ -6589,6 +6682,25 @@ fn pane_plan(tr: &[TRow], h: usize) -> Vec<PLine> {
     out
 }
 
+/// UI1-4 (C `trow_keys`): the B rows of a tree as (uuid, row), sorted by
+/// uuid then row.
+fn trow_keys(rows: &[TRow]) -> Vec<(&[u8], usize)> {
+    let mut k: Vec<(&[u8], usize)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.typ == b'B')
+        .map(|(i, r)| (r.uuid.as_slice(), i))
+        .collect();
+    k.sort_unstable();
+    k
+}
+
+/// C `trow_find`: the lowest row of a B row with `uuid`.
+fn trow_find(keys: &[(&[u8], usize)], uuid: &[u8]) -> Option<usize> {
+    let lo = keys.partition_point(|(u, _)| *u < uuid);
+    keys.get(lo).filter(|(u, _)| *u == uuid).map(|&(_, i)| i)
+}
+
 #[derive(Clone, Default)]
 struct TRow {
     typ: u8,
@@ -6784,10 +6896,13 @@ impl Ui {
         r.text(self.g(if t.online { "●" } else { "○" }).as_bytes(), 1);
         r.text(b" ", 1);
         if wide_var {
+            // padded to the column's end in drawn cells (text counts display
+            // width), not by byte length: a non-ASCII variant kept the columns
+            // after it
+            let var0 = r.w;
             r.sgr(SGR_RESET);
-            let v = dash_empty(&t.var);
-            r.text(v, 2);
-            r.pad(r.w + (2 - v.len() as i32));
+            r.text(dash_empty(&t.var), 2);
+            r.pad(var0 + 2);
             r.text(b" ", 1);
         }
         if wide_up {
@@ -6891,7 +7006,7 @@ impl Ui {
                     });
                 }
                 let mut i = 0;
-                while i < len && tmp.len() < 256 {
+                while i < len && tmp.len() < SB_LINE_ROWS {
                     let e = wrap_end(text, i, w);
                     tmp.push(Seg {
                         seq: s,
@@ -7562,9 +7677,12 @@ impl Ui {
     }
 
     fn draw(&mut self, now_ms: i64) {
-        if self.line_mode {
+        let mut room = CONSOLE_TERM_OUTQ_MAX.saturating_sub(self.backlog + self.term.len());
+        if self.line_mode || room < 64 {
             return;
         }
+        room -= 64; // hide, clear and final cursor positioning
+        let mut pending = false;
         self.relayout();
         let r = self.rows as usize;
         let (rows, cr, cc) = self.compose(now_ms);
@@ -7580,6 +7698,13 @@ impl Ui {
             if !self.full_redraw && self.prev_rows[y].as_deref() == Some(row.b.as_slice()) {
                 continue;
             }
+            let cost = row.b.len() + 24;
+            if cost > room {
+                pending = true;
+                self.prev_rows[y..].fill(None);
+                break;
+            }
+            room -= cost;
             self.term
                 .extend_from_slice(format!("\x1b[{};1H", y + 1).as_bytes());
             self.term.extend_from_slice(&row.b);
@@ -7589,7 +7714,7 @@ impl Ui {
         self.term
             .extend_from_slice(format!("\x1b[{};{}H\x1b[?25h", cr + 1, cc + 1).as_bytes());
         self.full_redraw = false;
-        self.dirty = false;
+        self.dirty = pending;
         self.last_draw_ms = now_ms;
     }
 }
@@ -7881,6 +8006,10 @@ impl Ui {
 impl Drop for Ui {
     fn drop(&mut self) {
         crate::crypto::wipe(&mut self.input);
+        crate::crypto::wipe(&mut self.hist_stash);
+        for line in &mut self.queued {
+            crate::crypto::wipe(line);
+        }
         crate::crypto::wipe(&mut self.confirm_payload);
         crate::crypto::wipe(&mut self.pend.payload);
         crate::crypto::wipe(&mut self.term);
@@ -7924,6 +8053,12 @@ fn cat_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_drops_bidi_and_invisible_controls() {
+        // UI1-2 / FM1-1: dropped, not shown as '?'; U+200B-200D stay
+        let s = "a\u{202E}b\u{200E}c\u{2066}d\u{FEFF}e\u{061C}f\u{2028}g\u{200B}h";
+        assert_eq!(sanitize(s.as_bytes(), 256), "abcdefg\u{200B}h".as_bytes());
+    }
     use super::*;
 
     #[test]
@@ -7951,6 +8086,55 @@ mod tests {
         assert_eq!(seq_complete(b"\x1b1"), 2);
     }
 
+    #[test]
+    fn wrap_rows_stops_at_the_rows_sb_layout_draws() {
+        // UI2-10: one scrollback line counts no more rows than are drawn
+        assert_eq!(wrap_rows(&[b'x'; 81], 40), 3);
+        assert_eq!(wrap_rows(&vec![b'x'; 40 * 300], 40), SB_LINE_ROWS as i32);
+        assert_eq!(wrap_rows(b"", 40), 1);
+    }
+
+    #[test]
+    fn tree_variant_column_pads_by_display_cells() {
+        // UI2-6: a one-cell non-ASCII variant keeps the columns after it
+        fn strip_sgr(b: &[u8]) -> Vec<u8> {
+            let mut o = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == 0x1b {
+                    while i < b.len() && b[i] != b'm' {
+                        i += 1;
+                    }
+                } else {
+                    o.push(b[i]);
+                }
+                i += 1;
+            }
+            o
+        }
+        let ui = Ui::new(false, 80, 24, "admin", "127.0.0.1", "hub1");
+        let line = |var: &str| {
+            let row = TRow {
+                typ: b'H',
+                depth: 0,
+                name: b"hub1".to_vec(),
+                uuid: Vec::new(),
+                ver: b"2.5.7".to_vec(),
+                var: var.as_bytes().to_vec(),
+                server: Vec::new(),
+                cron: Vec::new(),
+                online: true,
+                started: 0,
+            };
+            let mut r = RowB::new(40);
+            ui.tree_line(&mut r, &[row], 0, 40, -1);
+            assert_eq!(r.w, 40);
+            String::from_utf8(strip_sgr(&r.b)).unwrap()
+        };
+        assert_eq!(line("\u{e9}").replace('\u{e9}', "e"), line("e"));
+        assert_eq!(line("\u{e9}x").replace('\u{e9}', "e"), line("ex"));
+    }
+
     fn run(ui: &mut Ui, s: &str) -> String {
         ui.input(s.as_bytes(), 1);
         String::from_utf8_lossy(&ui.take_term()).into_owned()
@@ -7970,6 +8154,34 @@ mod tests {
         assert!(core.ends_with(b"#a%7Cb%257C"), "{core:?}");
     }
 
+    #[test]
+    fn redraw_resumes_after_backpressure() {
+        let mut ui = Ui::new(false, 100, 60, "a", "ip", "h");
+        ui.backlog = CONSOLE_TERM_OUTQ_MAX - 256;
+        ui.draw(100);
+        assert!(ui.term.len() <= 256);
+        assert!(ui.dirty);
+        assert!(ui.term.ends_with(b"\x1b[60;3H\x1b[?25h"));
+        ui.take_term();
+        ui.backlog = 0;
+        ui.draw(200);
+        assert!(!ui.dirty);
+        assert!(ui.prev_rows.iter().all(Option::is_some));
+    }
+    #[test]
+    fn oversized_ban_duration_is_not_a_reason() {
+        let words = Words::split(b"ban add #ops nick!*@* 12345678901");
+        let (cmd, first) = find_cmd(&words).unwrap();
+        assert!(build_payload(cmd, &words, first).is_err());
+    }
+    #[test]
+    fn key_commands_skip_history() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.hist_add(b" Channel ADD #a example");
+        ui.hist_add(b"channel mode #a +k example");
+        ui.hist_add(b"channel mode #a");
+        assert_eq!(ui.hist, vec![b"channel mode #a".to_vec()]);
+    }
     #[test]
     fn line_mode_markers_and_confirmations() {
         let mut ui = Ui::new(true, 80, 24, "admin", "127.0.0.1", "hub1");

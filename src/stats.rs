@@ -248,6 +248,20 @@ pub fn el_started() {
     STATS.el_started.fetch_add(1, Relaxed);
 }
 
+/// An election `el_started` counted that never ran (HL4-12).
+pub fn el_start_undo() {
+    let mut v = STATS.el_started.load(Relaxed);
+    while v > 0 {
+        match STATS
+            .el_started
+            .compare_exchange_weak(v, v - 1, Relaxed, Relaxed)
+        {
+            Ok(_) => break,
+            Err(n) => v = n,
+        }
+    }
+}
+
 pub fn el_batched() {
     STATS.el_batched.fetch_add(1, Relaxed);
 }

@@ -123,18 +123,44 @@ pub fn format(g: &HubGacl) -> String {
     )
 }
 
-/// Room for one more record: the oldest tombstone goes; never a live one.
+/// C droppable_before: the newest delete stamp a full table may drop, older
+/// than the purge age (TOMB_MIN_AGE_OFF when autopurge is off), as
+/// storage::evict_oldest_tombstone.  A younger tombstone may still be the
+/// only thing that stops an old add of that entry coming back (review
+/// 2026-12-13 GA-3).
+fn droppable_before(state: &HubState, now: i64) -> i64 {
+    let keep = if state.purge_days_setting > 0 {
+        i64::from(state.purge_days_setting) * 86400
+    } else {
+        crate::consts::TOMB_MIN_AGE_OFF
+    };
+    now - keep
+}
+
+/// C droppable_tomb: the oldest tombstone a full table may drop.
+fn droppable_tomb(state: &HubState, now: i64) -> Option<usize> {
+    let before = droppable_before(state, now);
+    let mut old: Option<usize> = None;
+    for (i, g) in state.gacl.iter().enumerate() {
+        if !live(g) && g.del_ts < before && old.is_none_or(|o| g.del_ts < state.gacl[o].del_ts) {
+            old = Some(i);
+        }
+    }
+    old
+}
+
+/// C hub_gacl_has_room: a free slot, or a tombstone past the purge age.
+pub fn has_room(state: &HubState) -> bool {
+    state.gacl.len() < MAX_GLOBAL_ACL || droppable_tomb(state, crate::cstr::now()).is_some()
+}
+
+/// Room for one more record: only a tombstone past the purge age goes, never
+/// a live one or a younger tombstone (GA-3: the add is refused instead).
 fn make_room(state: &mut HubState) -> bool {
     if state.gacl.len() < MAX_GLOBAL_ACL {
         return true;
     }
-    let mut old: Option<usize> = None;
-    for (i, g) in state.gacl.iter().enumerate() {
-        if !live(g) && old.is_none_or(|o| g.del_ts < state.gacl[o].del_ts) {
-            old = Some(i);
-        }
-    }
-    match old {
+    match droppable_tomb(state, crate::cstr::now()) {
         Some(i) => {
             state.gacl.remove(i);
             true
@@ -168,12 +194,39 @@ pub fn merge(state: &mut HubState, inc: &HubGacl) -> Option<(usize, Change)> {
             Change::Stored
         };
         state.gacl.push(g);
+        // GA-3: concurrent adds on several hubs can take the live count over
+        // what the console allows
+        if ch == Change::Added && live_count(state) > MAX_GLOBAL_ACL_LIVE {
+            crate::hlog_warning!(
+                "[ACCESS_CONTROL] The global deny list holds {} live entries, over the {} the \
+                 console allows (concurrent adds on several hubs)\n",
+                live_count(state),
+                MAX_GLOBAL_ACL_LIVE
+            );
+        }
         return Some((state.gacl.len() - 1, ch));
     };
     let cur = &mut state.gacl[i];
     let was = live(cur);
     let mut touched = false;
-    if inc.add_ts > cur.add_ts {
+    // GA-2: equal stamps settle by the mesh tie rule (greater string wins), so
+    // hubs that saw the same second's writes keep the same by/reason: the
+    // formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an add, the
+    // del_by text for a delete.
+    let add_tie = inc.add_ts == cur.add_ts && {
+        let tail = |g: &HubGacl| {
+            let t = format!(
+                "{}|{}|{}|{}",
+                g.e.by_uuid,
+                crate::field_codec::escape(&g.e.by_name),
+                g.by_hub,
+                g.e.reason
+            );
+            t.into_bytes().into_iter().take(319).collect::<Vec<u8>>()
+        };
+        tail(inc) > tail(cur)
+    };
+    if inc.add_ts > cur.add_ts || add_tie {
         cur.add_ts = inc.add_ts;
         cur.e.added = inc.add_ts;
         cur.e.by_uuid = inc.e.by_uuid.clone();
@@ -182,7 +235,9 @@ pub fn merge(state: &mut HubState, inc: &HubGacl) -> Option<(usize, Change)> {
         cur.e.reason = inc.e.reason.clone();
         touched = true;
     }
-    if inc.del_ts > cur.del_ts {
+    if inc.del_ts > cur.del_ts
+        || (inc.del_ts == cur.del_ts && inc.del_by.as_bytes() > cur.del_by.as_bytes())
+    {
         cur.del_ts = inc.del_ts;
         cur.del_by = inc.del_by.clone();
         touched = true;
@@ -264,6 +319,31 @@ mod tests {
         assert!(parse("10.0.0.0/8|a|100|0||||").is_none()); // short
         // a later version's extra field
         assert!(parse("10.0.0.0/8|a|100|0||||x||more").is_some());
+    }
+
+    /// GA-3: a full table drops only a tombstone past the purge age; a
+    /// younger one stays and the new record is refused.
+    #[test]
+    fn full_table_drops_only_old_tombstones() {
+        let mut s = HubState::new();
+        s.purge_days_setting = 0; // TOMB_MIN_AGE_OFF
+        let now = crate::cstr::now();
+        let young = now - 3600;
+        for i in 0..MAX_GLOBAL_ACL {
+            let mut g = parse(&format!("10.{}.{}.0/24|a|100|0||||x|", i / 256, i % 256)).unwrap();
+            if i == 5 {
+                g.del_ts = young; // a fresh delete
+            }
+            s.gacl.push(g);
+        }
+        assert!(!has_room(&s));
+        assert!(!make_room(&mut s));
+        assert_eq!(s.gacl.len(), MAX_GLOBAL_ACL);
+        s.gacl[5].del_ts = now - crate::consts::TOMB_MIN_AGE_OFF - 1; // past the age
+        assert!(has_room(&s));
+        assert!(make_room(&mut s));
+        assert_eq!(s.gacl.len(), MAX_GLOBAL_ACL - 1);
+        assert!(s.gacl.iter().all(live));
     }
 
     #[test]

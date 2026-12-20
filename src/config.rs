@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::connlimits::Group;
 use crate::consts::*;
 use crate::cstr::{atoll, now, split_fields, trunc_string};
-use crate::state::{HubState, IpAcl, IpAclAdd, MaskRecord, UserRecord, lww_next_ts, parse_uint};
+use crate::state::{HubState, IpAcl, IpAclAdd, MaskRecord, UserRecord, lww_next_ts};
 use crate::{access, crypto, storage};
 
 // ---------------------------------------------------------------------------
@@ -67,6 +67,10 @@ pub fn parse_user_record(data: &str, typ: char) -> Option<UserRecord> {
         return None;
     }
     if f[1].is_empty() || f[1].len() >= 64 {
+        return None;
+    }
+    // HC2-3: no control bytes in a user name
+    if f[1].bytes().any(|c| c < 0x20 || c == 0x7f) {
         return None;
     }
     let mut out = UserRecord {
@@ -121,9 +125,10 @@ pub fn saves() -> u64 {
     CONFIG_SAVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub fn write(state: &mut HubState) {
+/// False = not written (HM-3); the previous file is kept.
+pub fn write(state: &mut HubState) -> bool {
     if READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
+        return true; // nothing to write: not a failure
     }
     let estimated_size = HUB_CONFIG_FIXED_MAX + state.bots.len() * HUB_CONFIG_PER_BOT_MAX;
     // Sized to the bound checked below (plus a last line): a String that has
@@ -356,7 +361,7 @@ pub fn write(state: &mut HubState) {
                 "[CONFIG] user record for '{}' exceeds its line bound; NOT written (previous file kept)\n",
                 u.name
             );
-            return;
+            return false;
         }
         buf.push_str(&line);
     }
@@ -407,7 +412,7 @@ pub fn write(state: &mut HubState) {
         crate::hlog_error!(
             "[CONFIG] config exceeds its {estimated_size}-byte bound; NOT written (previous file kept)\n"
         );
-        return;
+        return false;
     }
 
     // CRITICAL: GCM nonce reuse is catastrophic.  Bail out instead of writing
@@ -416,7 +421,7 @@ pub fn write(state: &mut HubState) {
     let mut iv = [0u8; GCM_IV_LEN];
     if !crypto::random_bytes(&mut iv) || (!state.cfg_key_set && !crypto::random_bytes(&mut salt)) {
         crate::hlog_error!("[HUB] RAND_bytes failed; aborting config write\n");
-        return;
+        return false;
     }
 
     let key = if state.cfg_key_set {
@@ -435,15 +440,18 @@ pub fn write(state: &mut HubState) {
     let Some((ct, tag)) = crypto::gcm_encrypt_detached(key.as_ref(), &iv, &[], buf.as_bytes())
     else {
         crate::hlog_error!("[HUB] EVP encryption failed; aborting config write\n");
-        return;
+        return false;
     };
 
     // Write to a temp file then rename (atomic).
     let tmp = format!("{HUB_CONFIG_FILE}.tmp");
+    // HC2-1: a stale or planted .tmp is removed, never followed or reused: a
+    // fresh 0600 file or nothing.
+    let _ = fs::remove_file(&tmp);
     let out = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .mode(0o600)
         .open(&tmp);
     // Renamed over the config only when every byte reached the disk.
@@ -471,6 +479,7 @@ pub fn write(state: &mut HubState) {
     if !ok {
         crate::hlog_error!("[HUB] Config write failed: the previous config is kept\n");
     }
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +561,14 @@ fn load_ip_acl_hits(state: &mut HubState, v: &str) {
     if !digits(f[2], 24) || !digits(f[3], 21) {
         return;
     }
-    let last = atoll(f[2]);
+    // HC2-6: at most 19 digits, which fit a long long; out of range is refused
+    // (strtoll with errno in C)
+    if f[2].len() > 19 {
+        return;
+    }
+    let Ok(last) = f[2].parse::<i64>() else {
+        return;
+    };
     let Ok(hits) = f[3].parse::<u64>() else {
         return;
     };
@@ -807,8 +823,20 @@ fn dedup_records(state: &mut HubState) -> bool {
     for m in &state.mask_records {
         let mut m = m.clone();
         // Apply UUID remapping (known loser → winner).
-        if let Some((_, to)) = remap.iter().find(|(from, _)| *from == m.uuid) {
-            m.uuid = to.clone();
+        // HC2-4: follow a chain (U1 -> U2 -> U3) to its final target; at most
+        // remap.len() hops, so a cycle cannot spin.
+        let mut moved = true;
+        let mut hop = 0;
+        while moved && hop <= remap.len() {
+            moved = false;
+            if let Some((_, to)) = remap
+                .iter()
+                .find(|(from, to)| *from == m.uuid && from != to)
+            {
+                m.uuid = to.clone();
+                moved = true;
+            }
+            hop += 1;
         }
         // Drop masks whose UUID has no surviving owner.
         if !users.iter().any(|u| u.uuid == m.uuid) {
@@ -1014,6 +1042,13 @@ pub fn load(state: &mut HubState, password: &str) -> bool {
     ok
 }
 
+fn saved_counter(value: &str) -> u64 {
+    let digits = value.trim();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    digits.parse().unwrap_or(0)
+}
 fn load_inner(state: &mut HubState, password: &str) -> bool {
     refusal_set(String::new());
     // a|/o| lines that did not parse.
@@ -1036,7 +1071,8 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
         return false;
     };
     let hdr = SALT_SIZE + GCM_IV_LEN + GCM_TAG_LEN;
-    if file.len() <= hdr {
+    // HC2-5: a config is far smaller than the 256 MiB cap
+    if file.len() <= hdr || file.len() - hdr > (256usize << 20) {
         crate::hlog_error!("[HUB] Invalid config file size\n");
         return false;
     }
@@ -1082,9 +1118,10 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
             "bind_ip" => state.bind_ip = trunc_string(v, 64),
             "bind_ip6" => state.bind_ip6 = trunc_string(v, 64),
             // public|<ip>|<ts>: only ever a looked-up global IPv4 address
+            // (or a test-hooks build's documentation pin, pubip::keepable)
             "public" => {
                 let (ip, at) = v.split_once('|').unwrap_or((v, ""));
-                if crate::pubip::is_global(ip) {
+                if crate::pubip::keepable(ip) {
                     state.public_ip = ip.to_string();
                     state.public_ip_at = crate::cstr::atoll(at).max(0);
                 }
@@ -1200,7 +1237,7 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
                 }
             },
             "lamport_seq" => {
-                let loaded_seq = parse_uint(v.trim(), u64::MAX).unwrap_or(0);
+                let loaded_seq = saved_counter(v);
                 // Bump past max(saved_seq, time_based_floor) so the seq stays
                 // monotonic even if the clock or the saved value lagged.
                 // Shifting left 10 bits gives ~1024 seqs/second of headroom
@@ -1372,6 +1409,16 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg=";
         crypto::b64_encode(&p)
     }
 
+    #[test]
+    fn saved_lamport_exceeds_clock_floor() {
+        let mut s = HubState::new();
+        let floor = 1_800_000_000u64 << 10;
+        let saved = floor + 99;
+        s.next_lamport_seq = saved_counter(&saved.to_string()).max(floor);
+        assert_eq!(s.next_lamport_seq(), saved + 1);
+        assert_eq!(saved_counter("18446744073709551616"), 0);
+        assert_eq!(saved_counter("+77"), 0);
+    }
     #[test]
     fn user_record_new_shape_roundtrips() {
         let k = real_key();

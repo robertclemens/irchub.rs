@@ -3,6 +3,9 @@
 //! Spec and reference model: ircbot-testnet/proto/cfgdelta/model.py; the
 //! testnet checks this file, the C one and the model against the same
 //! vectors.
+//! The bot uses `header`/`patch`, the hub `diff` (`myers`/`split`/`eq`/
+//! `fnv`); each tree compiles the other half only for fuzzing and to stay
+//! byte-identical.
 //!
 //! Payload: `<base sha256 hex>|<new sha256 hex>\n`, then ops each ending
 //! `\n`: `=<n>` keep the next n base lines, `-<n>` drop them, `+<text>` insert
@@ -67,10 +70,13 @@ fn myers(a: &[Line<'_>], b: &[Line<'_>], dmax: usize) -> Option<Vec<u8>> {
     let w = 2 * dmax + 3;
     let off = dmax as i64 + 1;
     let mut v = vec![0i64; w];
-    let mut trace: Vec<i64> = Vec::new();
+    let mut trace: Vec<i64> = Vec::with_capacity(64);
     let mut dend: Option<i64> = None;
     'outer: for d in 0..=dmax as i64 {
-        trace.extend_from_slice(&v);
+        // CD-2 (review 2026-12-13): step d reads only V[-d-1..d+1], so row d
+        // keeps those 2d+3 values (at d*d+2d), not the whole 2*dmax+3: the
+        // trace is O(D^2) for the D edits made, not O(D*dmax).
+        trace.extend_from_slice(&v[(off - d - 1) as usize..(off + d + 2) as usize]);
         let mut k = -d;
         while k <= d {
             let mut x =
@@ -93,19 +99,20 @@ fn myers(a: &[Line<'_>], b: &[Line<'_>], dmax: usize) -> Option<Vec<u8>> {
         }
     }
     let dend = dend?;
-    // Walk back: trace row d is V as it stood before step d.
+    // Walk back: trace row d is V[-d-1..d+1] as it stood before step d.
     let mut ops = Vec::with_capacity((n + m) as usize);
     let (mut x, mut y) = (n, m);
     for dd in (0..=dend).rev() {
-        let tv = &trace[dd as usize * w..(dd as usize + 1) * w];
+        let tb = (dd * dd + 2 * dd) as usize;
+        let tv = &trace[tb..tb + 2 * dd as usize + 3];
+        let tz = dd + 1; // tv[tz + k] = V[k]
         let k = x - y;
-        let pk = if k == -dd || (k != dd && tv[(off + k - 1) as usize] < tv[(off + k + 1) as usize])
-        {
+        let pk = if k == -dd || (k != dd && tv[(tz + k - 1) as usize] < tv[(tz + k + 1) as usize]) {
             k + 1
         } else {
             k - 1
         };
-        let px = tv[(off + pk) as usize];
+        let px = tv[(tz + pk) as usize];
         let py = px - pk;
         while x > px && y > py {
             ops.push(b'K');
@@ -160,7 +167,20 @@ pub fn diff(
     ops.extend_from_slice(&mid);
     ops.extend(std::iter::repeat_n(b'K', q));
 
-    let mut out = Zeroizing::new(Vec::with_capacity(nw.len() / 2 + CFGD_HEADER_LEN));
+    let limit = cap.min((nw.len().checked_mul(CFG_DELTA_MAX_PCT)?).checked_sub(1)? / 100);
+    if limit < CFGD_HEADER_LEN {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(limit));
+    macro_rules! append {
+        ($bytes:expr) => {{
+            let bytes = $bytes;
+            if bytes.len() > limit - out.len() {
+                return None;
+            }
+            out.extend_from_slice(bytes);
+        }};
+    }
     out.extend_from_slice(base_hex.as_bytes());
     out.push(b'|');
     out.extend_from_slice(new_hex.as_bytes());
@@ -173,7 +193,8 @@ pub fn diff(
             while e < ops.len() && ops[e] == b'K' {
                 e += 1;
             }
-            out.extend_from_slice(format!("={}\n", e - i).as_bytes());
+            let count = format!("={}\n", e - i);
+            append!(count.as_bytes());
             j += e - i;
             i = e;
             continue;
@@ -189,21 +210,38 @@ pub fn diff(
             e += 1;
         }
         if dels > 0 {
-            out.extend_from_slice(format!("-{dels}\n").as_bytes());
+            let count = format!("-{dels}\n");
+            append!(count.as_bytes());
         }
         for _ in 0..ins {
-            out.push(b'+');
-            out.extend_from_slice(b[j].b);
+            append!(b"+");
+            append!(b[j].b);
             j += 1;
         }
         i = e;
     }
-    if j != m || out.len() > cap || out.len() * 100 >= nw.len() * CFG_DELTA_MAX_PCT {
+    if j != m {
         return None;
     }
     Some(out)
 }
 
+#[test]
+fn diff_respects_exact_cap() {
+    let base = "keep me\n".repeat(100);
+    let new = format!("{base}insert\n");
+    let h = "a".repeat(CFGD_HASH_HEX);
+    let emit = |cap| diff(base.as_bytes(), new.as_bytes(), &h, &h, cap);
+    let len = emit(new.len()).unwrap().len();
+    assert!(emit(len - 1).is_none());
+    let delta = emit(len).unwrap();
+    assert_eq!(
+        patch(base.as_bytes(), &delta, new.len())
+            .unwrap()
+            .as_slice(),
+        new.as_bytes()
+    );
+}
 fn is_hex(s: &[u8]) -> bool {
     s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -255,7 +293,11 @@ pub fn patch(held: &[u8], payload: &[u8], cap: usize) -> Result<Zeroizing<Vec<u8
     let total = held.iter().filter(|&&c| c == b'\n').count();
     let mut used = 0usize;
     let mut hat = 0usize;
-    let mut out = Zeroizing::new(Vec::new());
+    // Sized once so the text never regrows (a regrowth would free a partial
+    // copy unwiped): '=' copies each held byte at most once and '+' turns
+    // l+2 payload bytes into l+1 output bytes, so the result fits in
+    // held + payload, and never exceeds cap.
+    let mut out = Zeroizing::new(Vec::with_capacity(cap.min(held.len() + payload.len())));
     let mut p = CFGD_HEADER_LEN;
     while p < payload.len() {
         let Some(e) = payload[p..].iter().position(|&c| c == b'\n') else {

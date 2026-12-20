@@ -231,16 +231,18 @@ pub fn send_bans(state: &mut HubState, ci: usize) {
 }
 
 /// Queue one CMD_ACTIVITY_REPLY chunk to bot `ci`.
-fn reply_send(state: &mut HubState, ci: usize, frame: &str) {
+fn reply_send(state: &mut HubState, ci: usize, frame: &str) -> bool {
     let Some(m) = QueuedMsg::new(CMD_ACTIVITY_REPLY, Lane::Delta, frame.as_bytes()) else {
-        return;
+        return false;
     };
     if !queue::enqueue(&mut state.clients[ci], m) {
         crate::hlog_warning!(
             "[ACTIVITY] reply enqueue failed for {}\n",
             state.who_client(ci)
         );
+        return false;
     }
+    true
 }
 
 /// A request id a bot names: plain id characters only.
@@ -297,7 +299,9 @@ pub fn process_query(state: &mut HubState, ci: usize, payload: &str) {
     let mut frame = String::new();
     for line in lines {
         if !frame.is_empty() && format!("{req}|1\n").len() + frame.len() + line.len() > cap {
-            reply_send(state, ci, &format!("{req}|1\n{frame}"));
+            if !reply_send(state, ci, &format!("{req}|1\n{frame}")) {
+                return;
+            }
             frame.clear();
         }
         frame.push_str(&line);
@@ -308,6 +312,26 @@ pub fn process_query(state: &mut HubState, ci: usize, payload: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_chunk_stops_query() {
+        let mut s = HubState::new();
+        let mut c = crate::state::HubClient::new_detached(7, "127.0.0.1", MAX_BUFFER);
+        let used = MAX_QUEUED_BYTES_PER_PEER - 256;
+        c.out_total_bytes = used;
+        c.out_lanes[Lane::Urgent.index()].bytes = used;
+        s.clients.push(c);
+        s.user_records = vec![
+            UserRecord {
+                uuid: "x".repeat(36),
+                last_seen: 1,
+                ..Default::default()
+            };
+            (MAX_BUFFER - 64 - 4) / 41 + 1
+        ];
+        process_query(&mut s, 0, "q|users");
+        assert_eq!(s.clients[0].out_total_bytes, used);
+        assert!(reply_send(&mut s, 0, "q|0\n"));
+    }
     use crate::state::{MaskRecord, UserRecord};
 
     const U: &str = "11111111-2222-3333-4444-555555555555";

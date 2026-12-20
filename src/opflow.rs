@@ -6,7 +6,7 @@
 //! turning one request into a broadcast storm.
 
 use crate::consts::*;
-use crate::cstr::{Fmt, now, sscanf, trunc_string};
+use crate::cstr::{now, trunc_string};
 use crate::state::{ClientType, HubState};
 use crate::{auth, client, crypto, mesh, queue};
 
@@ -34,16 +34,22 @@ pub fn generate_request_id() -> String {
 /// processes a given request at most once, regardless of how many peers flood
 /// copies of it back.
 pub fn forward_seen_check_and_add(state: &mut HubState, request_id: &str) -> bool {
+    // HL3-9 (review 2026-12-13): a 64-bit hash of the id beside each entry,
+    // so the scan compares integers and the strings only on a hash match.
+    let h = request_id.bytes().fold(14695981039346656037u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(1099511628211)
+    });
     if state
         .seen_forwards
         .iter()
-        .any(|e| !e.request_id.is_empty() && e.request_id == request_id)
+        .any(|e| e.id_hash == h && !e.request_id.is_empty() && e.request_id == request_id)
     {
         return true;
     }
     let slot = state.seen_forward_head;
     state.seen_forwards[slot].request_id = trunc_string(request_id, SEEN_FORWARD_ID_MAX);
     state.seen_forwards[slot].seen_at = now();
+    state.seen_forwards[slot].id_hash = h;
     state.seen_forward_head = (slot + 1) % MAX_SEEN_FORWARD_IDS;
     false
 }
@@ -71,7 +77,14 @@ fn chan_own_answer(state: &mut HubState, ci: usize, rid: &str, status: &str, det
     if rid.is_empty() {
         return;
     }
-    let res = trunc_string(&format!("{rid}|{status}|{detail}"), 256);
+    let mut res = zeroize::Zeroizing::new(String::with_capacity(255));
+    for field in [rid, "|", status, "|", detail] {
+        let prefix = crate::cstr::trunc(field, 256 - res.len());
+        res.push_str(prefix);
+        if prefix.len() < field.len() {
+            break;
+        }
+    }
     crate::client::send_cmd_to_bot(&mut state.clients[ci], CMD_USER_CHAN_RESULT, &res);
 }
 
@@ -107,10 +120,11 @@ pub(crate) fn add_pending_chan_request(
 }
 
 fn find_pending_chan_request(state: &HubState, request_id: &str) -> Option<usize> {
-    state
-        .pending_chan_requests
-        .iter()
-        .position(|p| p.active && p.request_id == request_id)
+    state.pending_chan_requests.iter().position(|p| {
+        p.active
+            && p.request_id == request_id
+            && now().saturating_sub(p.timestamp) <= CHAN_REQUEST_TIMEOUT
+    })
 }
 
 /// process_chan_request(): a local bot asking the mesh to let it back in.
@@ -161,6 +175,16 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
             id = state.who_client(ci)
         );
         chan_own_answer(state, ci, &rid, "denied", "not a channel");
+        return;
+    }
+    // As process_user_chan_request: a channel the network does not manage has
+    // no bot to serve it, so no election is flooded for it (review HL4-7).
+    if crate::storage::chan_live(state, &channel).is_none() {
+        crate::hlog_warning!(
+            "[HUB] CHAN_REQUEST {kind} from {id} for unmanaged channel {channel}\n",
+            id = state.who_client(ci)
+        );
+        chan_own_answer(state, ci, &rid, "denied", "not a managed channel");
         return;
     }
 
@@ -231,47 +255,61 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
 /// process_chan_reply(): a bot answering a request (today only `key`).  Route
 /// it to the requester if it is ours, otherwise back down the peer fd the
 /// request arrived on.
-pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
-    let conv = sscanf(
-        payload,
-        &[
-            Fmt::Set(63, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(7, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(64, b"|"),
-            Fmt::Lit("|"),
-            Fmt::Set(15, b"|"),
-        ],
-    );
-    let id = state.clients[ci].id.clone();
-    if conv.len() != 4 {
-        crate::hlog_warning!(
-            "[HUB] Invalid CHAN_REPLY payload from {id}\n",
-            id = state.who_client(ci)
-        );
-        return;
-    }
-    let request_id = conv[0].s().to_string();
-    let kind = conv[1].s().to_string();
-    let channel = conv[2].s().to_string();
-    let status = conv[3].s().to_string();
-
-    // The data field is the remainder after the 4th '|' — a channel key may
-    // contain anything but whitespace, so it is never re-split.
-    let mut data = "";
-    let mut bars = 0;
-    for (i, ch) in payload.char_indices() {
-        if ch == '|' {
-            bars += 1;
-            if bars == 4 {
-                data = &payload[i + 1..];
-                break;
+/// HL4-2: a `key` answer must come from the party the election handed the
+/// action to.  An election that is gone (expired) binds nothing: the pending
+/// request is then the only gate, as before.
+fn chan_reply_bound(state: &HubState, ci: usize, id: &str) -> bool {
+    use crate::state::ChanElectPhase;
+    let Some(ei) = crate::elect::find(state, id) else {
+        return true;
+    };
+    let e = &state.chan_elections[ei];
+    let c = &state.clients[ci];
+    match c.typ {
+        ClientType::Bot => e.phase == ChanElectPhase::LocalDo && e.doing == c.id,
+        ClientType::Hub => {
+            if !e.origin {
+                // a relay: never the link the question came down
+                return !(c.fd == e.from_fd && c.conn_serial == e.from_serial);
             }
+            e.phase == ChanElectPhase::MeshDo
+                && e.hubs
+                    .iter()
+                    .any(|h| h.uuid == e.doing && h.fd == c.fd && h.serial == c.conn_serial)
+        }
+        _ => false,
+    }
+}
+
+/// The key may itself contain pipes. Borrow the tail without copying it.
+fn reply_fields(payload: &str) -> Option<(&str, &str, &str)> {
+    if payload.len() >= MAX_BUFFER {
+        return None;
+    }
+    let mut fields = payload.splitn(5, '|');
+    let (rid, kind, channel, status, data) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    for (field, cap) in [(rid, 64), (kind, 8), (channel, MAX_CHAN), (status, 16)] {
+        if field.is_empty() || field.len() >= cap {
+            return None;
         }
     }
-
-    let Some(pi) = find_pending_chan_request(state, &request_id) else {
+    if kind == "key" && status == "ok" && data.is_empty() {
+        return None;
+    }
+    Some((rid, kind, channel))
+}
+pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
+    let id = state.clients[ci].id.clone();
+    let Some((request_id, kind, channel)) = reply_fields(payload) else {
+        return;
+    };
+    let Some(pi) = find_pending_chan_request(state, request_id) else {
         // Late or duplicate answer — the first one already went home.
         crate::hlog_warning!(
             "[HUB] CHAN_REPLY (id:{request_id}) from {id} matches no pending request\n",
@@ -291,7 +329,7 @@ pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
             p.origin_serial,
         )
     };
-    if req_kind != kind || !req_chan.eq_ignore_ascii_case(&channel) {
+    if req_kind != kind || !req_chan.eq_ignore_ascii_case(channel) {
         crate::hlog_warning!(
             "[HUB] CHAN_REPLY (id:{request_id}) from {id} answers {kind}/{channel} but the request was {req_kind}/{req_chan} — dropped\n",
             id = state.who_client(ci)
@@ -302,15 +340,19 @@ pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
     if id == req_uuid {
         return;
     }
-
-    let out = zeroize::Zeroizing::new(trunc_string(
-        &format!("{request_id}|{kind}|{channel}|{status}|{data}"),
-        MAX_BUFFER,
-    ));
+    if !chan_reply_bound(state, ci, request_id) {
+        crate::hlog_warning!(
+            "[HUB] CHAN_REPLY (id:{request_id}) from {id} is not the elected answerer — dropped\n",
+            id = state.who_client(ci)
+        );
+        return;
+    }
 
     if origin_fd == -1 {
         match state.bot_client(&req_uuid) {
-            Some(ti) if client::send_cmd_to_bot(&mut state.clients[ti], CMD_CHAN_REPLY, &out) => {
+            Some(ti)
+                if client::send_cmd_to_bot(&mut state.clients[ti], CMD_CHAN_REPLY, payload) =>
+            {
                 crate::hlog_info!(
                     "[HUB] CHAN_REPLY {kind} for {channel} delivered to {req_uuid}\n",
                     req_uuid = state.who('b', &req_uuid)
@@ -326,7 +368,7 @@ pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
         && state.clients[i].authenticated
     {
         let fd = state.clients[i].fd;
-        if queue::send_urgent(&mut state.clients[i], CMD_CHAN_FWD_REPLY, &out) {
+        if queue::send_urgent(&mut state.clients[i], CMD_CHAN_FWD_REPLY, payload) {
             crate::hlog_debug!(
                 "[HUB] CHAN_REPLY {kind} for {channel} sent back as CHAN_FWD_REPLY to peer fd={fd}\n"
             );
@@ -336,23 +378,27 @@ pub fn process_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
         }
     }
 
-    if let Some(pi) = find_pending_chan_request(state, &request_id) {
+    if let Some(pi) = find_pending_chan_request(state, request_id) {
         state.pending_chan_requests[pi].active = false;
     }
 }
 
 /// process_forward_chan_reply(): route a peer's reply on toward its origin.
 pub fn process_forward_chan_reply(state: &mut HubState, ci: usize, payload: &str) {
-    let conv = sscanf(payload, &[Fmt::Set(63, b"|")]);
     let fd = state.clients[ci].fd;
-    if conv.is_empty() {
-        crate::hlog_warning!("[HUB] Invalid CHAN_FWD_REPLY from peer fd={fd}\n");
+    let Some((request_id, kind, channel)) = reply_fields(payload) else {
+        return;
+    };
+    let Some(pi) = find_pending_chan_request(state, request_id) else {
+        return;
+    };
+    let p = &state.pending_chan_requests[pi];
+    if kind != p.kind || !channel.eq_ignore_ascii_case(&p.channel) {
         return;
     }
-    let request_id = conv[0].s().to_string();
-    let Some(pi) = find_pending_chan_request(state, &request_id) else {
-        return; // not ours, or already answered
-    };
+    if !chan_reply_bound(state, ci, request_id) {
+        return;
+    }
     let (origin_fd, origin_serial, req_uuid) = {
         let p = &state.pending_chan_requests[pi];
         (p.origin_fd, p.origin_serial, p.requester_uuid.clone())
@@ -380,7 +426,7 @@ pub fn process_forward_chan_reply(state: &mut HubState, ci: usize, payload: &str
         }
     }
 
-    if let Some(pi) = find_pending_chan_request(state, &request_id) {
+    if let Some(pi) = find_pending_chan_request(state, request_id) {
         state.pending_chan_requests[pi].active = false;
     }
 }
@@ -428,6 +474,12 @@ mod tests {
     }
 
     #[test]
+    fn replies_require_four_separators_and_keep_the_tail() {
+        assert!(reply_fields("id|key|#c|ok").is_none());
+        assert!(reply_fields("id|key|#c|ok|").is_none());
+        assert_eq!(reply_fields("id|key|#c|ok|a|b"), Some(("id", "key", "#c")));
+    }
+    #[test]
     fn stale_chan_slots_are_reused() {
         let mut s = HubState::new();
         for i in 0..MAX_PENDING_CHAN_REQUESTS {
@@ -445,6 +497,7 @@ mod tests {
         ));
         // Age one out; its slot comes back.
         s.pending_chan_requests[3].timestamp = now() - CHAN_REQUEST_TIMEOUT - 1;
+        assert!(find_pending_chan_request(&s, "r3").is_none());
         assert!(add_pending_chan_request(
             &mut s, "fresh", "u", "key", "#c", -1
         ));

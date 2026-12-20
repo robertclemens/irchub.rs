@@ -48,6 +48,9 @@ pub fn listen_on(addr: SocketAddr) -> Result<(TcpListener, Option<io::Error>), L
     sock.bind(&SockAddr::from(addr))
         .map_err(ListenError::Bind)?;
     sock.listen(10).map_err(ListenError::Bind)?;
+    // HM-5: non-blocking, so an accept() after a connection that was reset
+    // between poll and accept (BSD kernels drop it) cannot block the loop.
+    sock.set_nonblocking(true).map_err(ListenError::Bind)?;
     Ok((TcpListener::from(sock), v6err))
 }
 
@@ -76,6 +79,7 @@ pub fn listen_on6(addr: SocketAddr) -> Result<TcpListener, Option<io::Error>> {
     sock.set_only_v6(true).map_err(Some)?;
     sock.bind(&SockAddr::from(addr)).map_err(Some)?;
     sock.listen(10).map_err(Some)?;
+    sock.set_nonblocking(true).map_err(Some)?; // HM-5
     Ok(TcpListener::from(sock))
 }
 
@@ -210,7 +214,16 @@ pub fn poll_fds(watch: &[Watch<'_>], timeout_ms: u16) -> Vec<(bool, bool)> {
             PollFd::new(w.fd, flags)
         })
         .collect();
-    if nix::poll::poll(&mut fds, PollTimeout::from(timeout_ms)).is_err() {
+    if let Err(e) = nix::poll::poll(&mut fds, PollTimeout::from(timeout_ms)) {
+        if e != nix::errno::Errno::EINTR {
+            // HM-11: a persistent EINVAL must not hot-spin
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::hlog_error!("[HUB] select failed: {}\n", e.desc());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         return vec![(false, false); watch.len()];
     }
     fds.iter()

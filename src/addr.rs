@@ -452,84 +452,6 @@ pub fn hostport(host: &str, port: i64) -> String {
     crate::cstr::trunc_string(&s, HUB_HOSTPORT_MAX)
 }
 
-/// 1-5 decimal digits, no sign or leading zero, 1..=65535.
-fn port_ok(s: &[u8]) -> Option<i32> {
-    let n = s.len().min(6);
-    if n == 0 || n > 5 || s[0] == b'0' {
-        return None;
-    }
-    let mut v: i32 = 0;
-    for &c in &s[..n] {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + i32::from(c - b'0');
-    }
-    (1..=65535).contains(&v).then_some(v)
-}
-
-/// hub_hostport_parse(): "[v6]:port", "host:port", or with defport > 0 a
-/// bare "host" / "[v6]".  The host comes back without brackets.  An
-/// unbracketed text with two or more ':' ("::1:80") is refused as ambiguous:
-/// IPv6 with a port needs [ ].  Port: 1-5 digits, no sign or leading zero,
-/// 1-65535.  `hcap` is the C host buffer (the host must be shorter).
-/// Syntax only: callers that need a literal check the host with [`ip_parse`].
-pub fn hostport_parse(input: &str, hcap: usize, defport: i32) -> Option<(String, i32)> {
-    let s = c_bytes(input.as_bytes());
-    if hcap == 0 || s.is_empty() || s.len() >= HUB_HOSTPORT_MAX {
-        return None;
-    }
-    let (h, rest): (&[u8], &[u8]);
-    if s[0] == b'[' {
-        let rb = s.iter().position(|&b| b == b']')?; // "[::1"
-        h = &s[1..rb];
-        let mut colon = false;
-        for &c in h {
-            if c == b':' {
-                colon = true;
-            } else if !(c.is_ascii_hexdigit() || c == b'.') {
-                return None;
-            }
-        }
-        if !colon {
-            return None; // "[]", "[1.2.3.4]"
-        }
-        rest = &s[rb + 1..];
-        if !rest.is_empty() && rest[0] != b':' {
-            return None; // "[::1]x"
-        }
-    } else {
-        let c1 = s.iter().position(|&b| b == b':');
-        if let Some(c1) = c1
-            && s[c1 + 1..].contains(&b':')
-        {
-            return None; // "::1:80": needs [ ]
-        }
-        let hl = c1.unwrap_or(s.len());
-        h = &s[..hl];
-        if !h
-            .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || c == b'_')
-        {
-            return None;
-        }
-        rest = &s[hl..];
-    }
-    if h.is_empty() || h.len() >= hcap {
-        return None;
-    }
-    let port = if rest.first() == Some(&b':') {
-        port_ok(&rest[1..])? // "[::1]:", ":0", ":65536"
-    } else {
-        if !(1..=65535).contains(&defport) {
-            return None;
-        }
-        defport
-    };
-    // h is ASCII by the checks above
-    Some((String::from_utf8_lossy(h).into_owned(), port))
-}
-
 // ---------------------------------------------------------------------------
 // IP allow/deny lists (moved here from ratelimit.rs for H4, as hub_addr.c)
 // ---------------------------------------------------------------------------
@@ -620,15 +542,11 @@ fn prefix_eq(a: &[u8; 16], b: &[u8; 16], prefix: u32) -> bool {
     (a[whole] & m) == (b[whole] & m)
 }
 
+/// The first entry of that scope covering the address (C ip_acl_first_match).
 /// Entries of one scope: console (D27, applies once the first bytes say SSH)
 /// or not (every inbound connection).  The two scopes never mix: an
 /// allowlist with only console entries leaves bots and peers unrestricted.
 /// Only entries of the client's family are compared.
-fn ip_acl_match(list: &[IpAcl], fam: IpFam, a: &[u8; 16], console: bool) -> bool {
-    ip_acl_first_match(list, fam, a, console).is_some()
-}
-
-/// The first entry of that scope covering the address (C ip_acl_first_match).
 fn ip_acl_first_match(list: &[IpAcl], fam: IpFam, a: &[u8; 16], console: bool) -> Option<usize> {
     list.iter().position(|e| {
         e.console == console && e.family == fam && prefix_eq(a, &e.net, u32::from(e.prefix))
@@ -663,25 +581,44 @@ pub fn ip_acl_scope_count(list: &[IpAcl], console: bool) -> usize {
 /// has entries: policy that cannot be evaluated is policy that failed.
 pub fn ip_acl_verdict(state: &HubState, ip: &str, console: bool) -> i32 {
     let parsed = ip_parse(ip).map(|(f, a)| unmap(f, a)); // never stored mapped; be sure
+    ip_acl_verdict_at(state, ip, parsed, console).0
+}
+
+/// C ip_acl_verdict_at(): the verdict for an address parsed once (review
+/// AD-2), and the entry that decided it -- gacl index for 3, deny index for
+/// 1, allow index for a pass through the allow list.
+fn ip_acl_verdict_at(
+    state: &HubState,
+    ip: &str,
+    parsed: Option<(IpFam, [u8; 16])>,
+    console: bool,
+) -> (i32, Option<usize>) {
     // 2.5.7: a live global deny wins over everything local (plan D4); never
     // over this hub's own peers or 127.0.0.1 / ::1 (D3).  3 = refused by it.
     if let Some((f, a)) = parsed
-        && gacl_first_match(state, f, &a, console).is_some()
+        && let Some(g) = gacl_first_match(state, f, &a, console)
         && !crate::gacl::exempt(state, ip)
     {
-        return 3;
+        return (3, Some(g));
     }
-    let hit = |l: &[IpAcl]| parsed.is_some_and(|(f, a)| ip_acl_match(l, f, &a, console));
-    if ip_acl_scope_count(&state.ip_deny, console) > 0 && (parsed.is_none() || hit(&state.ip_deny))
-    {
-        return 1;
+    if ip_acl_scope_count(&state.ip_deny, console) > 0 {
+        let Some((f, a)) = parsed else {
+            return (1, None);
+        };
+        if let Some(d) = ip_acl_first_match(&state.ip_deny, f, &a, console) {
+            return (1, Some(d));
+        }
     }
-    if ip_acl_scope_count(&state.ip_allow, console) > 0
-        && (parsed.is_none() || !hit(&state.ip_allow))
-    {
-        return 2;
+    if ip_acl_scope_count(&state.ip_allow, console) > 0 {
+        let Some((f, a)) = parsed else {
+            return (2, None);
+        };
+        return match ip_acl_first_match(&state.ip_allow, f, &a, console) {
+            Some(w) => (0, Some(w)),
+            None => (2, None),
+        };
     }
-    0
+    (0, None)
 }
 
 /// hub_ip_acl_check() (2.5.6): [`ip_acl_verdict`] for a connection being
@@ -690,32 +627,19 @@ pub fn ip_acl_verdict(state: &HubState, ip: &str, console: bool) -> i32 {
 /// acl_hits_dirty.  Only the accept-time check and the console admission
 /// call it.
 pub fn ip_acl_check(state: &mut HubState, ip: &str, console: bool) -> i32 {
-    let v = ip_acl_verdict(state, ip, console);
-    if v == 2 {
-        return v; // not in the allow list: no entry
-    }
-    let Some((f, a)) = ip_parse(ip).map(|(f, a)| unmap(f, a)) else {
-        return v;
+    let parsed = ip_parse(ip).map(|(f, a)| unmap(f, a));
+    let (v, hit) = ip_acl_verdict_at(state, ip, parsed, console);
+    let Some(i) = hit else {
+        return v; // no entry decided it
     };
-    if v == 3 {
-        if let Some(g) = gacl_first_match(state, f, &a, console) {
-            let e = &mut state.gacl[g].e;
-            e.last_hit = crate::cstr::now();
-            e.hits = e.hits.saturating_add(1);
-            state.acl_hits_dirty = true;
-        }
-        return v;
-    }
-    let l = if v == 1 {
-        &mut state.ip_deny
-    } else {
-        &mut state.ip_allow
+    let now = crate::cstr::now();
+    let e = match v {
+        3 => &mut state.gacl[i].e,
+        1 => &mut state.ip_deny[i],
+        _ => &mut state.ip_allow[i],
     };
-    let Some(i) = ip_acl_first_match(l, f, &a, console) else {
-        return v; // passed with no allow list in scope
-    };
-    l[i].last_hit = crate::cstr::now();
-    l[i].hits = l[i].hits.saturating_add(1);
+    e.last_hit = now;
+    e.hits = e.hits.saturating_add(1);
     state.acl_hits_dirty = true;
     v
 }
@@ -819,15 +743,6 @@ mod tests {
     fn reset(s: &mut HubState) {
         s.ip_allow.clear();
         s.ip_deny.clear();
-    }
-
-    fn hp(input: &str, defport: i32, want: Option<(&str, i32)>) {
-        let got = hostport_parse(input, 64, defport);
-        assert_eq!(
-            got.as_ref().map(|(h, p)| (h.as_str(), *p)),
-            want,
-            "hostport '{input}' def {defport}"
-        );
     }
 
     #[test]
@@ -1048,57 +963,12 @@ mod tests {
 
     #[test]
     fn hostport_text() {
-        hp("1.2.3.4:6000", 0, Some(("1.2.3.4", 6000)));
-        hp("[::1]:6000", 0, Some(("::1", 6000)));
-        hp("[2001:DB8::1]:1", 0, Some(("2001:DB8::1", 1)));
-        hp("[::ffff:1.2.3.4]:80", 0, Some(("::ffff:1.2.3.4", 80)));
-        hp("host.example:65535", 0, Some(("host.example", 65535)));
-        hp("1.2.3.4", 6667, Some(("1.2.3.4", 6667)));
-        hp("[::1]", 6667, Some(("::1", 6667)));
-        for (s, d) in [
-            ("1.2.3.4", 0),
-            ("[::1]", 0),
-            ("[::1", 6667),
-            ("[::1]x", 6667),
-            ("[::1]:", 6667),
-            ("[::1]:x", 0),
-            ("::1:80", 6667), // ambiguous: refused
-            ("::1", 6667),
-            ("[]:80", 0),
-            ("[1.2.3.4]:80", 0),
-            ("[::1]:0", 0),
-            ("[::1]:65536", 0),
-            ("[::1]:080", 0),
-            ("[::1]:+80", 0),
-            ("[::1]:123456", 0),
-            ("1.2.3.4:", 0),
-            (":80", 0),
-            ("", 6667),
-            ("a b:80", 0),
-            ("a|b:80", 0),
-            ("[::1]]:80", 0),
-            ("[[::1]:80", 0),
-            ("[fe80::1%eth0]:80", 0),
-        ] {
-            hp(s, d, None);
-        }
-        assert!(hostport_parse("[::1234]:80", 4, 0).is_none(), "host cap");
-        assert!(
-            hostport_parse(&"a".repeat(299), 512, 1).is_none(),
-            "input cap"
-        );
         assert_eq!(hostport("1.2.3.4", 6000), "1.2.3.4:6000");
         assert_eq!(hostport("::1", 6000), "[::1]:6000");
         assert_eq!(hostport_bytes(None, 0), b"?:0");
         assert_eq!(hostport_bytes(Some(b"1.2.3.4"), 70000), b"1.2.3.4:0");
         let h63 = ":".repeat(63);
         assert_eq!(hostport(&h63, 65535).len(), 71, "the longest fits");
-        let o = hostport("2001:db8::1", 443);
-        assert_eq!(
-            hostport_parse(&o, 64, 0),
-            Some(("2001:db8::1".to_string(), 443)),
-            "round trip"
-        );
     }
 
     /// The probe's random fuzz: the parsers never panic, and canonical
@@ -1124,7 +994,6 @@ mod tests {
                 let e2 = ip_acl_parse(e.pattern()).unwrap();
                 assert_eq!(e, e2, "canonical stable for '{input}'");
             }
-            let _ = hostport_parse(&input, 64, 6667);
             if let Some((_, o)) = ip_canon(&input) {
                 assert_eq!(ip_canon(&o).map(|x| x.1), Some(o.clone()), "{input}");
             }

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::consts::*;
 use crate::cstr::{Fmt, Tok, atoll, now, sscanf, trunc_string};
-use crate::state::{BotAuthState, ClientType, HubClient, HubState, Lane, QueuedMsg};
+use crate::state::{BotAuthState, ClientType, HubClient, HubFlood, HubState, Lane, QueuedMsg};
 use crate::{
     access, admin, auth, crypto, mesh, opflow, presence, queue, ratelimit, storage, upgrade,
 };
@@ -74,6 +74,9 @@ pub fn send_cmd_to_bot_after_config(
     if !c.has_pending_writes() {
         return send_cmd_to_bot(c, cmd, payload);
     }
+    if payload.len() + 5 > MAX_BUFFER {
+        return false; // as send_cmd_to_bot
+    }
     QueuedMsg::new(cmd, Lane::Bulk, payload.as_bytes()).is_some_and(|m| queue::enqueue(c, m))
 }
 
@@ -129,7 +132,75 @@ pub fn link_offer(state: &mut HubState, ci: usize, peer_uuid: Option<&str>) {
         c.link_dir_tx = b'H';
         c.link_dir_rx = b'B';
     }
-    queue::send_urgent(c, CMD_LINK_SEQ, "offer");
+    c.auth_at = now(); // 2.5.7 (HC-5): LINK_SEQ_DEADLINE runs from here
+    if !queue::send_urgent(c, CMD_LINK_SEQ, "offer") {
+        c.send_dead = true;
+    }
+}
+
+/// 2.5.7 (HC-5): the C hub_link_seq_overdue test, pure: a bot or peer link
+/// (`kind_ok`) authenticated at `auth_at` that has not both seen the other
+/// side's "offer" and its "go" for ours by LINK_SEQ_DEADLINE.
+pub fn link_seq_late(
+    authenticated: bool,
+    internal: bool,
+    kind_ok: bool,
+    auth_at: i64,
+    offered: bool,
+    rx_seq: bool,
+    now: i64,
+) -> bool {
+    authenticated
+        && !internal
+        && auth_at > 0
+        && kind_ok
+        && !(offered && rx_seq)
+        && now - auth_at >= LINK_SEQ_DEADLINE
+}
+
+/// 2.5.7 (HC-5): the link missed LINK_SEQ_DEADLINE: logged here, dropped by
+/// the caller (a stripped offer or go would leave it unsequenced).  Frames
+/// before that stay legal.
+pub fn link_seq_overdue(state: &HubState, ci: usize, now: i64) -> bool {
+    let c = &state.clients[ci];
+    if !link_seq_late(
+        c.authenticated,
+        c.internal,
+        matches!(c.typ, ClientType::Bot | ClientType::Hub),
+        c.auth_at,
+        c.link_offered,
+        c.link_rx_seq,
+        now,
+    ) {
+        return false;
+    }
+    crate::hlog_warning!(
+        "[HUB] {} did not finish the sequenced link framing in {} s (its offer {}, its go {}): dropping the link\n",
+        state.who_client(ci),
+        LINK_SEQ_DEADLINE,
+        if c.link_offered { "seen" } else { "missing" },
+        if c.link_rx_seq { "seen" } else { "missing" }
+    );
+    true
+}
+
+/// 2.5.7 (HM-1): the v4 hello transcript, `"irchub-peer-auth-v4|uuid|ts|
+/// port|name|bind_ip|<recipient uuid>|<base64 std padded eph_pub>"`; the
+/// sender signs it with its own uuid and the peer's, the acceptor rebuilds it
+/// with the sender's fields, its own uuid and the box's first 32 bytes.
+pub fn peer_hello_v4_transcript(
+    uuid: &str,
+    ts: &str,
+    port: i32,
+    name: &str,
+    bind_ip: &str,
+    to_uuid: &str,
+    eph_pub: &[u8; 32],
+) -> String {
+    format!(
+        "irchub-peer-auth-v4|{uuid}|{ts}|{port}|{name}|{bind_ip}|{to_uuid}|{}",
+        crypto::b64_encode(eph_pub)
+    )
 }
 
 /// Review 6: CMD_LINK_SEQ from the other end.  Its "offer" is answered with
@@ -140,8 +211,11 @@ fn link_seq_recv(state: &mut HubState, ci: usize, what: &str) {
     if what == "offer" && !c.link_offered {
         c.link_offered = true;
         if !c.link_go_queued {
-            c.link_go_queued = true;
-            queue::send_urgent(c, CMD_LINK_SEQ, "go");
+            if queue::send_urgent(c, CMD_LINK_SEQ, "go") {
+                c.link_go_queued = true;
+            } else {
+                c.send_dead = true; // HL1-2: URGENT full: drop the link
+            }
         }
     } else if what == "go" && c.link_offered && !c.link_rx_seq {
         c.link_rx_seq = true;
@@ -256,7 +330,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
     let delta = {
         let c = &state.clients[ci];
         match &c.cfg_base {
-            Some(base) if !force => {
+            Some(base) if !force && c.cfg_writing.is_none() => {
                 use sha2::{Digest, Sha256};
                 let nh: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
                 let cap = payload.len() * crate::cfg_delta::CFG_DELTA_MAX_PCT / 100
@@ -298,21 +372,32 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
     m.set_coalesce(&hub_uuid, seq, &coalesce);
     let c = &mut state.clients[ci];
     c.cfg_sent_hash = None;
-    // The queued frame's result: replaces any earlier queued one's.
-    c.cfg_next = Some(Zeroizing::new(payload.as_bytes().to_vec()));
-    c.cfg_queued = true;
-    c.cfg_owed = false;
     if !queue::enqueue(c, m) {
-        c.cfg_next = None;
-        c.cfg_queued = false;
+        c.cfg_owed = true;
+        queue::cfg_owed_set();
         crate::stats::cfg_lost();
         return;
     }
+    c.cfg_next = Some(Zeroizing::new(payload.as_bytes().to_vec()));
+    c.cfg_queued = true;
+    c.cfg_owed = false;
     match &delta {
         Some(d) => crate::stats::cfg_delta(d.len(), payload.len()),
         None => crate::stats::cfg_full(payload.len()),
     }
     c.cfg_sent_hash = Some(hash);
+}
+
+/// hub_bot_config_owe() (2.5.7): owe one bot a config push on the next
+/// flush (its text changed for a reason only it sees: its I| -- a new IRC
+/// source, an FCrDNS answer).  Unchanged text is still skipped by the hash
+/// check.
+pub fn bot_config_owe(c: &mut HubClient) {
+    if c.typ != ClientType::Bot || !c.authenticated {
+        return;
+    }
+    c.cfg_owed = true;
+    queue::cfg_owed_set();
 }
 
 /// `bot resync`: a forced full config push to this hub's bot `target` (a
@@ -372,6 +457,299 @@ fn peer_cfg_resync(state: &mut HubState, ci: usize, payload: &str) {
         crate::hlog_info!("[HUB] Resync from another hub: full config queued to {n} bot(s)\n");
     }
     cfg_resync_flood(state, Some(ci), payload);
+}
+
+// ---- bot-wide floods (CMD_BOT_FLOOD / CMD_FLOOD_CLEAR, 2.5.7 review BF-3) --
+
+fn flood_kind_ok(k: &str) -> bool {
+    matches!(k, "cmd" | "msg" | "ctcp" | "quiet" | "reset")
+}
+
+/// A host, a user name or "*": printable, no space, no '|', 1..FLOOD_SRC_MAX.
+pub fn flood_src_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= FLOOD_SRC_MAX
+        && s.bytes().all(|c| c > 0x20 && c < 0x7f && c != b'|')
+}
+
+/// Digits only, at most 12 of them (no sign, no overflow).
+fn flood_num(s: &str) -> Option<i64> {
+    (!s.is_empty() && s.len() <= 12 && s.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| crate::cstr::atoll(s))
+}
+
+/// The fields of a frame as C `wire_field` reads them: split on '|', the
+/// last one cut at CR/LF.
+fn flood_split(p: &str) -> Vec<&str> {
+    let mut f: Vec<&str> = p.split('|').collect();
+    if let Some(last) = f.last_mut() {
+        *last = &last[..last.find(['\r', '\n']).unwrap_or(last.len())];
+    }
+    f
+}
+
+/// One parsed CMD_BOT_FLOOD line.
+pub struct FloodLine {
+    pub kind: String,
+    pub src: String,
+    pub n: i32,
+    pub s: i32,
+    pub since: i64,
+    pub until: i64,
+}
+
+/// "<kind>|<source>|<n>:<s>|<since>|<until>" -> fields; None when any is bad.
+/// C `flood_parse`.
+pub fn flood_parse(p: &str) -> Option<FloodLine> {
+    let f = flood_split(p);
+    if f.len() != 5
+        || f[0].len() >= FLOOD_KIND_MAX
+        || f[2].len() >= 32
+        || f[3].len() >= 16
+        || f[4].len() >= 16
+    {
+        return None;
+    }
+    let (a, b) = f[2].split_once(':')?;
+    let (ln, ls) = (flood_num(a)?, flood_num(b)?);
+    if !flood_kind_ok(f[0]) || !flood_src_ok(f[1]) || ln > 100_000 || ls > 100_000 {
+        return None;
+    }
+    let (since, until) = (flood_num(f[3])?, flood_num(f[4])?);
+    if matches!(f[0], "reset" | "quiet") && f[1] != "*" {
+        return None;
+    }
+    Some(FloodLine {
+        kind: f[0].to_string(),
+        src: f[1].to_string(),
+        n: ln as i32,
+        s: ls as i32,
+        since,
+        until,
+    })
+}
+
+/// Drop entries past `until` (C `flood_sweep`: from the end, swap-remove).
+pub fn flood_sweep(state: &mut HubState, now: i64) {
+    for i in (0..state.floods.len()).rev() {
+        if state.floods[i].until <= now {
+            state.floods.swap_remove(i);
+        }
+    }
+}
+
+/// One reported line into the table: reset drops the bot's entries, until in
+/// the past (0 = lifted) drops the entry, else it is added or updated.  A full
+/// table gives up the entry that ends first.  C `flood_apply`.
+pub fn flood_apply(state: &mut HubState, bot: &str, l: &FloodLine) {
+    let now = crate::cstr::now();
+    flood_sweep(state, now);
+    if l.kind == "reset" {
+        for i in (0..state.floods.len()).rev() {
+            if state.floods[i].bot == bot {
+                state.floods.swap_remove(i);
+            }
+        }
+        return;
+    }
+    let at = state
+        .floods
+        .iter()
+        .position(|f| f.bot == bot && f.kind == l.kind && f.source == l.src);
+    if l.until <= now {
+        if let Some(i) = at {
+            state.floods.swap_remove(i);
+        }
+        return;
+    }
+    let i = match at {
+        Some(i) => i,
+        None => {
+            let i = if state.floods.len() < MAX_FLOOD_ENTS {
+                state.floods.push(HubFlood::default());
+                state.floods.len() - 1
+            } else {
+                let mut m = 0;
+                for j in 1..state.floods.len() {
+                    if state.floods[j].until < state.floods[m].until {
+                        m = j;
+                    }
+                }
+                m
+            };
+            state.floods[i] = HubFlood {
+                bot: bot.to_string(),
+                kind: l.kind.clone(),
+                source: l.src.clone(),
+                ..HubFlood::default()
+            };
+            i
+        }
+    };
+    let f = &mut state.floods[i];
+    f.n = l.n;
+    f.s = l.s;
+    f.since = if l.since > 0 && l.since <= now {
+        l.since
+    } else {
+        now
+    };
+    f.until = l.until;
+}
+
+/// A flood frame to every linked hub but `skip`.  C `flood_relay`.
+pub fn flood_relay(state: &mut HubState, skip: Option<usize>, cmd: u8, payload: &str) -> i64 {
+    let mut told = 0;
+    for pi in state.peer_clients() {
+        if Some(pi) != skip && queue::send_urgent(&mut state.clients[pi], cmd, payload) {
+            told += 1;
+        }
+    }
+    told
+}
+
+/// CMD_BOT_FLOOD from one of our bots: rate-limit, check, log, keep, relay.
+/// C `process_bot_flood`.
+fn bot_flood(state: &mut HubState, ci: usize, payload: &str) {
+    let now = crate::cstr::now();
+    let c = &mut state.clients[ci];
+    if now - c.flood_ev_window >= CHAN_EVENT_WINDOW {
+        c.flood_ev_window = now;
+        c.flood_ev_count = 0;
+    }
+    // every frame counts, valid or not: junk must not be free
+    if c.flood_ev_count >= FLOOD_REPORT_MAX {
+        return;
+    }
+    c.flood_ev_count += 1;
+    let who = state.who_client(ci);
+    let Some(mut l) = flood_parse(payload) else {
+        crate::hlog_debug!("[FLOOD] malformed CMD_BOT_FLOOD from {who} dropped\n");
+        return;
+    };
+    // an ignore is minutes long; a stamp far ahead is clamped to a day
+    l.until = l.until.min(now + 86400);
+    if l.kind == "reset" {
+        crate::hlog_debug!("[FLOOD] {who} reports an empty ignore table\n");
+    } else if l.until <= now {
+        crate::hlog_info!("[FLOOD] {who}: {} ignore of {} lifted\n", l.kind, l.src);
+    } else if l.kind == "quiet" {
+        crate::hlog_info!(
+            "[FLOOD] {who}: ignore table full within {} s: quiet mode for {} min\n",
+            l.s,
+            (l.until - now + 59) / 60
+        );
+    } else {
+        crate::hlog_info!(
+            "[FLOOD] {who}: {} flood {}:{} from {}, ignored {} min\n",
+            l.kind,
+            l.n,
+            l.s,
+            l.src,
+            (l.until - now + 59) / 60
+        );
+    }
+    let bot = state.clients[ci].id.clone();
+    flood_apply(state, &bot, &l);
+    let id = crate::opflow::generate_request_id();
+    crate::opflow::forward_seen_check_and_add(state, &id);
+    let fwd = format!(
+        "{id}|{now}|{bot}|{}|{}|{}:{}|{}|{}",
+        l.kind, l.src, l.n, l.s, l.since, l.until
+    );
+    flood_relay(state, None, CMD_BOT_FLOOD, &fwd);
+}
+
+/// id|ts|uuid of a relayed flood frame: well formed, fresh, not seen before;
+/// the uuid.  C `flood_fwd_fresh`.
+fn flood_fwd_fresh(state: &mut HubState, ci: usize, payload: &str, what: &str) -> Option<String> {
+    let f = flood_split(payload);
+    let ok = f.len() >= 3
+        && !f[0].is_empty()
+        && f[0].len() < 64
+        && f[1].len() < 24
+        && f[2].len() < 64
+        && upgrade::plan_field_ok(f[0])
+        && crate::cstr::is_uuid(f[2]);
+    let ts = if ok { flood_num(f[1]) } else { None };
+    let Some(t) = ts else {
+        let ip = state.clients[ci].ip.clone();
+        crate::hlog_warning!("[HUB] Malformed {what} from peer {ip}\n");
+        return None;
+    };
+    let age = if t > 0 { crate::cstr::now() - t } else { 0 };
+    if t <= 0 || !(-FLOOD_FWD_TTL..=FLOOD_FWD_TTL).contains(&age) {
+        return None;
+    }
+    if crate::opflow::forward_seen_check_and_add(state, f[0]) {
+        return None;
+    }
+    Some(f[2].to_string())
+}
+
+/// CMD_BOT_FLOOD from a peer: keep it, pass it on.  C `process_peer_bot_flood`.
+fn peer_bot_flood(state: &mut HubState, ci: usize, payload: &str) {
+    let Some(uuid) = flood_fwd_fresh(state, ci, payload, "BOT_FLOOD") else {
+        return;
+    };
+    let rest = payload.splitn(4, '|').nth(3);
+    let Some(mut l) = rest.and_then(flood_parse) else {
+        let ip = state.clients[ci].ip.clone();
+        crate::hlog_warning!("[HUB] Malformed BOT_FLOOD from peer {ip}\n");
+        return;
+    };
+    l.until = l.until.min(crate::cstr::now() + 86400);
+    flood_apply(state, &uuid, &l);
+    flood_relay(state, Some(ci), CMD_BOT_FLOOD, payload);
+}
+
+/// CMD_FLOOD_CLEAR to our bot `uuid`: true when queued here.  C
+/// `flood_clear_local`.
+pub fn flood_clear_local(
+    state: &mut HubState,
+    uuid: &str,
+    src: &str,
+) -> Result<bool, &'static str> {
+    for ci in state.bot_clients() {
+        let c = &state.clients[ci];
+        if c.superseded || c.retiring || c.id != uuid {
+            continue;
+        }
+        if let Some(m) = QueuedMsg::new(CMD_FLOOD_CLEAR, Lane::Urgent, src.as_bytes())
+            && queue::enqueue(&mut state.clients[ci], m)
+        {
+            return Ok(true);
+        }
+        return Err("could not queue flood clear");
+    }
+    Ok(false)
+}
+
+/// CMD_FLOOD_CLEAR from a peer: to our bot, else on to the other hubs.  C
+/// `process_peer_flood_clear`.
+fn peer_flood_clear(state: &mut HubState, ci: usize, payload: &str) {
+    let Some(uuid) = flood_fwd_fresh(state, ci, payload, "FLOOD_CLEAR") else {
+        return;
+    };
+    let f = flood_split(payload);
+    if f.len() != 4 || f[3].len() > FLOOD_SRC_MAX || !flood_src_ok(f[3]) {
+        let ip = state.clients[ci].ip.clone();
+        crate::hlog_warning!("[HUB] Malformed FLOOD_CLEAR from peer {ip}\n");
+        return;
+    }
+    let src = f[3].to_string();
+    match flood_clear_local(state, &uuid, &src) {
+        Err(e) => {
+            crate::hlog_warning!("[FLOOD] {e}\n");
+        }
+        Ok(true) => {
+            let who = state.who('b', &uuid);
+            crate::hlog_info!("[FLOOD] Clear of {src} for {who} from another hub passed on\n");
+        }
+        Ok(false) => {
+            flood_relay(state, Some(ci), CMD_FLOOD_CLEAR, payload);
+        }
+    }
 }
 
 /// hub_broadcast_config_to_bots(): log the changed line, then re-send every
@@ -462,30 +840,15 @@ fn send_owed_bot_config(state: &mut HubState, now_ts: i64) {
 // Bot config push
 // ---------------------------------------------------------------------------
 
-/// Parse a `c|` push body.
-///
-/// The C chained four `sscanf` attempts, newest shape first, and the
-/// variables carry across them: a later attempt overwrites only what it
-/// actually converted, and the guard is on the count the *last* attempt
-/// made. That cascade is reproduced literally here, because it is what
-/// decides how a half-malformed line is read:
-///
-/// ```text
-/// chan|key|modes|op|ts     (5)  a modern bot
-/// chan||modes|op|ts        (4)  … with no key
-/// chan|key|op|ts           (4)  the older shape, no modes
-/// chan||op|ts              (3)  … with no key
-/// ```
-///
-/// Returns None when fewer than three conversions were made, which is the C
-/// `parsed >= 3` guard. Where an attempt converts no timestamp the C read an
-/// uninitialised stack value; here it keeps whatever the previous attempt
-/// left, or 0 — the same "never wins LWW" outcome, deterministically.
+/// Parse a `c|` push body: `chan|key|modes|op|ts`, or `chan||modes|op|ts`
+/// with no key, the only forms a bot the mesh admits writes.  HL2-3 (C
+/// process_bot_config_push): the old 4-field fallbacks are gone (one
+/// matched 3 fields and stored the stamp as the op), and a line is taken
+/// only with op add|del, a stamp, a channel name the bots can JOIN and a key
+/// without blank, comma or control byte.  Trailing fields are ignored, as
+/// sscanf ignores trailing input.
 fn parse_push_channel(data: &str) -> Option<(String, String, i32, String, i64)> {
     const P: &[u8] = b"|";
-    let (mut chan, mut key, mut op) = (String::new(), String::new(), String::new());
-    let (mut modes, mut ts) = (0i32, 0i64);
-
     // "%64[^|]|%30[^|]|%d|%7[^|]|%lld"
     let c = sscanf(
         data,
@@ -501,25 +864,15 @@ fn parse_push_channel(data: &str) -> Option<(String, String, i32, String, i64)> 
             Fmt::Int,
         ],
     );
-    let mut parsed = c.len();
-    if let Some(v) = c.first() {
-        chan = v.s().to_string();
-    }
-    if let Some(v) = c.get(1) {
-        key = v.s().to_string();
-    }
-    if let Some(v) = c.get(2) {
-        modes = v.i() as i32;
-    }
-    if let Some(v) = c.get(3) {
-        op = v.s().to_string();
-    }
-    if let Some(v) = c.get(4) {
-        ts = v.i();
-    }
-
-    if parsed < 5 {
-        modes = 0;
+    let (chan, key, modes, op, ts) = if c.len() == 5 {
+        (
+            c[0].s().to_string(),
+            c[1].s().to_string(),
+            c[2].i() as i32,
+            c[3].s().to_string(),
+            c[4].i(),
+        )
+    } else {
         // "%64[^|]||%d|%7[^|]|%lld"
         let c = sscanf(
             data,
@@ -534,80 +887,20 @@ fn parse_push_channel(data: &str) -> Option<(String, String, i32, String, i64)> 
                 Fmt::Int,
             ],
         );
-        parsed = c.len();
-        if let Some(v) = c.first() {
-            chan = v.s().to_string();
+        if c.len() != 4 {
+            return None;
         }
-        if let Some(v) = c.get(1) {
-            modes = v.i() as i32;
-        }
-        if let Some(v) = c.get(2) {
-            op = v.s().to_string();
-        }
-        if let Some(v) = c.get(3) {
-            ts = v.i();
-        }
-
-        if parsed >= 4 {
-            key.clear();
-        } else {
-            modes = 0;
-            // "%64[^|]|%30[^|]|%7[^|]|%lld"
-            let c = sscanf(
-                data,
-                &[
-                    Fmt::Set(64, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(30, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(7, P),
-                    Fmt::Lit("|"),
-                    Fmt::Int,
-                ],
-            );
-            parsed = c.len();
-            if let Some(v) = c.first() {
-                chan = v.s().to_string();
-            }
-            if let Some(v) = c.get(1) {
-                key = v.s().to_string();
-            }
-            if let Some(v) = c.get(2) {
-                op = v.s().to_string();
-            }
-            if let Some(v) = c.get(3) {
-                ts = v.i();
-            }
-
-            if parsed < 3 {
-                // "%64[^|]||%7[^|]|%lld"
-                let c = sscanf(
-                    data,
-                    &[
-                        Fmt::Set(64, P),
-                        Fmt::Lit("|"),
-                        Fmt::Lit("|"),
-                        Fmt::Set(7, P),
-                        Fmt::Lit("|"),
-                        Fmt::Int,
-                    ],
-                );
-                parsed = c.len();
-                if let Some(v) = c.first() {
-                    chan = v.s().to_string();
-                }
-                if let Some(v) = c.get(1) {
-                    op = v.s().to_string();
-                }
-                if let Some(v) = c.get(2) {
-                    ts = v.i();
-                }
-                key.clear();
-            }
-        }
-    }
-
-    (parsed >= 3).then_some((chan, key, modes, op, ts))
+        (
+            c[0].s().to_string(),
+            String::new(),
+            c[1].i() as i32,
+            c[2].s().to_string(),
+            c[3].i(),
+        )
+    };
+    let key_ok = key.bytes().all(|b| b > 0x20 && b != 0x7f && b != b',');
+    ((op == "add" || op == "del") && ts > 0 && crate::admin::chan_name_valid(&chan) && key_ok)
+        .then_some((chan, key, modes, op, ts))
 }
 
 /// process_bot_config_push().
@@ -917,6 +1210,10 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
         match typ {
             'c' => {
                 let Some((chan, key, modes_val, op, ts)) = parse_push_channel(data) else {
+                    crate::hlog_warning!(
+                        "[HUB] REJECTED a malformed bot-pushed 'c' line from {}\n",
+                        state.who_client(ci)
+                    );
                     continue;
                 };
                 // Opt 'h': a bot may only report the key / modes of a channel
@@ -1017,7 +1314,14 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                 let act = trunc_string(f[2], 8);
                 let last_used = atoll(f[3]);
                 let ts = atoll(f[4]);
-                let is_active = act.starts_with("add");
+                let is_active = act == "add";
+                // HL2-1: as on the peer path, no mask for an unknown user uuid;
+                // HL2-4: and no record for an act that is neither add nor del
+                if !state.user_records.iter().any(|u| u.uuid == uuid)
+                    || (!is_active && act != "del")
+                {
+                    continue;
+                }
                 let found = state
                     .mask_records
                     .iter()
@@ -1216,6 +1520,45 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
 
 /// CMD_BOT_DELTA: one key change for this bot, forwarded to peers as a single
 /// DELTA rather than a full config push (mesh.md Phase 4).
+/// 2.5.7 (review 2026-12-13 CM-4), C bot_delta_rekey_answer: a "pub" delta
+/// from a 2.5.7 bot (68-byte hello) is answered with CMD_REKEY_ACK: "ok|<pub>"
+/// when the key this hub now stores for the bot is that one (taken now or
+/// already held), else "no|<pub>".  The bot signs with the new key only after
+/// "ok".
+fn bot_delta_rekey_answer(state: &mut HubState, ci: usize, payload: &str) {
+    if !state.clients[ci].bot_auth_v2 {
+        return;
+    }
+    let Some(rest) = payload.strip_prefix("pub|") else {
+        return;
+    };
+    let val = rest.split('|').next().unwrap_or("");
+    if val.is_empty() || val.len() > COMBINED_KEY_B64 {
+        return;
+    }
+    let uuid = state.clients[ci].id.clone();
+    let ok = state.bot_entry(&uuid, "pub") == Some(val);
+    let ans = format!("{}|{val}", if ok { "ok" } else { "no" });
+    if !send_cmd_to_bot(&mut state.clients[ci], CMD_REKEY_ACK, &ans) {
+        crate::hlog_warning!(
+            "[HUB] Could not queue rekey acknowledgment to {}\n",
+            state.who_client(ci)
+        );
+        state.clients[ci].refused = true;
+        return;
+    }
+    let who = state.who_client(ci);
+    crate::hlog_info!(
+        "[HUB] Rekey from {}: {}\n",
+        who,
+        if ok {
+            "new key stored, acceptance queued"
+        } else {
+            "new key not stored, refusal queued"
+        }
+    );
+}
+
 fn process_bot_delta(state: &mut HubState, ci: usize, payload: &str) {
     state.clients[ci].cfg_sent_hash = None; // as for CMD_CONFIG_PUSH
     let conv = sscanf(
@@ -1526,7 +1869,34 @@ pub fn process_peer_bot_relay(state: &mut HubState, ci: usize, payload: &str) {
 }
 
 /// process_bot_command().
+/// 2.5.7: the bot commands the hub answers to the sender (a pull or a
+/// query).  Not served until the link is sequenced both ways (HC-5): a real
+/// bot is within a round trip of that, so only a client that never finishes
+/// the framing could have the hub queue replies for it in the meantime.
+fn bot_cmd_is_query(cmd: u8) -> bool {
+    matches!(
+        cmd,
+        CMD_ACTIVITY_QUERY
+            | CMD_CONFIG_PULL
+            | CMD_BOT_TREE_PULL
+            | CMD_CHAN_REQUEST
+            | CMD_USER_CHAN_REQUEST
+    )
+}
+
 fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
+    if bot_cmd_is_query(cmd) && !(state.clients[ci].link_offered && state.clients[ci].link_rx_seq) {
+        if !state.clients[ci].query_held_logged {
+            state.clients[ci].query_held_logged = true;
+            crate::hlog_debug!(
+                "[HUB] {} sent a query (cmd 0x{:02x}) before the sequenced link framing: \
+                 not answered\n",
+                state.who_client(ci),
+                cmd
+            );
+        }
+        return;
+    }
     match cmd {
         CMD_PING => {
             if !HIDEPINGPONG {
@@ -1538,6 +1908,7 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
         CMD_BOT_IRC_SRC => {
             if crate::pool::irc_src(state, ci, payload) {
                 presence::roster_mark_dirty(state, true);
+                bot_config_owe(&mut state.clients[ci]); // its I| (2.5.7 PL-2)
             }
         }
         CMD_BOT_IRC_LINK => {
@@ -1571,7 +1942,10 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
             crate::stats::cfg_pull();
             send_config_to_bot(state, ci, true);
         }
-        CMD_BOT_DELTA => process_bot_delta(state, ci, payload),
+        CMD_BOT_DELTA => {
+            process_bot_delta(state, ci, payload);
+            bot_delta_rekey_answer(state, ci, payload);
+        }
         CMD_CHAN_REQUEST => opflow::process_chan_request(state, ci, payload),
         CMD_USER_CHAN_REQUEST => crate::elect::process_user_chan_request(state, ci, payload),
         CMD_CHAN_REPLY => opflow::process_chan_reply(state, ci, payload),
@@ -1579,6 +1953,7 @@ fn process_bot_command(state: &mut HubState, ci: usize, cmd: u8, payload: &str) 
         CMD_CHAN_DONE => crate::elect::process_done(state, ci, payload),
         CMD_CHAN_WHO => crate::elect::process_who(state, ci, payload),
         CMD_CHAN_EVENT => crate::modes::chan_event_receive(state, ci, payload),
+        CMD_BOT_FLOOD => bot_flood(state, ci, payload), // 2.5.7 (BF-3)
         CMD_BOT_RELAY => process_bot_relay(state, ci, payload),
         _ => {}
     }
@@ -1670,6 +2045,26 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
     let peer_bind_ip = trunc_string(fields[3].unwrap(), 64);
     let ts_str = trunc_string(fields[4].unwrap(), 32);
     let sig_b64 = trunc_string(fields[5].unwrap(), 128);
+    // 2.5.7 (HM-1): later tokens: v4=<b64> once; others are for later
+    // versions.  With it sig_v3 is ignored.
+    let mut sig4_b64 = String::new();
+    let (mut has_v4, mut v4_bad) = (false, false);
+    while let Some(t) = tok.next("|") {
+        let Some(v) = t.strip_prefix("v4=") else {
+            continue;
+        };
+        if has_v4 || v.len() >= 128 {
+            v4_bad = true;
+        } else {
+            sig4_b64 = v.to_string();
+        }
+        has_v4 = true;
+    }
+    if v4_bad {
+        crate::hlog_warning!("[HUB] v3 peer auth: malformed payload from {ip}\n");
+        auth::disconnect_client(state, ci);
+        return false;
+    }
 
     // Locate the peer entry by UUID; a stored pubkey is required.
     let Some(pi) = state
@@ -1687,17 +2082,35 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
         return false;
     };
 
-    // Reconstruct the transcript the sender committed to and verify it.
-    let transcript = format!(
-        "irchub-peer-auth-v3|{peer_uuid}|{ts_str}|{claimed_port}|{peer_name}|{peer_bind_ip}"
-    );
+    // 2.5.7 (HM-1): a v3-only hello (a 2.5.6 peer) is still taken; no pin
+    // holds a peer to v4 (Robert 2026-12-15: the downgrade goes with the v3
+    // hello itself in 2.5.8).
+
+    // Reconstruct the transcript the sender committed to and verify it.  v4
+    // binds the hello to us (our uuid) and to this sealed box (its eph key),
+    // so it cannot be re-sealed to another hub.
+    let transcript = if has_v4 {
+        peer_hello_v4_transcript(
+            &peer_uuid,
+            &ts_str,
+            claimed_port,
+            &peer_name,
+            &peer_bind_ip,
+            &state.hub_uuid,
+            eph,
+        )
+    } else {
+        format!(
+            "irchub-peer-auth-v3|{peer_uuid}|{ts_str}|{claimed_port}|{peer_name}|{peer_bind_ip}"
+        )
+    };
     if transcript.len() >= 512 {
         crate::hlog_error!("[HUB] v3 peer auth: transcript overflow\n");
         auth::disconnect_client(state, ci);
         return false;
     }
 
-    let sig = crypto::b64_decode(&sig_b64);
+    let sig = crypto::b64_decode(if has_v4 { &sig4_b64 } else { &sig_b64 });
     let sig_len = sig.as_ref().map_or(0, |s| s.len());
     if sig_len != ED25519_SIG_LEN {
         crate::hlog_warning!("[HUB] v3 peer auth: bad signature length {sig_len}\n");
@@ -1712,7 +2125,8 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
     );
     if !sig_ok {
         crate::hlog_warning!(
-            "[HUB] v3 peer auth: signature verify FAILED for {peer_uuid} (from {ip})\n",
+            "[HUB] {} peer auth: signature verify FAILED for {peer_uuid} (from {ip})\n",
+            if has_v4 { "v4" } else { "v3" },
             peer_uuid = state.who('h', &peer_uuid)
         );
         ratelimit::record_failed_auth(state, &ip, "bad hub signature");
@@ -1785,7 +2199,8 @@ fn handle_hubv3(state: &mut HubState, ci: usize, payload: &str, eph: &[u8; 32]) 
     );
 
     crate::hlog_info!(
-        "[HUB] v3 Peer authenticated by Ed25519 signature: {} ({peer_uuid})\n",
+        "[HUB] {} Peer authenticated by Ed25519 signature: {} ({peer_uuid})\n",
+        if has_v4 { "v4" } else { "v3" },
         if peer_name.is_empty() {
             &ip
         } else {
@@ -1812,9 +2227,13 @@ fn handle_unauthenticated(state: &mut HubState, ci: usize, data: &[u8]) -> bool 
     let packet_len = data.len();
 
     // Detect the packet type: a bot UUID (plaintext, 36 chars, hex+hyphens)
-    // or a mid-handshake bot packet (the 64-byte signature).
-    let looks_like_uuid =
-        packet_len == 36 && data.iter().all(|&c| c.is_ascii_hexdigit() || c == b'-');
+    // or a mid-handshake bot packet (the 64-byte signature).  2.5.7 (HC-1):
+    // also uuid(36) || nonce(32).  Tested before the HUBv3 sealed-box
+    // attempt: 68 bytes is long enough to be tried as one.
+    let looks_like_uuid = (packet_len == BOT_UUID_TEXT_LEN || packet_len == BOT_AUTH_V2_FRAME_LEN)
+        && data[..BOT_UUID_TEXT_LEN]
+            .iter()
+            .all(|&c| c.is_ascii_hexdigit() || c == b'-');
 
     if looks_like_uuid || state.clients[ci].bot_auth_state != BotAuthState::Idle {
         if !auth::handle_bot_authentication(state, ci, data) {
@@ -1890,6 +2309,8 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         CMD_UPGRADE_PLAN => upgrade::plan_process(state, ci, payload),
         CMD_UPGRADE_FORGET => upgrade::peer_forget(state, ci, payload),
         CMD_CFG_RESYNC => peer_cfg_resync(state, ci, payload),
+        CMD_BOT_FLOOD => peer_bot_flood(state, ci, payload),
+        CMD_FLOOD_CLEAR => peer_flood_clear(state, ci, payload),
         CMD_BOT_MOVE => crate::pool::peer_bot_move(state, ci, payload),
         CMD_BOT_MOVE_REQ => crate::admin::peer_bot_move_req(state, ci, payload),
         CMD_BOT_MOVE_ANS => crate::admin::peer_bot_move_ans(state, ci, payload),
@@ -2068,29 +2489,24 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
                 };
                 crypto::aes_gcm_decrypt_aad(body, &aad, c.session_key.as_ref(), tag)
             };
-            if plain.is_some() && seq {
-                state.clients[ci].link_rx_ctr += 1;
-            }
-
-            let Some(plain) = plain else {
+            let Some(plain) = plain.filter(|p| !p.is_empty()) else {
+                // 2.5.7 (HC-5): fail secure: not a frame of this session in
+                // this place (a sequenced link: replayed, reordered or forged)
                 let ip = state.clients[ci].ip.clone();
                 crate::hlog_warning!(
-                    "[HUB] GCM tag verification failed from authenticated client {ip}{}\n",
+                    "[HUB] GCM tag verification failed from {} at {ip}{}: dropping the link\n",
+                    state.who_client(ci),
                     if seq {
                         " (replayed, reordered or forged frame)"
                     } else {
                         ""
                     }
                 );
-                crate::hlog_warning!("[HUB] GCM decrypt failed from {ip}\n");
                 auth::disconnect_client(state, ci);
                 return false;
             };
-            if plain.is_empty() {
-                let ip = state.clients[ci].ip.clone();
-                crate::hlog_warning!("[HUB] GCM decrypt failed from {ip}\n");
-                auth::disconnect_client(state, ci);
-                return false;
+            if seq {
+                state.clients[ci].link_rx_ctr += 1;
             }
             if state.clients[ci].typ == ClientType::Hub && !state.clients[ci].peer_heard {
                 // A dialled link: the far end answered, so it is alive and
@@ -2101,6 +2517,12 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
 
             let cmd = plain[0];
             crate::stats::rx(cmd, packet_len + 4);
+            // 2.5.7 (HC-5): past LINK_SEQ_DEADLINE only CMD_LINK_SEQ itself is
+            // still read on a link that is not sequenced both ways.
+            if cmd != CMD_LINK_SEQ && link_seq_overdue(state, ci, now()) {
+                auth::disconnect_client(state, ci);
+                return false;
+            }
             if cmd == CMD_PING {
                 let t = now();
                 if t - state.clients[ci].last_pong_sent >= 5 {
@@ -2121,11 +2543,9 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
                     auth::disconnect_client(state, ci);
                     return false;
                 }
-                let payload = if plain.len() > 5 {
-                    String::from_utf8_lossy(crate::cstr::until_nul_bytes(&plain[5..])).into_owned()
-                } else {
-                    String::new()
-                };
+                let payload = Zeroizing::new(
+                    String::from_utf8_lossy(crate::cstr::until_nul_bytes(&plain[5..])).into_owned(),
+                );
                 let typ = state.clients[ci].typ;
                 match typ {
                     ClientType::Bot | ClientType::Hub if cmd == CMD_LINK_SEQ => {
@@ -2194,54 +2614,158 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cascade_matches_c_sscanf() {
-        let cases: &[(&str, &str)] = &[
-            (
-                "#c|key|5|add|100",
-                "SOME chan=#c key=key modes=5 op=add ts=100",
-            ),
-            ("#c||5|del|100", "SOME chan=#c key= modes=5 op=del ts=100"),
-            (
-                "#c|key|add|100",
-                "SOME chan=#c key=key modes=0 op=add ts=100",
-            ),
-            ("#c||add|100", "SOME chan=#c key= modes=0 op=add ts=100"),
-            (
-                "#c|key|5|add|100|extra",
-                "SOME chan=#c key=key modes=5 op=add ts=100",
-            ),
-            ("#c|add|100", "SOME chan=#c key=add modes=0 op=100 ts=0"),
-            ("#c|add", "NONE"),
-            ("#c", "NONE"),
-            ("|key|0|add|1", "NONE"),
-            ("", "NONE"),
-            (
-                "#c|key|notanumber|add|100",
-                "SOME chan=#c key=key modes=0 op=notanum ts=0",
-            ),
-            ("#c||||", "NONE"),
-            (
-                "#chan|k|0|add|0",
-                "SOME chan=#chan key=k modes=0 op=add ts=0",
-            ),
-            ("#c|verylongkeythatgoesonandonandonandon|1|add|9", "NONE"),
-            (
-                "#c|k|1|averylongop|9",
-                "SOME chan=#c key=k modes=0 op=1 ts=0",
-            ),
-        ];
-        for (input, expect) in cases {
-            let got = match super::parse_push_channel(input) {
-                Some((c, k, m, o, t)) => format!("SOME chan={c} key={k} modes={m} op={o} ts={t}"),
-                None => "NONE".to_string(),
-            };
-            assert_eq!(&got, expect, "input {input:?}");
+    fn local_flood_clear_distinguishes_queue_failure() {
+        let mut state = HubState::new();
+        assert_eq!(flood_clear_local(&mut state, "bot", "*"), Ok(false));
+        let mut c = crate::state::HubClient::new_detached(42, "127.0.0.1", MAX_BUFFER);
+        c.id = "bot".into();
+        c.authenticated = true;
+        state.clients.push(c);
+        assert_eq!(flood_clear_local(&mut state, "bot", "*"), Ok(true));
+        state.clients[0].out_total_bytes = MAX_QUEUED_BYTES_PER_PEER;
+        assert!(flood_clear_local(&mut state, "bot", "*").is_err());
+    }
+    #[test]
+    fn flood_parse_shapes() {
+        // BF-3: the line C flood_parse takes, and what it refuses
+        let l = flood_parse("msg|evil.example|5:60|1700000000|1700000600").unwrap();
+        assert_eq!(
+            (l.kind.as_str(), l.src.as_str(), l.n, l.s),
+            ("msg", "evil.example", 5, 60)
+        );
+        assert_eq!((l.since, l.until), (1700000000, 1700000600));
+        assert!(flood_parse("reset|*|0:0|0|0\r\n").is_some()); // the last field is cut at CR/LF
+        for bad in [
+            "msg|evil.example|5:60|1|2|x", // six fields
+            "msg|evil.example|5:60|1",     // four
+            "bogus|h|5:60|1|2",            // kind
+            "quiet|h|64:60|1|2",           // quiet is always "*"
+            "reset|h|0:0|0|0",             // so is reset
+            "msg|a b|5:60|1|2",            // space in the source
+            "msg||5:60|1|2",               // empty source
+            "msg|h|560|1|2",               // no colon
+            "msg|h|5:60:1|1|2",            // two colons
+            "msg|h|-5:60|1|2",             // sign
+            "msg|h|100001:60|1|2",         // over the cap
+            "msg|h|5:60|1234567890123|2",  // 13 digits
+            "msg|h|5:60|1|",               // empty until
+        ] {
+            assert!(flood_parse(bad).is_none(), "{bad}");
         }
+        let long = format!("msg|{}|5:60|1|2", "a".repeat(FLOOD_SRC_MAX + 1));
+        assert!(flood_parse(&long).is_none());
+        let max = format!("msg|{}|5:60|1|2", "a".repeat(FLOOD_SRC_MAX));
+        assert!(flood_parse(&max).is_some());
     }
 
     #[test]
-    fn push_channel_shapes() {
-        // The four shapes the cascade is built for.
+    fn flood_table_rules() {
+        let mut s = HubState::new();
+        let now = crate::cstr::now();
+        let line = |k: &str, src: &str, until: i64| FloodLine {
+            kind: k.into(),
+            src: src.into(),
+            n: 5,
+            s: 60,
+            since: now - 10,
+            until,
+        };
+        flood_apply(&mut s, "b1", &line("msg", "h1", now + 600));
+        flood_apply(&mut s, "b1", &line("ctcp", "h1", now + 600));
+        flood_apply(&mut s, "b2", &line("msg", "h1", now + 600));
+        assert_eq!(s.floods.len(), 3);
+        // the same key updates in place
+        flood_apply(&mut s, "b1", &line("msg", "h1", now + 900));
+        assert_eq!(s.floods.len(), 3);
+        assert_eq!(s.floods[0].until, now + 900);
+        // lifted (until 0) drops the one entry
+        flood_apply(&mut s, "b1", &line("ctcp", "h1", 0));
+        assert_eq!(s.floods.len(), 2);
+        // reset drops every entry of that bot only
+        flood_apply(&mut s, "b1", &line("reset", "*", 0));
+        assert_eq!(s.floods.len(), 1);
+        assert_eq!(s.floods[0].bot, "b2");
+        // a full table gives up the entry that ends first
+        s.floods.clear();
+        for i in 0..MAX_FLOOD_ENTS {
+            flood_apply(
+                &mut s,
+                "b",
+                &line("msg", &format!("h{i}"), now + 1000 + i as i64),
+            );
+        }
+        flood_apply(&mut s, "b", &line("msg", "new", now + 5000));
+        assert_eq!(s.floods.len(), MAX_FLOOD_ENTS);
+        assert!(s.floods.iter().any(|f| f.source == "new"));
+        assert!(!s.floods.iter().any(|f| f.source == "h0"));
+        // past entries are swept
+        s.floods[0].until = now - 1;
+        flood_sweep(&mut s, now);
+        assert_eq!(s.floods.len(), MAX_FLOOD_ENTS - 1);
+    }
+
+    /// 2.5.7 (HM-1): the v4 hello transcript and signature match the C
+    /// hub's (review1213/proto-tests/vectors.c: hub_main.c's format, the C
+    /// base64_encode of the eph key, hub_crypto.c's Ed25519).
+    #[test]
+    fn hello_v4_vector_matches_c() {
+        let seed: [u8; 32] = std::array::from_fn(|i| 0xa1 + i as u8);
+        let eph_seed: [u8; 32] = std::array::from_fn(|i| 0xc1 + i as u8);
+        let mut k = [0u8; COMBINED_KEY_LEN];
+        k[..32].copy_from_slice(&seed);
+        k[32..].copy_from_slice(&eph_seed);
+        let (_, eph_pub) = crypto::pub_halves(&crypto::combined_pub_from_priv(&k));
+        assert_eq!(
+            crypto::b64_encode(&eph_pub),
+            "OlU9dHktcn76m5pM3j2hrZPxotDAnLY5saPA/aFMviQ="
+        );
+        let t = peer_hello_v4_transcript(
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "1765000000",
+            7000,
+            "hubA",
+            "0.0.0.0",
+            "11111111-2222-4333-8444-555555555555",
+            &eph_pub,
+        );
+        assert_eq!(
+            t,
+            "irchub-peer-auth-v4|aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee|1765000000|7000|hubA|0.0.0.0|11111111-2222-4333-8444-555555555555|OlU9dHktcn76m5pM3j2hrZPxotDAnLY5saPA/aFMviQ="
+        );
+        assert_eq!(
+            crypto::b64_encode(&crypto::ed25519_sign(&seed, t.as_bytes())),
+            "UlgS8/tCqaNICHrywDB5KIlJGbfeowvWI41XoIizGLXz7DKh+HP1pGrurig6UdiIU+Qh6jWIwrs42tnzBOfTDw=="
+        );
+    }
+
+    #[test]
+    fn link_seq_deadline() {
+        let d = LINK_SEQ_DEADLINE;
+        // not authenticated, a console, not a bot/peer, or no stamp: never
+        assert!(!link_seq_late(false, false, true, 100, false, false, 1000));
+        assert!(!link_seq_late(true, true, true, 100, false, false, 1000));
+        assert!(!link_seq_late(true, false, false, 100, false, false, 1000));
+        assert!(!link_seq_late(true, false, true, 0, false, false, 1000));
+        // sequenced both ways: never
+        assert!(!link_seq_late(true, false, true, 100, true, true, 1000));
+        // before the deadline: legal; at it, either half missing: late
+        assert!(!link_seq_late(
+            true,
+            false,
+            true,
+            100,
+            false,
+            false,
+            100 + d - 1
+        ));
+        assert!(link_seq_late(true, false, true, 100, false, false, 100 + d));
+        assert!(link_seq_late(true, false, true, 100, true, false, 100 + d));
+        assert!(link_seq_late(true, false, true, 100, false, true, 100 + d));
+    }
+
+    #[test]
+    fn push_channel_strict() {
+        // HL2-3: the two forms a bot writes
         assert_eq!(
             parse_push_channel("#c|key|5|add|100"),
             Some(("#c".into(), "key".into(), 5, "add".into(), 100))
@@ -2250,31 +2774,34 @@ mod tests {
             parse_push_channel("#c||5|del|100"),
             Some(("#c".into(), String::new(), 5, "del".into(), 100))
         );
-        assert_eq!(
-            parse_push_channel("#c|key|add|100"),
-            Some(("#c".into(), "key".into(), 0, "add".into(), 100))
-        );
-        assert_eq!(
-            parse_push_channel("#c||add|100"),
-            Some(("#c".into(), String::new(), 0, "add".into(), 100))
-        );
-        // Trailing fields are ignored, as sscanf ignores trailing input.
+        // trailing fields are ignored, as sscanf ignores trailing input
         assert_eq!(
             parse_push_channel("#c|key|5|add|100|extra"),
             Some(("#c".into(), "key".into(), 5, "add".into(), 100))
         );
-        // Three fields fall through to attempt 3, which reads them
-        // positionally as chan|key|op — a field-count reading would call it
-        // chan|op|ts and store a different record.
-        assert_eq!(
-            parse_push_channel("#c|add|100"),
-            Some(("#c".into(), "add".into(), 0, "100".into(), 0))
-        );
-        // Too few conversions: dropped.
-        assert!(parse_push_channel("#c|add").is_none());
-        assert!(parse_push_channel("#c").is_none());
-        assert!(parse_push_channel("|key|0|add|1").is_none());
-        assert!(parse_push_channel("").is_none());
+        // everything else is refused
+        for bad in [
+            "#c|key|add|100",    // old 4-field
+            "#c||add|100",       // old keyless 4-field
+            "#c|add|100",        // read as op "100" before
+            "#c|key|12|add",     // no stamp
+            "#c|key|5|add|0",    // zero stamp
+            "#c|key|5|nope|100", // op neither add nor del
+            "#c|k|1|averylongop|9",
+            "#c|key|notanumber|add|100",
+            "c|key|5|add|100",    // not a channel
+            "#a:b|key|5|add|100", // ':' (AC-4)
+            "#c|k\x01y|5|add|100",
+            "#c|k,y|5|add|100",
+            "#c|verylongkeythatgoesonandonandonandon|1|add|9",
+            "#c|add",
+            "#c",
+            "|key|0|add|1",
+            "#c||||",
+            "",
+        ] {
+            assert!(parse_push_channel(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -78,10 +78,6 @@ pub fn admin_cmd_mutates_config(cmd: u8) -> bool {
             | CMD_ADMIN_CREATE_BOT
             | CMD_ADMIN_ADD_CHANNEL
             | CMD_ADMIN_DEL_CHANNEL
-            | CMD_ADMIN_ADD_MASK
-            | CMD_ADMIN_DEL_MASK
-            | CMD_ADMIN_ADD_OPER
-            | CMD_ADMIN_DEL_OPER
             | CMD_ADMIN_PURGE_TOMBSTONES
             | CMD_ADMIN_SET_PURGE_DAYS
             | CMD_ADMIN_ADD_ADMIN
@@ -101,6 +97,9 @@ pub fn admin_cmd_mutates_config(cmd: u8) -> bool {
             | CMD_ADMIN_NET_SET
             | CMD_ADMIN_POOL
             | CMD_ADMIN_NETWORK
+            // the global form only: admin::mf_payload_mutates (HL4-1)
+            | CMD_ADMIN_ADD_DENYLIST
+            | CMD_ADMIN_DEL_DENYLIST
     )
 }
 
@@ -228,7 +227,7 @@ pub fn candidates(state: &HubState) -> Vec<Cand> {
         cand_add(&mut c, &m.uuid, &m.name, UpgradeNodeKind::PeerHub);
     }
     for cl in &state.clients {
-        if cl.typ == ClientType::Bot && cl.authenticated {
+        if cl.typ == ClientType::Bot && cl.authenticated && !cl.superseded {
             let nick = state.bot_entry(&cl.id, "n").unwrap_or("");
             cand_add(&mut c, &cl.id, nick, UpgradeNodeKind::Bot);
         }
@@ -389,7 +388,7 @@ fn history_result(u: &PendingUpgrade) -> &'static str {
 }
 
 /// The run this hub drives, as a history record.  See `uhist`.
-fn history_note(state: &mut HubState) {
+fn history_note(state: &mut HubState) -> bool {
     use crate::uhist::{UhistNode, UhistView};
     let u = &state.upgrade;
     let mut nodes = Vec::with_capacity(u.nodes.len());
@@ -461,10 +460,10 @@ fn history_note(state: &mut HubState) {
         summary: trunc_string(&u.summary, 192),
         nodes,
     };
-    crate::uhist::put_own(state, &mut v);
+    crate::uhist::put_own(state, &mut v)
 }
 
-fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) {
+fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) -> bool {
     // Keep the plan of a run that actually got somewhere: a node that was down
     // or homed elsewhere while it went through is walked up to this target
     // when it comes back (see the roll-up below).  An aborted run left the
@@ -498,7 +497,7 @@ fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) {
     state.upgrade.active = false;
     state.upgrade.phase = phase;
     state.upgrade.summary = clean(summary, 192);
-    history_note(state); // before this hub can replace itself
+    let saved = history_note(state); // before this hub can replace itself
     opt_flag_set(state, OPT_CONFIG_FROZEN, false);
     crate::hlog_info!(
         "[UPGRADE] Run {} {}: {}\n",
@@ -511,6 +510,7 @@ fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) {
     // Before this hub restarts onto the step itself, so the decision is on
     // disk when the new build boots.
     plan_note_run_end(state, phase);
+    saved
 }
 
 /// Tell every node that already moved (or is moving) to go back, then end the
@@ -686,41 +686,143 @@ fn commit_self(state: &mut HubState, ni: usize) -> bool {
     if state.plan.active {
         state.plan.self_target = state.upgrade.hub_ver.clone();
     }
-    finish(state, UpgradePhase::Done, &done_msg);
+    if !finish(state, UpgradePhase::Done, &done_msg) {
+        let ver = state.upgrade.hub_ver.clone();
+        self_failed(state, ni, &ver, "could not save upgrade history");
+        return false;
+    }
 
     let (id, ver, variant) = (
         state.upgrade.id.clone(),
         state.upgrade.hub_ver.clone(),
         node_variant(&state.upgrade, ni).to_string(),
     );
+    // No staged build yet: the stage gets it ready (review UP-6) and
+    // commit_wait_tick commits then.
+    if commit_defer(state, &id, &ver, &variant, "") {
+        return true;
+    }
     match update::commit(state, &id, &ver, &variant) {
         Ok(()) => true, // unreachable: update::commit exec'd
         Err(e) => {
-            // The other nodes are already on the target and the freeze is
-            // lifted; only this hub stayed behind.  Say so in the summary
-            // rather than leaving the run reading "done" with no explanation.
-            let done = count(state, UpgradeNodeState::Done, None);
-            {
-                let node = &mut state.upgrade.nodes[ni];
-                node.state = UpgradeNodeState::Failed;
-                node.reason = e.clone();
-                node.done_at = now();
-            }
-            state.upgrade.summary = clean(
-                &format!("{done} node(s) upgraded, but this hub stayed on {HUB_VERSION}: {e}"),
-                192,
-            );
-            state.upgrade.phase = UpgradePhase::Failed;
-            history_note(state);
-            crate::hlog_warning!("[UPGRADE] This hub could not take {ver}: {e}\n");
-            if state.plan.active {
-                state.plan.self_target.clear();
-                let why = state.upgrade.summary.clone();
-                plan_hold(state, &why, true, "", "");
-            }
+            self_failed(state, ni, &ver, &e);
             false
         }
     }
+}
+
+/// This hub, the last node of the run it drove, could not take its build.
+/// The other nodes are already on the target and the freeze is lifted; only
+/// this hub stayed behind.  Say so in the summary rather than leaving the run
+/// reading "done" with no explanation.  C `upgrade_self_failed`.
+fn self_failed(state: &mut HubState, ni: usize, ver: &str, e: &str) {
+    let done = count(state, UpgradeNodeState::Done, None);
+    {
+        let node = &mut state.upgrade.nodes[ni];
+        node.state = UpgradeNodeState::Failed;
+        node.reason = e.to_string();
+        node.done_at = now();
+    }
+    state.upgrade.summary = clean(
+        &format!("{done} node(s) upgraded, but this hub stayed on {HUB_VERSION}: {e}"),
+        192,
+    );
+    state.upgrade.phase = UpgradePhase::Failed;
+    history_note(state);
+    crate::hlog_warning!("[UPGRADE] This hub could not take {ver}: {e}\n");
+    if state.plan.active {
+        state.plan.self_target.clear();
+        let why = state.upgrade.summary.clone();
+        plan_hold(state, &why, true, "", "");
+    }
+}
+
+/// A COMMIT of this hub with no build staged for it (review UP-6): start the
+/// stage on it and wait (commit_wait_tick), so the event loop never downloads
+/// or tests a build itself.  True = waiting; false = the build is staged,
+/// commit now.  peer: the hub the COMMIT came from, "" = this hub drives the
+/// run.  C `upgrade_commit_defer`.
+fn commit_defer(state: &mut HubState, id: &str, ver: &str, variant: &str, peer: &str) -> bool {
+    if update::stage_state(id, ver, variant) == Ok(true) {
+        return false;
+    }
+    if state.commit_wait_id == id {
+        return true; // a repeat: the stage is on it
+    }
+    update::stage_start(id, ver, variant);
+    state.commit_wait_id = id.to_string();
+    state.commit_wait_ver = ver.to_string();
+    state.commit_wait_var = variant.to_string();
+    state.commit_wait_peer = peer.to_string();
+    crate::hlog_info!("[UPGRADE] Commit {id}: no build staged yet; staging {ver} first\n");
+    true
+}
+
+/// A deferred COMMIT of this hub (review UP-6): commit once the stage has the
+/// build staged; answer, or fail the self node, when it could not.  Runs
+/// after the stage's own report, so the driver hears "staged" or "failed"
+/// before the outcome.  C `hub_upgrade_commit_wait_tick`.
+fn commit_wait_tick(state: &mut HubState) {
+    let id = state.commit_wait_id.clone();
+    let ver = state.commit_wait_ver.clone();
+    let var = state.commit_wait_var.clone();
+    let from = state.commit_wait_peer.clone();
+    let mut self_ni = None;
+    if from.is_empty() {
+        self_ni = state
+            .upgrade
+            .nodes
+            .iter()
+            .position(|n| n.kind == UpgradeNodeKind::SelfHub);
+        // the run this hub drove, still waiting on its own commit
+        let waiting =
+            self_ni.is_some_and(|ni| state.upgrade.nodes[ni].state == UpgradeNodeState::Committed);
+        if state.upgrade.id != id || !waiting {
+            state.commit_wait_id.clear();
+            return;
+        }
+    } else if state.follow_id != id {
+        state.commit_wait_id.clear(); // aborted or replaced meanwhile
+        return;
+    }
+    let st = update::stage_state(&id, &ver, &var);
+    if st == Ok(false) {
+        return;
+    }
+    state.commit_wait_id.clear();
+    let (err, integrity) = match st {
+        Ok(_) => match update::commit(state, &id, &ver, &var) {
+            Ok(()) => return, // unreachable: exec'd
+            Err(e) => {
+                let i = commit_err_is_integrity(&e);
+                (e, i)
+            }
+        },
+        Err((code, note)) => {
+            // a signature or hash that does not hold is the release's fault:
+            // the run must stop, as at COMMIT
+            let i = code == "sig" || code == "hash";
+            (format!("stage {code}: {note}"), i)
+        }
+    };
+    crate::hlog_warning!("[UPGRADE] Commit {id} refused: {err}\n");
+    if let Some(ni) = self_ni {
+        self_failed(state, ni, &ver, &err);
+        return;
+    }
+    if let Some(pi) = find_client_hub(state, &from) {
+        answer_result(
+            state,
+            pi,
+            &id,
+            if integrity { "fail" } else { "skip" },
+            &err,
+        );
+    } else {
+        let who = state.who('h', &from);
+        crate::hlog_warning!("[UPGRADE] Commit {id}: hub {who} is gone; no one to tell\n");
+    }
+    state.follow_id.clear();
 }
 
 /// What `CMD_ADMIN_UPGRADE_NET` asked for, field by field.
@@ -938,6 +1040,8 @@ pub fn start(state: &mut HubState, origin_fd: i32, a: &StartArgs) -> String {
         .iter()
         .enumerate()
         .filter(|(_, c)| c.authenticated && c.typ != ClientType::Admin)
+        // HL4-5: the old session of a reconnect is no node of the run
+        .filter(|(_, c)| !(c.typ == ClientType::Bot && c.superseded))
         .map(|(i, c)| (i, c.id.clone(), c.typ, c.bot_version.clone()))
         .collect();
     // A peer hub's node is keyed by its OWN hub uuid — that is what its READY
@@ -1700,6 +1804,7 @@ fn rollup_end(state: &mut HubState, why: &str, charge: bool) {
     );
     state.rollup.active = false;
     state.rollup.committed = false;
+    state.rollup.commit_swap = false;
     state.rollup.id.clear();
     state.rollup.uuid.clear();
     state.rollup.step.clear();
@@ -1849,6 +1954,7 @@ fn rollup_consider(state: &mut HubState, uuid: &str, node_kind: UpgradeNodeKind,
     let id = opflow::generate_request_id();
     state.rollup.active = true;
     state.rollup.committed = false;
+    state.rollup.commit_swap = false;
     state.rollup.node_kind = node_kind;
     state.rollup.id = id.clone();
     state.rollup.uuid = uuid.to_string();
@@ -1899,6 +2005,9 @@ fn rollup_note_ready(state: &mut HubState, payload: &str) -> bool {
     if f.get(1).copied().unwrap_or("") != state.rollup.uuid {
         return true; // not the node we asked
     }
+    if state.rollup.ready_at != 0 || state.rollup.staging || state.rollup.committed {
+        return true;
+    }
     if f.get(6).copied().unwrap_or("") != "1" {
         let why = f.get(7).copied().unwrap_or("");
         let why = if why.is_empty() {
@@ -1942,6 +2051,7 @@ fn rollup_commit(state: &mut HubState) {
         return;
     }
     state.rollup.committed = true;
+    state.rollup.commit_swap = false;
     state.rollup.started = now();
     crate::hlog_info!(
         "[ROLLUP] COMMIT {id} -> {uuid} ({step})\n",
@@ -1961,6 +2071,19 @@ fn rollup_note_progress(state: &mut HubState, payload: &str) -> bool {
     }
     let phase = f.get(2).copied().unwrap_or("");
     state.rollup.stage_last = now();
+    if state.rollup.committed {
+        // Committed with nothing staged, a 2.5.7 node stages first (review
+        // UT-4/UP-6) and commits itself once staged: never a second COMMIT.
+        if phase == "staged" {
+            state.rollup.commit_swap = true;
+        } else if phase == "failed" {
+            let code = f.get(3).copied().unwrap_or("");
+            let note = f.get(4).copied().unwrap_or("");
+            let why = format!("{}: {note}", if code.is_empty() { "stage" } else { code });
+            rollup_end(state, &why, true);
+        }
+        return true;
+    }
     if phase == "ready" {
         let (rid, uuid) = (state.rollup.id.clone(), state.rollup.uuid.clone());
         let sent = if state.rollup.node_kind == UpgradeNodeKind::PeerHub {
@@ -2001,7 +2124,10 @@ fn rollup_note_result(state: &mut HubState, payload: &str) -> bool {
     }
     let status = f.get(2).copied().unwrap_or("");
     let ver = f.get(3).copied().unwrap_or("");
-    let detail = f.get(4).copied().unwrap_or("");
+    // the detail is free text and may hold '|' (as in note_result); clean maps
+    // '|' and control bytes
+    let detail_c = clean(f.get(4).copied().unwrap_or(""), 128);
+    let detail = detail_c.as_str();
     if status != "ok" {
         rollup_end(state, if detail.is_empty() { status } else { detail }, true);
         return true;
@@ -2125,8 +2251,11 @@ fn rollup_settle(state: &mut HubState, t_now: i64) {
             state,
             "expired: the stragglers never came back within 7 days",
         );
-    } else if !rollup_owed(state) {
-        rollup_forget(state, "complete: every bot and hub is on the target");
+    } else if t_now - r.owed_at >= ROLLUP_OWED_SECS {
+        state.rollup.owed_at = t_now; // HL4-13
+        if !rollup_owed(state) {
+            rollup_forget(state, "complete: every bot and hub is on the target");
+        }
     }
 }
 
@@ -2191,7 +2320,11 @@ fn rollup_tick(state: &mut HubState, t_now: i64) {
         return;
     }
     // READY, and no word that it can stage: an older build.
-    if state.rollup.ready_at > 0 && t_now - state.rollup.ready_at >= ROLLUP_STAGE_WAIT {
+    if state.rollup.ready_at > 0
+        && !state.rollup.staging
+        && !state.rollup.committed
+        && t_now - state.rollup.ready_at >= ROLLUP_STAGE_WAIT
+    {
         rollup_commit(state);
         return;
     }
@@ -2205,6 +2338,21 @@ fn rollup_tick(state: &mut HubState, t_now: i64) {
     }
     if t_now - state.rollup.started <= ROLLUP_TIMEOUT {
         return;
+    }
+    // Committed with nothing staged and staging now (review UT-4/UP-6): alive
+    // while its beats come, up to the stage's own limit.
+    if state.rollup.committed
+        && state.rollup.stage_last >= state.rollup.started
+        && t_now - state.rollup.started <= UPGRADE_BUILD_SECS as i64 + ROLLUP_TIMEOUT
+    {
+        let quiet = if state.rollup.commit_swap {
+            UPGRADE_SWAP_BACK
+        } else {
+            UPGRADE_STAGE_SILENCE
+        };
+        if t_now - state.rollup.stage_last <= quiet {
+            return;
+        }
     }
     // On the step, but no done report: it came through a hub that cannot relay
     // it, or was lost.  The bot is not behind, so charge it nothing.
@@ -2294,12 +2442,25 @@ fn plan_oldest(state: &HubState, hubs: bool, uuids: &str) -> (String, String) {
         }
     } else {
         for c in &state.clients {
-            if c.typ == ClientType::Bot && c.authenticated {
+            if c.typ == ClientType::Bot && c.authenticated && !c.superseded {
                 consider(&c.id, &c.bot_version, &c.bot_variant);
             }
         }
-        for e in &state.roster {
-            consider(&e.bot_uuid, &e.version, &e.variant);
+        // HL4-3: a roster row counts only when no live local session names
+        // the bot and it is the newest row of its uuid (a bot that moved hubs
+        // keeps a stale row under the old one).
+        for (i, e) in state.roster.iter().enumerate() {
+            let live_here = state.clients.iter().any(|c| {
+                c.typ == ClientType::Bot && c.authenticated && !c.superseded && c.id == e.bot_uuid
+            });
+            let newer = state.roster.iter().enumerate().any(|(r, o)| {
+                r != i
+                    && o.bot_uuid == e.bot_uuid
+                    && (o.reported_at > e.reported_at || (o.reported_at == e.reported_at && r > i))
+            });
+            if !live_here && !newer {
+                consider(&e.bot_uuid, &e.version, &e.variant);
+            }
         }
     }
     best
@@ -2587,7 +2748,7 @@ fn plan_hold(state: &mut HubState, why: &str, rerun: bool, uuid: &str, ver: &str
     if !state.plan.active {
         return;
     }
-    state.plan.hold = clean(why, 192).replace('|', "/");
+    state.plan.hold = clean(why, 192) /* also maps '|' to '/' */;
     state.plan.hold_rerun = rerun;
     state.plan.hold_uuid = uuid.to_string();
     state.plan.hold_ver = ver.to_string();
@@ -2638,7 +2799,7 @@ fn node_version_now(state: &HubState, c: &Cand) -> String {
 
 fn plan_node_version(state: &HubState, uuid: &str) -> String {
     for ci in state.bot_clients() {
-        if state.clients[ci].id == uuid {
+        if !state.clients[ci].superseded && state.clients[ci].id == uuid {
             return state.clients[ci].bot_version.clone();
         }
     }
@@ -3111,6 +3272,11 @@ pub fn plan_process(state: &mut HubState, ci: usize, payload: &str) {
                 return;
             };
             if t.driver.is_empty() || !plan_beats(&t, &state.splan) {
+                return;
+            }
+            // HL5-2: a stopped copy of some other plan must not replace the
+            // running plan's own published copy.
+            if state.plan.active && state.plan.started != t.started && !t.active {
                 return;
             }
             if state.plan.active {
@@ -3692,20 +3858,22 @@ fn plan_preview(state: &HubState, payload: &str, r: &mut Reply) {
     if payload.as_bytes().get(8) != Some(&b'|') {
         return;
     }
-    let f: Vec<&str> = payload.splitn(4, '|').collect();
-    let (bot, hub, sel) = (
-        f.get(1).copied().unwrap_or(""),
-        f.get(2).copied().unwrap_or(""),
-        f.get(3).copied().unwrap_or(""),
-    );
-    if bot.is_empty()
-        || bot.len() >= 64
-        || !plan_field_ok(bot)
-        || hub.len() >= 64
-        || !plan_field_ok(hub)
-    {
+    // As hub_logic.c: a last field ends at CR/LF, and a hub field that is
+    // there but too long is refused, not read as "no hub".
+    let Some(bot) = crate::admin::wire_field(payload, 1, 64) else {
+        return;
+    };
+    let hub_given = payload.get(9..).is_some_and(|t| t.contains('|'));
+    let hub = match crate::admin::wire_field(payload, 2, 64) {
+        Some(h) => h,
+        None if hub_given => return,
+        None => String::new(),
+    };
+    let sel = crate::admin::wire_tail(payload, 3, MAX_UPGRADE_SELECT * 80).unwrap_or_default();
+    if bot.is_empty() || !plan_field_ok(&bot) || (!hub.is_empty() && !plan_field_ok(&hub)) {
         return;
     }
+    let (bot, hub, sel) = (bot.as_str(), hub.as_str(), sel.as_str());
     let res = plan_compute(state, bot, hub, "", sel);
     // What is known before anything is touched: who is who, and whether every step
     // has a build for every host history knows the shape of.
@@ -4179,6 +4347,9 @@ pub fn tick(state: &mut HubState, now_ts: i64) {
         cron_tick(state);
     }
     stage_tick(state);
+    if !state.commit_wait_id.is_empty() {
+        commit_wait_tick(state);
+    }
     if new_sec {
         rollup_tick(state, now_ts);
     }
@@ -4317,6 +4488,21 @@ pub fn tick(state: &mut HubState, now_ts: i64) {
             UPGRADE_COMMIT_TIMEOUT
         };
         if now_ts - n.committed_at <= limit {
+            continue;
+        }
+        // Committed with nothing staged, a 2.5.7 node stages first (review
+        // UT-4/UP-6): while its beats come, it is working, up to the stage's
+        // own limit; once it says "staged", only the swap is left.
+        let quiet = if n.stage_phase == "staged" {
+            UPGRADE_SWAP_BACK
+        } else {
+            UPGRADE_STAGE_SILENCE
+        };
+        if !n.staged
+            && n.stage_last >= n.committed_at
+            && now_ts - n.committed_at <= UPGRADE_BUILD_SECS as i64 + UPGRADE_COMMIT_TIMEOUT
+            && now_ts - n.stage_last <= quiet
+        {
             continue;
         }
         let target = node_target(&state.upgrade, ni).to_string();
@@ -4822,9 +5008,20 @@ pub fn relay_upstream(state: &mut HubState, ci: usize, cmd: u8, payload: &str) -
 
 /// `CMD_UPGRADE_COMMIT` from a peer: go.  Only an id we acknowledged at
 /// PREPARE, and only while that acknowledgement is still fresh, may commit.
+/// HL5-4: a run id from a peer frame: the plan-field shape, no control bytes.
+fn run_id_ok(s: &str) -> bool {
+    plan_field_ok(s) && !s.bytes().any(|c| c < 0x20 || c == 0x7f)
+}
+
 pub fn peer_commit(state: &mut HubState, ci: usize, payload: &str) {
     let f: Vec<&str> = payload.splitn(4, '|').collect();
-    if f.len() < 2 || f[0].is_empty() || f[1].is_empty() || f[0].len() > 63 || f[1].len() > 63 {
+    if f.len() < 2
+        || f[0].is_empty()
+        || f[1].is_empty()
+        || f[0].len() > 63
+        || f[1].len() > 63
+        || !run_id_ok(f[0])
+    {
         crate::hlog_warning!(
             "[UPGRADE] Malformed UPGRADE_COMMIT from peer {}\n",
             state.clients[ci].ip
@@ -4946,6 +5143,20 @@ pub fn peer_commit(state: &mut HubState, ci: usize, payload: &str) {
     } else {
         variant
     };
+    let from = peer_uuid_of(state, ci);
+    if from.is_empty() {
+        answer_result(
+            state,
+            ci,
+            &id,
+            "skip",
+            "commit from a hub this hub cannot name",
+        );
+        return;
+    }
+    if commit_defer(state, &id, &ver, &variant, &from) {
+        return;
+    }
     // On success update::commit does not return: the process is replaced and
     // report_pending() reports in after the restart.
     if let Err(e) = update::commit(state, &id, &ver, &variant) {
@@ -4981,8 +5192,15 @@ pub fn commit_err_is_integrity(e: &str) -> bool {
 /// `CMD_UPGRADE_ABORT` from a peer: put the retained build back.
 pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
     let f: Vec<&str> = payload.splitn(3, '|').collect();
-    let id = f.first().copied().unwrap_or("");
-    let id = if id.is_empty() { "-" } else { id }.to_string();
+    let raw_id = f.first().copied().unwrap_or("");
+    if !raw_id.is_empty() && !run_id_ok(raw_id) {
+        crate::hlog_warning!(
+            "[UPGRADE] Malformed UPGRADE_ABORT from peer {}\n",
+            state.clients[ci].ip
+        );
+        return;
+    }
+    let id = if raw_id.is_empty() { "-" } else { raw_id }.to_string();
     let uuid = f.get(1).copied().unwrap_or("").to_string();
     let raw_reason = f.get(2).copied().unwrap_or("");
     let reason = if raw_reason.is_empty() {
@@ -5015,10 +5233,17 @@ pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
 
     // Whether it names this hub or nobody, the run is over here: a staged build
     // must not stay behind.
-    update::stage_clear();
-    state.follow_id.clear();
-    state.follow_prepared = 0;
-    state.follow_self_ready = false;
+    // HL5-4: only the run this hub follows is cleared; a late ABORT of an
+    // earlier run must not drop the next run's follow state and staged build.
+    if state.follow_id.is_empty() || raw_id == state.follow_id {
+        update::stage_clear();
+        if !state.commit_wait_peer.is_empty() {
+            state.commit_wait_id.clear();
+        }
+        state.follow_id.clear();
+        state.follow_prepared = 0;
+        state.follow_self_ready = false;
+    }
     // The routes stay until the next PREPARE: the driver's aborts for the nodes behind
     // this hub may still be on their way, and they travel by this table.
     // Only the run that installed the build we are running may take it back.  A hub
@@ -5100,6 +5325,43 @@ pub fn report_pending(state: &mut HubState, ci: usize) {
     answer_result(state, ci, &id, status, &detail);
 }
 
+fn merge_releases(trees: [(&str, Vec<update::Release>); 2]) -> Vec<(update::Release, String)> {
+    let mut merged: Vec<(update::Release, String)> = Vec::new();
+    for (v, list) in trees {
+        for rel in list {
+            if let Some((_, have)) = merged.iter_mut().find(|(m, _)| {
+                update::version_cmp(&m.version, &rel.version) == std::cmp::Ordering::Equal
+            }) {
+                have.push(',');
+                have.push_str(v);
+            } else {
+                merged.push((rel, v.to_string()));
+            }
+        }
+    }
+    // Newest first across both trees.
+    merged.sort_by(|a, b| update::version_cmp(&b.0.version, &a.0.version));
+    merged.truncate(MAX_UPGRADE_RELEASES);
+    merged
+}
+
+#[test]
+fn merge_full_c_tree_and_newer_rust_release() {
+    let release = |n: usize| update::Release {
+        version: format!("1.0.{n}"),
+        date: String::new(),
+    };
+    let max = MAX_UPGRADE_RELEASES;
+    let merged = merge_releases([
+        ("c", (1..=max).rev().map(release).collect()),
+        ("rs", vec![release(max + 1), release(max)]),
+    ]);
+    assert_eq!(merged.len(), max);
+    assert_eq!(merged[0].0.version, release(max + 1).version);
+    assert_eq!(merged[0].1, "rs");
+    assert_eq!(merged[1].1, "c,rs");
+}
+
 /// CMD_ADMIN_UPGRADE_STATUS "releases": everything the
 /// admin console needs to offer choices instead of free text:
 ///   ok|upg.releases
@@ -5115,32 +5377,17 @@ pub fn releases(state: &HubState, payload: &str, r: &mut Reply) {
         ("bot", bot_root.as_str()),
         ("hub", ""), // "" = this hub's own root
     ] {
-        let mut merged: Vec<(update::Release, String)> = Vec::new();
-        for v in ["c", "rs"] {
-            match update::list_releases(root, v, MAX_UPGRADE_RELEASES) {
-                Err(e) => {
-                    r.rec("relerr");
-                    r.kv("product", pname);
-                    r.kv("base", v);
-                    r.kv("msg", &e);
-                }
-                Ok(list) => {
-                    for rel in list {
-                        if let Some((_, have)) = merged.iter_mut().find(|(m, _)| {
-                            update::version_cmp(&m.version, &rel.version)
-                                == std::cmp::Ordering::Equal
-                        }) {
-                            have.push(',');
-                            have.push_str(v);
-                        } else if merged.len() < MAX_UPGRADE_RELEASES {
-                            merged.push((rel, v.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-        // Newest first across both trees.
-        merged.sort_by(|a, b| update::version_cmp(&b.0.version, &a.0.version));
+        let trees = ["c", "rs"].map(|v| {
+            let list = update::list_releases(root, v, MAX_UPGRADE_RELEASES).unwrap_or_else(|e| {
+                r.rec("relerr");
+                r.kv("product", pname);
+                r.kv("base", v);
+                r.kv("msg", &e);
+                Vec::new()
+            });
+            (v, list)
+        });
+        let merged = merge_releases(trees);
         for (rel, have) in merged {
             r.rec("rel");
             r.kv("product", pname);
@@ -5503,6 +5750,51 @@ mod tests {
         s.upgrade.nodes[ni].state = UpgradeNodeState::Committed;
         note_ready(&mut s, "r1|bot-1|2.4.4|c|x86_64|musl|1|", Some("peer-a"));
         assert_eq!(node(&s, "bot-1").state, UpgradeNodeState::Committed);
+    }
+
+    #[test]
+    fn rollup_duplicate_ready_preserves_the_attempt() {
+        let mut s = HubState::new();
+        s.rollup.active = true;
+        s.rollup.id = "r1".into();
+        s.rollup.uuid = "bot-1".into();
+        let ready = "r1|bot-1|2.4.4|c|x86_64|musl|1|";
+        let unable = "r1|bot-1|2.4.4|c|x86_64|musl|0|unavailable";
+        assert!(rollup_note_ready(&mut s, ready));
+        assert!(s.rollup.ready_at > 0);
+
+        for (ready_at, staging, committed) in
+            [(100, false, false), (0, true, false), (0, false, true)]
+        {
+            s.rollup.ready_at = ready_at;
+            s.rollup.staging = staging;
+            s.rollup.committed = committed;
+            assert!(rollup_note_ready(&mut s, ready));
+            assert!(rollup_note_ready(&mut s, unable));
+            assert!(s.rollup.active);
+            assert_eq!(s.rollup.ready_at, ready_at);
+        }
+        assert!(s.rollup_tries.is_empty());
+    }
+
+    #[test]
+    fn rollup_ready_timer_skips_staging_and_committed_attempts() {
+        for (staging, committed) in [(true, false), (false, true)] {
+            let mut s = HubState::new();
+            s.rollup.active = true;
+            s.rollup.ready_at = 100;
+            s.rollup.started = 100;
+            s.rollup.stage_last = 100;
+            s.rollup.staging = staging;
+            s.rollup.committed = committed;
+
+            rollup_tick(&mut s, 100 + ROLLUP_STAGE_WAIT);
+
+            assert!(s.rollup.active);
+            assert_eq!(s.rollup.started, 100);
+            assert_eq!(s.rollup.staging, staging);
+            assert_eq!(s.rollup.committed, committed);
+        }
     }
 
     #[test]

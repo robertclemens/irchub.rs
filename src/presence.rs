@@ -50,6 +50,7 @@ pub fn roster_expire(state: &mut HubState, now_ts: i64) {
                 state.who('h', &e.hub_uuid)
             );
             state.roster.swap_remove(i);
+            crate::pool::order_touch(state); // HP-3
             state.tree_dirty = true;
             continue; // the swapped-in entry still needs checking
         }
@@ -102,7 +103,7 @@ fn mesh_hub_get(state: &mut HubState, uuid: &str) -> Option<usize> {
 
 /// True when our link to configured peer `p` is up right now.
 pub fn peer_is_linked(state: &HubState, p: &PeerConfig) -> bool {
-    p.fd > 0
+    p.fd >= 0
         && state
             .clients
             .iter()
@@ -143,6 +144,7 @@ pub fn roster_evict_moved(
                 state.who('h', &e.hub_uuid)
             );
             state.roster.swap_remove(i);
+            crate::pool::order_touch(state); // HP-3
             state.tree_dirty = true;
             continue;
         }
@@ -186,7 +188,15 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
             || e.variant != incoming.variant
             || e.server != incoming.server
             || e.connected_at != incoming.connected_at;
+        // what the server orders read of a row (ord_src, bot_link)
+        let order_moved = e.ip != incoming.ip
+            || e.src != incoming.src
+            || e.irc_link != incoming.irc_link
+            || e.irc_entry != incoming.irc_entry;
         let hub = incoming.hub_uuid.clone();
+        if order_moved {
+            crate::pool::order_touch(state);
+        }
         state.roster[i] = incoming;
         state.roster[i].p2_stamp = p2_next_stamp(state);
         crate::presence2::roster_touched(state, &hub);
@@ -206,6 +216,7 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
     incoming.p2_stamp = p2_next_stamp(state);
     let hub = incoming.hub_uuid.clone();
     state.roster.push(incoming);
+    crate::pool::order_touch(state); // HP-3
     crate::presence2::roster_touched(state, &hub);
     state.tree_dirty = true;
 }
@@ -231,6 +242,7 @@ pub fn p2_drop_hub(state: &mut HubState, hub_uuid: &str) -> usize {
     while i < state.roster.len() {
         if state.roster[i].hub_uuid == hub_uuid {
             state.roster.swap_remove(i);
+            crate::pool::order_touch(state); // HP-3
             n += 1;
             continue;
         }
@@ -266,6 +278,7 @@ pub fn p2_reconcile(state: &mut HubState, rec: &crate::presence2::P2Rec) -> usiz
                 state.who('h', &e.hub_uuid)
             );
             state.roster.swap_remove(i);
+            crate::pool::order_touch(state); // HP-3
             state.tree_dirty = true;
             n += 1;
             continue;
@@ -338,7 +351,36 @@ fn p2_body_add(body: &mut String, field: &str) {
 
 /// Our own items, from live state (C
 /// hub_roster_p2_own).
-pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
+/// P2-3 (C `p2_own_put`): one own item into `out` and/or the digest of
+/// every item.
+fn p2_own_put(
+    out: &mut Option<&mut crate::presence2::P2Items>,
+    dg: &mut Option<&mut u64>,
+    op: u8,
+    id: &str,
+    body: &str,
+) -> Option<bool> {
+    if let Some(d) = dg.as_deref_mut() {
+        let mut h = (*d ^ u64::from(op)).wrapping_mul(1099511628211);
+        for b in id.bytes().chain(std::iter::once(b'|')).chain(body.bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(1099511628211);
+        }
+        *d = (h ^ u64::from(b'\n')).wrapping_mul(1099511628211);
+    }
+    match out {
+        Some(o) => o.set(op, id, body),
+        None => Some(true),
+    }
+}
+
+pub fn p2_own(
+    state: &HubState,
+    mut out: Option<&mut crate::presence2::P2Items>,
+    mut dg: Option<&mut u64>,
+) -> bool {
+    if let Some(d) = dg.as_deref_mut() {
+        *d = 14695981039346656037;
+    }
     let mut body = String::new();
     p2_body_add(&mut body, &state.hub_friendly_name);
     p2_body_add(&mut body, &state.hub_started.to_string());
@@ -352,14 +394,14 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
         .map(|b| format!("{b:02x}"))
         .collect();
     p2_body_add(&mut body, &kh);
-    if out.set(b'h', &state.hub_uuid, &body).is_none() {
+    if p2_own_put(&mut out, &mut dg, b'h', &state.hub_uuid, &body).is_none() {
         return false;
     }
     for (p, peer) in state.peers.iter().enumerate() {
         if peer.uuid.is_empty() {
             continue;
         }
-        let mut body = String::new();
+        body.clear();
         // a host name is cut to the 63 bytes an older hub's field holds
         p2_body_add(
             &mut body,
@@ -381,7 +423,7 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
             },
         );
         p2_body_add(&mut body, &p.to_string());
-        let _ = out.set(b'l', &peer.uuid, &body); // a uuid no id passes: not carried
+        let _ = p2_own_put(&mut out, &mut dg, b'l', &peer.uuid, &body); // a uuid no id passes: not carried
     }
     for ci in state.bot_clients() {
         let c = &state.clients[ci];
@@ -389,7 +431,7 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
             continue;
         }
         let nick = bot_nick_from_config(state, &c.id);
-        let mut body = String::new();
+        body.clear();
         p2_body_add(&mut body, &nick);
         p2_body_add(&mut body, &c.bot_version);
         p2_body_add(&mut body, &c.bot_server);
@@ -400,22 +442,22 @@ pub fn p2_own(state: &HubState, out: &mut crate::presence2::P2Items) -> bool {
         p2_body_add(&mut body, &c.bot_cron);
         p2_body_add(&mut body, &c.bot_link_ord.to_string());
         p2_body_add(&mut body, &c.bot_irc_src); // 2.5.5: maxperhost source
-        if out.set(b'b', &c.id, &body).is_none() {
+        if p2_own_put(&mut out, &mut dg, b'b', &c.id, &body).is_none() {
             continue;
         }
         if !c.bot_irc_link.is_empty() {
-            let mut body = String::new();
+            body.clear();
             p2_body_add(&mut body, crate::pool_rec::POOL_DEFAULT_NET);
             p2_body_add(&mut body, &c.bot_irc_entry);
             p2_body_add(&mut body, &c.bot_irc_link);
             p2_body_add(&mut body, &c.bot_irc_network);
             p2_body_add(&mut body, &c.bot_irc_why); // 2.5.5: off its first, why
-            let _ = out.set(b'i', &c.id, &body);
+            let _ = p2_own_put(&mut out, &mut dg, b'i', &c.id, &body);
         }
         if !c.bot_chan_state.is_empty() {
-            let mut body = String::new();
+            body.clear();
             p2_body_add(&mut body, &c.bot_chan_state);
-            let _ = out.set(b'j', &c.id, &body);
+            let _ = p2_own_put(&mut out, &mut dg, b'j', &c.id, &body);
         }
     }
     true
@@ -1153,7 +1195,11 @@ pub fn build_tree(state: &HubState) -> String {
             .clients
             .iter()
             .any(|c| c.typ == ClientType::Bot && c.authenticated && c.id == b.uuid)
-            || state.roster.iter().any(|r| r.bot_uuid == b.uuid);
+            || state
+                .roster
+                .iter()
+                // HL1-5: B rows hide it too
+                .any(|r| r.bot_uuid == b.uuid && !crate::presence2::hub_gone(state, &r.hub_uuid));
         if live {
             continue;
         }
@@ -1286,7 +1332,7 @@ pub fn bot_ping_payload(state: &HubState, ci: usize) -> String {
     {
         out = format!("t|{:016x}", state.tree_last_fnv);
     }
-    if c.cfg_base.is_some() && !c.cfg_queued && !c.cfg_owed {
+    if c.cfg_base.is_some() && c.cfg_writing.is_none() && !c.cfg_queued && !c.cfg_owed {
         if !out.is_empty() {
             out.push('\n');
         }
@@ -1611,9 +1657,7 @@ mod tests {
         // level deeper, with its bots one deeper still.  A hub reported only
         // through a down link is hung under its reporter, unlinked.
         s.peers[0].fd = 7;
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let sock = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let mut c = crate::state::HubClient::new(sock, 7, "127.0.0.1", MAX_BUFFER);
+        let mut c = crate::state::HubClient::new_detached(7, "127.0.0.1", MAX_BUFFER);
         c.typ = ClientType::Hub;
         c.authenticated = true;
         s.clients.push(c);

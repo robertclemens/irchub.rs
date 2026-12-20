@@ -29,12 +29,12 @@ test-hooks = []
 # Cryptography (RustCrypto + dalek), matched to ircbot.rs so the two trees
 # agree bit for bit on the wire: AES-256-GCM, PBKDF2/HKDF-SHA256, Ed25519
 # signatures and X25519 key agreement.
-aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 hkdf = "0.13"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-sha2 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
@@ -42,9 +42,11 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # the irckey-v2 IRC key, bcrypt_pbkdf + AES-256-CTR for the OpenSSH key.
 # All pure Rust.  src/bin/keygen.rs is byte-identical to ircbot.rs's.
 scrypt = { version = "0.12", default-features = false }
-bcrypt-pbkdf = { version = "0.11", default-features = false, features = ["alloc"] }
-aes = "0.9"
-ctr = "0.10"
+bcrypt-pbkdf = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# not used directly: turns on zeroize for bcrypt-pbkdf's Blowfish state (review RKG-4)
+blowfish = { version = "0.10", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
 
 # Networking: the poll(2) loop lives in nix; socket2 gives the listener and
 # the outbound peer connects with their timeouts.

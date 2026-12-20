@@ -119,6 +119,11 @@ fn known_merge(state: &mut HubState, fp: &str, uuid: &str, ts: i64, gone: bool) 
         return false;
     }
     if let Some(k) = state.known_hubs.iter_mut().find(|k| k.fp == fp) {
+        // NI-1: an exact tie of the same state reconciles the uuid: the greater wins
+        if ts == k.ts && k.gone == gone && !uuid.is_empty() && uuid.as_bytes() > k.uuid.as_bytes() {
+            k.uuid = uuid.to_string();
+            return true;
+        }
         if ts < k.ts || (ts == k.ts && (k.gone || !gone)) {
             return false;
         }
@@ -705,5 +710,30 @@ pub fn tick(state: &mut HubState, t: i64) {
     if state.net_known_changed {
         state.net_known_changed = false;
         crate::client::bot_foreign_recheck(state);
+    }
+}
+
+#[cfg(test)]
+mod nit_tests {
+    use super::*;
+
+    #[test]
+    fn known_merge_tie_greater_uuid_wins() {
+        // NI-1: an exact tie of the same state reconciles the uuid
+        let mut st = HubState::new();
+        let fp = "a".repeat(HL_FP_LEN);
+        let ts = crate::cstr::now() - 10;
+        assert!(known_merge(&mut st, &fp, "aaa", ts, false));
+        assert!(known_merge(&mut st, &fp, "bbb", ts, false));
+        assert_eq!(st.known_hubs[0].uuid, "bbb");
+        assert!(!known_merge(&mut st, &fp, "aaa", ts, false), "lesser loses");
+        assert!(
+            !known_merge(&mut st, &fp, "bbb", ts, false),
+            "same changes nothing"
+        );
+        assert_eq!(st.known_hubs[0].uuid, "bbb");
+        // a different state at the same stamp keeps the old rule
+        assert!(known_merge(&mut st, &fp, "aaa", ts, true));
+        assert!(st.known_hubs[0].gone);
     }
 }

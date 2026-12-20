@@ -11,7 +11,7 @@
 use crate::consts::*;
 use crate::cstr::trunc_string;
 use crate::state::{
-    BotConfig, ChanLearned, ConfigEntry, HubState, global_value_active, lww_accepts,
+    BotConfig, ChanLearned, ConfigEntry, HubState, global_value_active, lww_accepts_val,
 };
 use crate::{config, crypto, mesh};
 use std::collections::HashMap;
@@ -20,9 +20,12 @@ use std::collections::HashMap;
 pub fn init() {}
 
 /// Find the bot, or register it when there is room.
-fn get_or_create_bot<'a>(state: &'a mut HubState, uuid: &str) -> Option<&'a mut BotConfig> {
+fn get_or_create_bot(state: &mut HubState, uuid: &str) -> Option<usize> {
+    if uuid.len() >= 64 {
+        return None;
+    }
     if let Some(i) = state.bots.iter().position(|b| b.uuid == uuid) {
-        return Some(&mut state.bots[i]);
+        return Some(i);
     }
     if state.bots.len() < MAX_BOTS {
         state.bots.push(BotConfig {
@@ -31,7 +34,7 @@ fn get_or_create_bot<'a>(state: &'a mut HubState, uuid: &str) -> Option<&'a mut 
             is_active: true,
             last_sync_time: 0,
         });
-        return state.bots.last_mut();
+        return Some(state.bots.len() - 1);
     }
     None
 }
@@ -253,9 +256,10 @@ fn safe_op(op: &str) -> String {
 /// Build the stored value for a key.  The shape depends on the type:
 ///   `c` → "chan|key|add" or "chan||del"
 ///   `m` → "mask|add" or "mask|del"
-///   `o` → "mask|password|add" (per-bot) / "mask||add" (global)
+///   `o` → "mask||add" (the password slot is always empty)
 ///   everything else → just the value.
-fn combined_value(key: &str, value: &str, extra: &str, op: &str, global: bool) -> String {
+/// Only the global path composes: per-bot keys are singletons stored as is.
+fn combined_value(key: &str, value: &str, extra: &str, op: &str) -> String {
     let out = match key {
         "c" => {
             if !extra.is_empty() {
@@ -265,14 +269,13 @@ fn combined_value(key: &str, value: &str, extra: &str, op: &str, global: bool) -
             }
         }
         "m" => format!("{value}|{op}"),
-        "o" if global => {
+        "o" => {
             // Legacy global oper mask: the password slot is always stored
             // empty.  Oper passwords are retired; one arriving from an old
             // config, an old peer or an old admin client must not be kept,
             // synced or listed.
             format!("{value}||{op}")
         }
-        "o" => format!("{value}|{extra}|{op}"),
         _ => value.to_string(),
     };
     trunc_string(&out, 1024)
@@ -306,15 +309,18 @@ pub fn update_global_entry(
     }
 
     let op = safe_op(op);
-    let combined = combined_value(key, value, extra, &op, true);
+    let combined = combined_value(key, value, extra, &op);
 
     if let Some(i) = found_idx {
         let stored_ts = state.global_entries[i].timestamp;
-        if lww_accepts(
+        if lww_accepts_val(
+            key,
             ts,
             global_value_active(&combined),
+            &combined,
             stored_ts,
             global_value_active(&state.global_entries[i].value),
+            &state.global_entries[i].value,
         ) {
             crate::hlog_debug!(
                 "[STORAGE] Global {key}={value}: incoming_ts={ts} {} stored_ts={stored_ts} -> UPDATED\n",
@@ -351,6 +357,7 @@ pub fn update_global_entry(
         return false;
     }
     if global_room(state, key) {
+        let removed = key == "c" && !global_value_active(&combined);
         crate::hlog_debug!("[STORAGE] Global {key}={value}: NEW entry ts={ts}\n");
         state.global_entries.push(ConfigEntry {
             key: trunc_string(key, 32),
@@ -359,6 +366,9 @@ pub fn update_global_entry(
             last_used: 0,
         });
         global_note_new(state, state.global_entries.len() - 1);
+        if removed {
+            chan_cascade_del(state, value, ts, false);
+        }
         return true;
     }
     crate::hlog_warning!("[STORAGE] Global {key}={value}: REJECTED (max entries reached)\n");
@@ -383,6 +393,10 @@ pub(crate) fn hostmask_literal(h: &str) -> bool {
         .all(|c| c > 0x20 && c < 0x7f && c != b'*' && c != b'?' && c != b'|')
 }
 
+fn per_bot_key(key: &str) -> bool {
+    matches!(key, "d" | "pub" | "n" | "h" | "t" | "seen" | "hl")
+}
+
 /// hub_storage_update_entry(): the single choke point for per-bot state.
 /// A revoked uuid never comes back: no record is created for it but its
 /// tombstone, and one that exists stays deleted.  A bot that becomes deleted
@@ -396,12 +410,23 @@ pub fn update_entry(
     op: &str,
     ts: i64,
 ) -> bool {
-    let per_bot = matches!(key, "d" | "pub" | "n" | "h" | "t" | "seen");
+    let per_bot = per_bot_key(key);
+    if per_bot && uuid.len() >= 64 {
+        return false;
+    }
     if per_bot
         && crate::revoke::is_revoked(state, uuid)
         && key != "d"
+        // HC2-2: while the config loads, a revoked bot's t/n/h/pub/seen lines
+        // (stored before its d) still create the record
+        && !crate::config::LOADING.load(std::sync::atomic::Ordering::Relaxed)
         && !state.bots.iter().any(|b| b.uuid == uuid)
     {
+        return false;
+    }
+    // Only the tombstone: a d|0 must not create or revive a record of a
+    // revoked uuid (a stale peer's old state).
+    if per_bot && key == "d" && value != "1" && crate::revoke::is_revoked(state, uuid) {
         return false;
     }
     // A deleted bot purged here is not re-created from a sync built before
@@ -538,7 +563,7 @@ fn update_entry_inner(
     // Change 3b — zero-trust per-bot ingest bound (the single enforcement
     // point for the delta path, config push, peer sync and config load).
     // Global keys were already intercepted above.  A bot's per-bot state is
-    // exactly {t, n, h, pub, seen, d}; reject any other key so a hostile bot
+    // exactly {t, n, h, pub, seen, d, hl}; reject any other key so a hostile bot
     // or peer cannot create arbitrarily-named entries and unbound the sync
     // payload.  This is what makes BOT_SYNC_FIELDS a hard bound (see
     // `consts`).  Value length is capped per key so a per-bot line can never
@@ -552,7 +577,7 @@ fn update_entry_inner(
         );
         return false;
     }
-    if !matches!(key, "t" | "n" | "h" | "pub" | "seen" | "d" | "hl") {
+    if !per_bot_key(key) {
         crate::hlog_warning!(
             "[STORAGE] REJECTED per-bot key '{key}' for {uuid} (not in whitelist)\n",
             uuid = state.who('b', uuid)
@@ -597,15 +622,9 @@ fn update_entry_inner(
     // Only now, with the key and value known good, may the bot record exist:
     // creating it first let any unknown key (a newer hub's N|/S| sync line
     // read as "uuid|key|...") leave a phantom bot named after the tag.
-    if get_or_create_bot(state, uuid).is_none() {
+    let Some(bi) = get_or_create_bot(state, uuid) else {
         return false;
-    }
-    let bi = state
-        .bots
-        .iter()
-        .position(|b| b.uuid == uuid)
-        .expect("get_or_create_bot just ensured it");
-
+    };
     // Special metadata: the sync timestamp is not stored as an entry.
     if key == "t" {
         if ts > state.bots[bi].last_sync_time {
@@ -615,25 +634,17 @@ fn update_entry_inner(
         return false;
     }
 
-    let op = safe_op(op);
-    let combined = combined_value(key, value, extra, &op, false);
-
-    // Singleton keys hold one entry; list keys match on key AND first field.
+    // Every key that reaches here is a per-bot singleton (the whitelist above
+    // is t, n, h, pub, seen, d, hl; t returned already): one entry per key,
+    // the value stored as is (ST-3).
     //
     // is_active follows the 'd' entry alone.  An 'n' or 's' entry used to set
     // it back to true ("auto-undelete on check-in"): a peer still holding a
     // deleted bot's nick, or a config reload that read 'n' after 'd|1',
     // re-registered the bot.  A deleted bot cannot check in (auth needs
     // is_active), so nothing legitimate depended on it.
-    let is_singleton = matches!(key, "n" | "a" | "p" | "h" | "d" | "pub" | "seen" | "hl");
-
-    let found = state.bots[bi].entries.iter().position(|e| {
-        if is_singleton {
-            e.key == key
-        } else {
-            e.key == key && trunc_string(first_field(&e.value), 256) == value
-        }
-    });
+    let combined = trunc_string(value, 1024);
+    let found = state.bots[bi].entries.iter().position(|e| e.key == key);
 
     if let Some(ei) = found {
         let stored_ts = state.bots[bi].entries[ei].timestamp;
@@ -751,6 +762,16 @@ pub fn generate_bot_payload(state: &HubState, uuid: &str) -> String {
     // the bot keeps to its order (an empty one = unplaced)
     if let Some(ord) = crate::pool::order_line(state, uuid) {
         out.push_str(&format!("R|{ord}|0\n"));
+        // U| (2.5.7 HP-1): why an empty R| is empty -- 1 unplaced, 0 placed
+        // and waiting for a seat.  2.5.6 bots skip the letter.
+        if let Some(unplaced) = crate::pool::order_u(state, uuid) {
+            out.push_str(&format!("U|{}|0\n", u8::from(unplaced)));
+        }
+    }
+    // I| (2.5.7 PL-2): the addresses this hub knows for the bot outside IRC,
+    // for its network proof; only while it is linked here, stamp 0.
+    if let Some(iv) = crate::pool::addr_value(state, uuid) {
+        out.push_str(&format!("I|{iv}|0\n"));
     }
     // K|: what the bots saw on IRC, after the c| lines it hangs off.
     learned_append(state, &mut out);
@@ -877,7 +898,8 @@ fn rec_split(value: &str, want: usize, cap: usize) -> Option<Vec<&str>> {
     (f.len() == want).then_some(f)
 }
 
-/// A channel name the bots can JOIN (# or &, no blank/comma/control), or "*".
+/// A channel name the bots can JOIN (# or &, no blank/comma/':'/control;
+/// ':' since AC-4, RFC 2812), or "*".
 fn rec_chan_ok(s: &str, star_ok: bool) -> bool {
     if star_ok && s == "*" {
         return true;
@@ -887,7 +909,7 @@ fn rec_chan_ok(s: &str, star_ok: bool) -> bool {
         return false;
     }
     b.iter()
-        .all(|&c| c > 0x20 && c != b',' && c != 0x7f && c != b'|')
+        .all(|&c| c > 0x20 && c != b',' && c != 0x7f && c != b'|' && c != b':')
 }
 
 /// Free text: no control characters (UTF-8 bytes pass), <= max.  A ban
@@ -999,8 +1021,8 @@ pub fn record_valid(key: &str, value: &str) -> bool {
             if !rec_chan_ok(f[0], true) || !rec_mask_ok(f[1]) || !rec_num_ok(f[2]) {
                 return false;
             }
-            // flags: "s" or nothing
-            if f[3].bytes().enumerate().any(|(i, c)| c != b's' || i >= 4) {
+            // flags: "s" or nothing -- the only two forms modes.rs writes (ST-4)
+            if !f[3].is_empty() && f[3] != "s" {
                 return false;
             }
             if f[4].len() >= BAN_SETTER_MAX
@@ -1470,11 +1492,19 @@ pub fn learned_put(state: &mut HubState, chan: &str, key: &str, modes: i32, ts: 
     };
     if let Some(i) = learned_index(state, &name) {
         let l = &mut state.chan_learned[i];
-        if ts < l.ts || (ts == l.ts && format!("{key}|{modes}") <= format!("{}|{}", l.key, l.modes))
-        {
+        if ts < l.ts {
             return false;
         }
-        l.key = key.to_string();
+        if ts == l.ts {
+            let incoming_modes = modes.to_string();
+            let current_modes = l.modes.to_string();
+            let incoming = key.bytes().chain(*b"|").chain(incoming_modes.bytes());
+            let current = l.key.bytes().chain(*b"|").chain(current_modes.bytes());
+            if !incoming.cmp(current).is_gt() {
+                return false;
+            }
+        }
+        l.key = zeroize::Zeroizing::new(key.to_string());
         l.modes = modes;
         l.ts = ts;
         return true;
@@ -1484,7 +1514,7 @@ pub fn learned_put(state: &mut HubState, chan: &str, key: &str, modes: i32, ts: 
     }
     state.chan_learned.push(ChanLearned {
         chan: name,
-        key: key.to_string(),
+        key: zeroize::Zeroizing::new(key.to_string()),
         modes,
         ts,
     });
@@ -1510,13 +1540,12 @@ pub fn learned_ingest(state: &mut HubState, body: &str) -> bool {
 /// hub_learned_drop(): forget it (the channel went).
 pub fn learned_drop(state: &mut HubState, chan: &str) {
     if let Some(i) = learned_index(state, chan) {
-        let mut l = state.chan_learned.swap_remove(i);
-        zeroize::Zeroize::zeroize(&mut l.key);
+        state.chan_learned.swap_remove(i);
     }
 }
 
 pub fn learned_format(l: &ChanLearned) -> String {
-    format!("K|{}|{}|{}|{}\n", l.chan, l.key, l.modes, l.ts)
+    format!("K|{}|{}|{}|{}\n", l.chan, l.key.as_str(), l.modes, l.ts)
 }
 
 /// hub_learned_append(): every K| line.
@@ -1887,6 +1916,37 @@ mod tests {
         assert!(!put_record(&mut s, "C", "#chan|+nt||add", 0));
     }
 
+    #[test]
+    fn revoked_hublist_does_not_create_a_bot() {
+        let mut s = st();
+        s.revoked.push(crate::state::Revoked {
+            uuid: "gone".into(),
+            ..Default::default()
+        });
+        assert!(!update_entry(&mut s, "gone", "hl", "", "", "", 101));
+        assert!(s.bots.is_empty());
+    }
+    #[test]
+    fn bot_uuid_limit_is_checked_before_creation() {
+        let mut s = st();
+        assert!(!update_entry(&mut s, &"a".repeat(64), "t", "", "", "", 100));
+        assert!(s.bots.is_empty());
+        assert!(update_entry(&mut s, &"a".repeat(63), "t", "", "", "", 100));
+        assert_eq!(s.bots.len(), 1);
+    }
+    #[test]
+    fn tombstone_before_channel_cascades() {
+        let mut s = st();
+        assert!(put_record(&mut s, "C", "#a|+i||add", 150));
+        assert!(put_record(&mut s, "B", "#a|*!*@bad|0||adm|why|so|add", 250));
+        assert!(update_global_entry(&mut s, "c", "#a", "|0", "del", 200));
+        assert!(s.global_entries.iter().any(|e| e.value == "#a|||del"));
+        assert!(
+            s.global_entries
+                .iter()
+                .any(|e| e.value == "#a|*!*@bad|0||adm|why|so|add")
+        );
+    }
     #[test]
     fn ban_records_and_channel_cascade() {
         let mut s = st();

@@ -12,7 +12,7 @@ use crate::consts::*;
 use crate::cstr::{atoll, now, split_fields, trunc, trunc_string};
 use crate::state::{
     ClientType, ConfigEntry, HubState, Lane, MaskRecord, QueuedMsg, UserRecord,
-    global_value_active, lww_accepts, opt_accepts,
+    global_value_active, lww_accepts, lww_accepts_val, opt_accepts,
 };
 use crate::{access, client, config, crypto, queue, storage};
 
@@ -105,13 +105,27 @@ pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> bool {
     true
 }
 
-/// hub_should_initiate_scheduled_purge(): leader election — the hub with the
-/// lexicographically smallest UUID in the connected mesh leads.
+/// hub_should_initiate_scheduled_purge(): the smallest uuid of the hubs this
+/// hub can reach leads.  HL1-9 (review 2026-12-13): every hub the mesh map
+/// holds (presence v2, dropped once unreachable), not only the direct peers,
+/// so on a chain or ring one hub leads; a linked peer not yet in the map
+/// counts too.
 pub fn should_initiate_scheduled_purge(state: &HubState) -> bool {
-    !state
-        .clients
+    if state
+        .mesh_hubs
         .iter()
-        .any(|c| c.typ == ClientType::Hub && c.authenticated && c.id < state.hub_uuid)
+        .any(|m| !m.uuid.is_empty() && m.uuid < state.hub_uuid)
+    {
+        return false;
+    }
+    !(0..state.clients.len()).any(|ci| {
+        let c = &state.clients[ci];
+        if c.typ != ClientType::Hub || !c.authenticated {
+            return false;
+        }
+        let cu = crate::upgrade::peer_uuid_of(state, ci);
+        !cu.is_empty() && cu < state.hub_uuid
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -120,9 +134,10 @@ pub fn should_initiate_scheduled_purge(state: &HubState) -> bool {
 
 /// hub_broadcast_mesh_state(): the peer-topology snapshot every hub gossips.
 ///
-/// Wire shape: `<connected>:<total>:<bots>:<bot_uuid_list>|<blocks>` where
-/// each block is `ip:port:uuid:name|<peer>,<peer>,...;` — our own block
-/// first, then any block a peer reported that we do not already carry.
+/// Wire shape: `<connected>:<total>:<bots>:<bot_uuid_list>|<self>|<peer>,...;`.
+/// Receivers read the counts and our own block only, so no block a peer
+/// reported is relayed on (review HL1-7: re-relayed blocks of dead hubs
+/// circulated between peers).  Every field goes whole or not at all.
 pub fn broadcast_mesh_state(state: &mut HubState) {
     // The address as host:port text ("[v6]:port" for IPv6, 2.5.5 H4:
     // process_mesh_state reads both).
@@ -145,7 +160,7 @@ pub fn broadcast_mesh_state(state: &mut HubState) {
     }
 
     for p in &state.peers {
-        let is_up = p.fd > 0
+        let is_up = p.fd >= 0
             && state
                 .clients
                 .iter()
@@ -171,40 +186,6 @@ pub fn broadcast_mesh_state(state: &mut HubState) {
         payload.push(';');
     }
 
-    // Aggregate gossip from peers: add any block whose owner we do not
-    // already list.
-    let my_sig = crate::addr::hostport(&state.bind_ip, i64::from(state.port));
-    let gossips: Vec<String> = state
-        .peers
-        .iter()
-        .filter(|p| p.connected && !p.last_gossip.is_empty())
-        .map(|p| p.last_gossip.clone())
-        .collect();
-    for g in gossips {
-        let Some(bar) = g.find('|') else { continue };
-        let work = trunc_string(&g[bar + 1..], MAX_BUFFER);
-        for block in work.split(';') {
-            if block.is_empty() {
-                continue;
-            }
-            let owner = match block.find('|') {
-                Some(i) => &block[..i],
-                None => block,
-            };
-            let owner = trunc_string(owner, 256);
-            if owner.is_empty() || owner == my_sig {
-                continue;
-            }
-            if payload.contains(&format!("{owner}|")) {
-                continue;
-            }
-            if payload.len() + block.len() + 2 < MAX_BUFFER {
-                payload.push_str(block);
-                payload.push(';');
-            }
-        }
-    }
-
     let connected_peers = state.peers.iter().filter(|p| p.connected).count();
     let bot_ids: Vec<String> = state
         .bot_clients()
@@ -212,21 +193,37 @@ pub fn broadcast_mesh_state(state: &mut HubState) {
         .map(|i| state.clients[i].id.clone())
         .collect();
     let active_bots = bot_ids.len();
-    let bot_uuid_list = if bot_ids.is_empty() {
+    // a whole uuid (and its comma) or none: the packet stays under
+    // MAX_BUFFER - 100 with nothing cut.  Room: the frame cap less our
+    // blocks and "<n>:<n>:<n>:|".
+    let list_budget = (MAX_BUFFER - 100)
+        .saturating_sub(payload.len())
+        .saturating_sub(40)
+        .min(MAX_BUFFER - 1);
+    let mut list = String::new();
+    for id in &bot_ids {
+        let need = id.len() + usize::from(!list.is_empty());
+        if list.len() + need <= list_budget {
+            if !list.is_empty() {
+                list.push(',');
+            }
+            list.push_str(id);
+        }
+    }
+    let bot_uuid_list = if list.is_empty() {
         "-".to_string()
     } else {
-        trunc_string(&bot_ids.join(","), MAX_BUFFER)
+        list
     };
 
     let final_packet = format!(
         "{connected_peers}:{}:{active_bots}:{bot_uuid_list}|{payload}",
         state.peers.len()
     );
-    if final_packet.len() >= MAX_BUFFER {
-        return;
+    if final_packet.len() > MAX_BUFFER - 100 {
+        return; // never sent cut
     }
-    let payload_len = final_packet.len().min(MAX_BUFFER - 100);
-    let body = &final_packet.as_bytes()[..payload_len];
+    let body = final_packet.as_bytes();
 
     // Mesh-state gossip is best-effort and goes through the BULK lane.  A
     // single coalesce key per (origin_hub_uuid, "mesh_state") collapses
@@ -259,7 +256,6 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
         return;
     };
     state.peers[pi].last_mesh_report = now();
-    state.peers[pi].last_gossip = trunc_string(payload, MAX_BUFFER);
 
     // Gossip shape: connected:total:bots:bot_list|ip:port:uuid:friendly_name|...
     let Some(bar) = payload.find('|') else { return };
@@ -417,17 +413,19 @@ fn sd_send(state: &mut HubState, ci: usize, text: &[u8]) {
 
 /// Our records of `kinds` (all for `all`) to peer `ci` as one CMD_PEER_SYNC.
 fn sd_push(state: &mut HubState, ci: usize, packet: &str, kinds: &[Vec<u8>], all: bool) {
-    let sel = crate::sync_digest::select(packet.as_bytes(), kinds, all);
+    let sel = zeroize::Zeroizing::new(crate::sync_digest::select(packet.as_bytes(), kinds, all));
     if sel.is_empty() || sel.len() > MAX_SYNC_PAYLOAD - 1 {
         return;
     }
-    let text = String::from_utf8_lossy(&sel).into_owned();
+    let Ok(text) = std::str::from_utf8(&sel) else {
+        return;
+    };
     let lane = if text.len() > 1024 {
         Lane::Bulk
     } else {
         Lane::Delta
     };
-    peer_enqueue_sync(state, ci, CMD_PEER_SYNC, lane, &text, None);
+    peer_enqueue_sync(state, ci, CMD_PEER_SYNC, lane, text, None);
 }
 
 /// One [ACCESS_CONTROL] line when a global entry goes live or is removed, on
@@ -525,7 +523,10 @@ pub fn anti_entropy_round(state: &mut HubState, full: &str) {
             }
             _ => {
                 let op = CMD_PEER_BCAST;
-                peer_enqueue_sync(state, ci, op, lane, full, None);
+                // HL1-10: a peer before 2.5.7 gets the same gx|-free view as its digest
+                let view = sync_view_for(state, ci, full);
+                let body: &str = view.as_ref().map_or(full, |v| v.as_str());
+                peer_enqueue_sync(state, ci, op, lane, body, None);
             }
         }
     }
@@ -568,23 +569,34 @@ fn sd_note_stuck(state: &mut HubState, ci: usize, bad: &[Vec<u8>]) -> bool {
 
 /// CMD_SYNC_DIGEST from a peer: a digest to compare, or a pull to answer.
 /// C `process_sync_digest`.
-pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
+/// Our sync text as peer `ci` compares against it (C `sd_full_for`).
+fn sd_full_for(state: &HubState, ci: usize) -> zeroize::Zeroizing<String> {
     let mut full = zeroize::Zeroizing::new(generate_sync_packet(state));
     if let Some(v) = sync_view_for(state, ci, &full) {
         // 2.5.7: no gx| for a peer before it (the old text wiped first)
         zeroize::Zeroize::zeroize(&mut *full);
         full.push_str(&v);
     }
+    full
+}
+
+pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
     let p = payload.as_bytes();
+    // HL2-9 (review 2026-12-13): a pull is read before our whole sync text is
+    // built, so a malformed one costs nothing but its parse.
     if p.starts_with(b"r|") {
         match crate::sync_digest::parse_pull(p) {
-            Some((kinds, all)) => sd_push(state, ci, &full, &kinds, all),
+            Some((kinds, all)) => {
+                let full = sd_full_for(state, ci);
+                sd_push(state, ci, &full, &kinds, all);
+            }
             None => {
                 crate::hlog_warning!("[MESH] Malformed sync pull from {}\n", state.who_client(ci))
             }
         }
         return;
     }
+    let full = sd_full_for(state, ci);
     crate::stats::sd_rx();
     let bad = crate::sync_digest::parse(p).and_then(|theirs| {
         let mine = crate::sync_digest::parse(&crate::sync_digest::digest(full.as_bytes())?)?;
@@ -671,7 +683,7 @@ pub fn peer_sync_release(state: &mut HubState, ci: usize) {
         return;
     }
     state.clients[ci].sync_held = false;
-    let full = generate_sync_packet(state);
+    let full = zeroize::Zeroizing::new(generate_sync_packet(state));
     let seq = state.next_lamport_seq();
     peer_enqueue_sync(
         state,
@@ -736,8 +748,21 @@ pub fn split_horizon_links(state: &HubState, from_fd: i32) -> Option<Vec<String>
 const SYNC_TRACE_MAX_LINES: usize = 16;
 const SYNC_TRACE_LINE: usize = 120;
 
+/// The payload's line count, or SYNC_TRACE_MAX_LINES + 1 once it is past the
+/// trace limit (HL1-8: a full sync is not walked to its end).
 fn sync_trace_lines(payload: &str) -> usize {
-    payload.matches('\n').count() + usize::from(!payload.is_empty() && !payload.ends_with('\n'))
+    let mut n = 0;
+    let mut rest = payload.as_bytes();
+    while !rest.is_empty() && n <= SYNC_TRACE_MAX_LINES {
+        match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                n += 1;
+                rest = &rest[i + 1..];
+            }
+            None => return n + 1,
+        }
+    }
+    n
 }
 
 /// Append peer ci's name to a ", "-separated list (C: a char[256]).
@@ -1002,11 +1027,14 @@ fn store_global_entry_raw(state: &mut HubState, key: &str, value: &str, ts: i64)
                 norm = format!("{}{}", &g.value[..sl], &value[bar..]);
             }
         }
-        if lww_accepts(
+        if lww_accepts_val(
+            key,
             ts,
             global_value_active(&norm),
+            &norm,
             g.timestamp,
             global_value_active(&g.value),
+            &g.value,
         ) {
             let norm = trunc_string(&norm, 1024);
             let removed = key == "c" && !global_value_active(&norm);
@@ -1113,11 +1141,14 @@ fn sync_user_record(state: &mut HubState, key: char, vstart: &str, cnt: &mut Syn
     let Some(incoming) = config::parse_user_record(vstart, key) else {
         return;
     };
+    if crate::state::ts_ahead(incoming.timestamp) {
+        return;
+    }
     let mut found = state
         .user_records
         .iter()
         .position(|u| u.uuid == incoming.uuid);
-    let mut discard_incoming = false;
+    let mut collision_won = false;
 
     if found.is_none() && incoming.is_active {
         // No UUID match — two LIVE records of one name are the same user
@@ -1146,21 +1177,16 @@ fn sync_user_record(state: &mut HubState, key: char, vstart: &str, cnt: &mut Syn
                 for m in state.mask_records.iter_mut().filter(|m| m.uuid == old_uuid) {
                     m.uuid = incoming.uuid.clone();
                 }
-                // Update the user record's own UUID so the next sync finds it
-                // by UUID lookup and skips the name-collision path.
-                state.user_records[ni].uuid = incoming.uuid.clone();
-                state.config_dirty = true;
                 found = Some(ni);
+                collision_won = true;
             } else {
-                discard_incoming = true;
+                return;
             }
         }
     }
 
     if found.is_none()
-        && !discard_incoming
         && state.user_records.len() < MAX_HUB_USER_RECORDS
-        && !crate::state::ts_ahead(incoming.timestamp)
         && (incoming.is_active || !storage::purge_floor_blocks(state, incoming.timestamp))
     {
         state.user_records.push(UserRecord {
@@ -1171,32 +1197,31 @@ fn sync_user_record(state: &mut HubState, key: char, vstart: &str, cnt: &mut Syn
     }
 
     let Some(ui) = found else { return };
-    if discard_incoming {
-        return;
-    }
-    let cur = &state.user_records[ui];
-    if !lww_accepts(
-        incoming.timestamp,
-        incoming.is_active,
-        cur.timestamp,
-        cur.is_active,
-    ) {
-        // Activity repair, outside LWW: not an update.
-        crate::activity::raise(state, crate::activity::Slot::User(ui), incoming.last_seen);
-        return;
-    }
-    let u = &mut state.user_records[ui];
-    u.name = incoming.name;
-    u.typ = key;
-    u.is_active = incoming.is_active;
-    if incoming.last_seen > u.last_seen {
-        u.last_seen = incoming.last_seen;
-    }
-    u.timestamp = incoming.timestamp;
-    // A keyless push never erases a key the hub already holds.
-    if incoming.has_pubkey {
-        u.pubkey_b64 = incoming.pubkey_b64;
-        u.has_pubkey = true;
+    if collision_won {
+        // The UUID tie-break selects the entire record, including its key.
+        state.user_records[ui] = incoming;
+    } else {
+        let u = &mut state.user_records[ui];
+        if !lww_accepts(
+            incoming.timestamp,
+            incoming.is_active,
+            u.timestamp,
+            u.is_active,
+        ) {
+            // Activity repair, outside LWW: not an update.
+            crate::activity::raise(state, crate::activity::Slot::User(ui), incoming.last_seen);
+            return;
+        }
+        u.name = incoming.name;
+        u.typ = key;
+        u.is_active = incoming.is_active;
+        u.last_seen = u.last_seen.max(incoming.last_seen);
+        u.timestamp = incoming.timestamp;
+        // A keyless push for the same UUID leaves its key intact.
+        if incoming.has_pubkey {
+            u.pubkey_b64 = incoming.pubkey_b64;
+            u.has_pubkey = true;
+        }
     }
     state.config_dirty = true;
     cnt.updates += 1;
@@ -1220,10 +1245,11 @@ fn sync_mask_record(state: &mut HubState, vstart: &str, line: &str, cnt: &mut Sy
     let act = trunc_string(f[2], 8);
     let last_used = atoll(f[3]);
     let ts = atoll(f[4]);
-    let is_active = act.starts_with("add");
+    let is_active = act == "add";
 
-    // Reject masks for unknown user UUIDs.
-    if !state.user_records.iter().any(|u| u.uuid == uuid) {
+    // Reject masks for unknown user UUIDs, and acts that are neither add nor
+    // del (HL2-4).
+    if !state.user_records.iter().any(|u| u.uuid == uuid) || (!is_active && act != "del") {
         return;
     }
     let found = state
@@ -1729,10 +1755,20 @@ pub fn execute_purge(
             .iter()
             .find(|e| e.key == "d" && e.value == "1")
             .map(|e| e.timestamp);
-        let purge_bot = match del_ts {
+        let mut purge_bot = match del_ts {
             Some(ts) => cutoff == 0 || (ts > 0 && ts < cutoff),
             None => false,
         };
+        // ST-1: a record of a revoked uuid that is inactive but holds no d=1
+        // (a zombie a stale peer's lines once made) goes at once, whatever
+        // its d.
+        let del_ts =
+            if del_ts.is_none() && !b.is_active && crate::revoke::is_revoked(state, &b.uuid) {
+                purge_bot = true;
+                Some(0)
+            } else {
+                del_ts
+            };
         if purge_bot {
             purged_count += 1;
             note(
@@ -1759,6 +1795,11 @@ pub fn execute_purge(
     let purge_msg = format!("PURGE|{cutoff}\n");
     client::broadcast_config_to_bots(state, &purge_msg);
     for ci in state.bot_clients() {
+        // a bot held for another network or an unknown hub is sent nothing
+        // of ours, as in send_config_to_bot (review HL2-10)
+        if state.clients[ci].foreign_hold || state.clients[ci].net_mismatch {
+            continue;
+        }
         let Some(m) = QueuedMsg::new(CMD_CONFIG_DATA, Lane::Bulk, purge_msg.as_bytes()) else {
             crate::hlog_error!("[PURGE] OOM queueing PURGE for {}\n", state.who_client(ci));
             continue;
@@ -1779,14 +1820,10 @@ mod tests {
     use super::*;
 
     /// A hub with authenticated peer links s (fd 10), x (fd 11), y (fd 12).
-    fn three_peers() -> (HubState, Vec<std::net::TcpListener>) {
+    fn three_peers() -> HubState {
         let mut s = HubState::new();
-        let mut keep = Vec::new();
         for (fd, uuid) in [(10, "s"), (11, "x"), (12, "y")] {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let sock = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-            keep.push(l);
-            let mut c = crate::state::HubClient::new(sock, fd, "127.0.0.1", MAX_BUFFER);
+            let mut c = crate::state::HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
             c.typ = crate::state::ClientType::Hub;
             c.authenticated = true;
             s.clients.push(c);
@@ -1798,12 +1835,12 @@ mod tests {
                 ..Default::default()
             });
         }
-        (s, keep)
+        s
     }
 
     #[test]
     fn a_peer_of_unknown_version_gets_no_sync_until_its_roster_names_one() {
-        let (mut s, _keep) = three_peers();
+        let mut s = three_peers();
         s.peers[0].remote_version.clear();
         let ci = s.clients.iter().position(|c| c.fd == 10).unwrap();
         // Something for the full sync to carry.
@@ -1844,8 +1881,67 @@ mod tests {
     }
 
     #[test]
+    fn mode_election_follows_config_broadcast() {
+        let config = "C|#room|+ntk||add|3\n";
+        let mut origin = three_peers();
+        broadcast_sync_to_peers(&mut origin, config, -1);
+        assert!(crate::elect::chan_mode_apply(&mut origin, "#room", None));
+        crate::elect::tick(&mut origin, now());
+        for fd in [10, 11, 12] {
+            assert_eq!(queued(&origin, fd), [CMD_PEER_BCAST, CMD_CHAN_ELECT_FWD]);
+        }
+
+        let mut relay = three_peers();
+        relay.mesh_hubs.push(crate::state::MeshHub {
+            uuid: "s".into(),
+            have_links: true,
+            links_at: now(),
+            links: vec![crate::state::MeshLink {
+                uuid: "x".into(),
+                online: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        sync_forward_to_peers(&mut relay, config, 10, true);
+        let t = now();
+        crate::elect::process_elect_fwd(
+            &mut relay,
+            0,
+            &format!("mode-test|s|mode|#room|ADMIN|||{t}"),
+        );
+        assert!(queued(&relay, 10).is_empty(), "never back to the sender");
+        assert!(queued(&relay, 11).is_empty(), "x gets both frames from s");
+        assert_eq!(queued(&relay, 12), [CMD_PEER_BCAST, CMD_CHAN_ELECT_FWD]);
+
+        crate::elect::process_elect_ack(&mut relay, 2, "mode-test|y|y|1|1|0|3");
+        crate::elect::process_elect_do(&mut relay, 0, "mode-test|y|elect");
+        assert_eq!(
+            queued(&relay, 12),
+            [CMD_PEER_BCAST, CMD_CHAN_ELECT_FWD, CMD_CHAN_ELECT_DO]
+        );
+
+        crate::elect::process_elect_fwd(
+            &mut relay,
+            0,
+            &format!("who-test|s|who|#room|ADMIN|||{t}"),
+        );
+        assert_eq!(queued(&relay, 11), [CMD_CHAN_ELECT_FWD]);
+        assert_eq!(
+            queued(&relay, 12),
+            [
+                CMD_CHAN_ELECT_FWD,
+                CMD_PEER_BCAST,
+                CMD_CHAN_ELECT_FWD,
+                CMD_CHAN_ELECT_DO
+            ],
+            "WHO still floods on the urgent lane"
+        );
+    }
+
+    #[test]
     fn a_bcast_forward_skips_the_peers_the_sender_reaches_itself() {
-        let (mut s, _keep) = three_peers();
+        let mut s = three_peers();
         let link = |u: &str, online: bool| crate::state::MeshLink {
             uuid: u.into(),
             name: String::new(),
@@ -2024,6 +2120,66 @@ mod tests {
         assert!(p.contains("opt|h|500\n"));
         assert!(p.contains("b|bot-1|h|n!u@h|100\n"));
         assert!(p.contains("b|bot-1|seen|200\n"));
+    }
+
+    #[test]
+    fn peer_sync_user_collision_converges_in_both_orders() {
+        let (_, winner_key) = crypto::generate_combined_keypair().unwrap();
+        let (_, loser_key) = crypto::generate_combined_keypair().unwrap();
+        let winner_key = crypto::b64_encode(&winner_key);
+        let loser_key = crypto::b64_encode(&loser_key);
+        assert_ne!(winner_key, loser_key);
+        let winner_uuid = "11111111-2222-3333-4444-555555555555";
+        let loser_uuid = "99999999-2222-3333-4444-555555555555";
+        let loser = format!("{loser_uuid}|Rob|{loser_key}|add|10|20|");
+
+        for winner_key in [winner_key.as_str(), ""] {
+            let winner = format!("{winner_uuid}|rob|{winner_key}|add|10|20|");
+            for (first, first_uuid, second) in [
+                (&winner, winner_uuid, &loser),
+                (&loser, loser_uuid, &winner),
+            ] {
+                let mut s = HubState::new();
+                process_peer_sync(
+                    &mut s,
+                    &format!("a|{first}\nm|{first_uuid}|rob!*@host|add|0|20\n"),
+                    -1,
+                    false,
+                );
+                let mut cnt = SyncCounters {
+                    updates: 0,
+                    bot_push_updates: 0,
+                    forward: String::new(),
+                    frame: "PEER_SYNC",
+                    from: String::new(),
+                    trace: false,
+                };
+                s.config_dirty = false;
+                let future = format!("{winner_uuid}|rob||add|99|{}|", i64::MAX);
+                sync_user_record(&mut s, 'a', &future, &mut cnt);
+                assert_eq!(
+                    config::format_user_record(&s.user_records[0]),
+                    format!("a|{first}\n")
+                );
+                assert_eq!(s.mask_records[0].uuid, first_uuid);
+                assert!(!s.config_dirty);
+                assert_eq!((cnt.updates, cnt.bot_push_updates), (0, 0));
+                assert!(cnt.forward.is_empty());
+
+                sync_user_record(&mut s, 'a', second, &mut cnt);
+                let canonical = format!("a|{winner}\n");
+                assert_eq!(s.user_records.len(), 1);
+                assert_eq!(config::format_user_record(&s.user_records[0]), canonical);
+                assert_eq!(s.mask_records[0].uuid, winner_uuid);
+                let adopted = first_uuid == loser_uuid;
+                assert_eq!(s.config_dirty, adopted);
+                assert_eq!(
+                    (cnt.updates, cnt.bot_push_updates),
+                    (u32::from(adopted), u32::from(adopted))
+                );
+                assert_eq!(cnt.forward, if adopted { canonical.as_str() } else { "" });
+            }
+        }
     }
 
     #[test]

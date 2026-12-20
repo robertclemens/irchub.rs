@@ -65,6 +65,46 @@ pub fn lww_accepts(in_ts: i64, in_active: bool, cur_ts: i64, cur_active: bool) -
     in_ts > cur_ts || (in_ts == cur_ts && cur_active && !in_active)
 }
 
+/// hub_c_tie_key(): the tie key of a stored c| value, "<chan>|<key>|<op>".  A
+/// bot re-pushes its c| line at the SAME stamp with the channel modes it has
+/// seen as a third field ("<chan>|<key>|<modes>|<op>"), and the admin/storage
+/// path stores "<chan>|<key>|<op>"; the modes field must not decide a tie, so
+/// it is dropped.  Any other shape ("<chan>||<op>") is kept whole.  Mirrored
+/// in ircbot (lww_accepts_ckey).
+pub fn c_tie_key(v: &str) -> String {
+    if v.bytes().filter(|&b| b == b'|').count() == 3 {
+        let p: Vec<&str> = v.splitn(4, '|').collect();
+        return format!("{}|{}|{}", p[0], p[1], p[3]);
+    }
+    v.to_string()
+}
+
+/// hub_lww_accepts_val(): `lww_accepts` for a c|/m|/o| global whose value is a
+/// string: on an exact tie with the same activity the byte-wise greater value
+/// wins, so two admins writing different values in the same second leave every
+/// hub on the same one.  For key "c" the compare uses `c_tie_key`, so a value
+/// that differs only in the modes field is refused (stored kept).
+pub fn lww_accepts_val(
+    key: &str,
+    in_ts: i64,
+    in_active: bool,
+    in_val: &str,
+    cur_ts: i64,
+    cur_active: bool,
+    cur_val: &str,
+) -> bool {
+    if lww_accepts(in_ts, in_active, cur_ts, cur_active) {
+        return true;
+    }
+    if ts_ahead(in_ts) || in_ts != cur_ts || in_active != cur_active {
+        return false;
+    }
+    if key == "c" {
+        return c_tie_key(in_val).as_bytes() > c_tie_key(cur_val).as_bytes();
+    }
+    in_val.as_bytes() > cur_val.as_bytes()
+}
+
 /// LWW acceptance for the network opt flags (one value, no add/del).  Newer
 /// stamp wins; on a tie the byte-wise greater flag string wins, so every node
 /// picks the same side -- and a set ("h") beats a clear (""), the stricter
@@ -202,7 +242,7 @@ pub struct ConfigEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ChanLearned {
     pub chan: String,
-    pub key: String,
+    pub key: Zeroizing<String>,
     /// K_MODES_MASK bits
     pub modes: i32,
     pub ts: i64,
@@ -413,7 +453,7 @@ pub struct ChanElect {
     /// kind "who", origin only: the CHAN_WHO chunks joined (CHAN_WHO_MAX,
     /// wiped by elect::release); who_seq the next chunk expected, who_bad a
     /// chunk out of order or over the cap (the answer fails).
-    pub who_buf: Vec<u8>,
+    pub who_buf: Zeroizing<Vec<u8>>,
     pub who_seq: i64,
     pub who_done: bool,
     pub who_bad: bool,
@@ -562,7 +602,6 @@ pub struct PeerConfig {
     /// Its code base ("c" / "rs"), from the roster's v| line; empty until a
     /// hub that sends one reports in.
     pub remote_variant: String,
-    pub last_gossip: String,
     /// When the link last went down (volatile, 0 = not since this hub
     /// started): the console's "down since".
     pub link_down_at: i64,
@@ -583,6 +622,8 @@ pub struct PeerConfig {
     /// row, ip_known) and the last failure.  `dial_next` rotates the dial
     /// through the answer's addresses, one per attempt.
     pub resolve_job: u64,
+    /// RS-1: when `resolve_job` began.
+    pub resolve_started: i64,
     pub resolved: Vec<String>,
     pub resolved_at: i64,
     /// resolve::OK.. of the last lookup
@@ -625,7 +666,6 @@ impl Default for PeerConfig {
             remote_started: 0,
             remote_version: String::new(),
             remote_variant: String::new(),
-            last_gossip: String::new(),
             link_down_at: 0,
             ed_pub: [0; ED25519_KEY_LEN],
             x25519_pub: [0; X25519_KEY_LEN],
@@ -634,6 +674,7 @@ impl Default for PeerConfig {
             net_flag: '\0',
             net_bad: false,
             resolve_job: 0,
+            resolve_started: 0,
             resolved: Vec::new(),
             resolved_at: 0,
             resolve_err: 0,
@@ -780,6 +821,8 @@ pub struct PendingRollup {
     /// The run's hub target, "" = hubs were not moved.
     pub hub_target: String,
     pub plan_set: i64,
+    /// HL4-13: last `rollup_owed` check.
+    pub owed_at: i64,
 
     /// The attempt in flight, if any.
     pub active: bool,
@@ -797,6 +840,9 @@ pub struct PendingRollup {
     /// Told to stage, and waiting for it.
     pub staging: bool,
     pub stage_last: i64,
+    /// Committed with nothing staged, the node staged first and says it is
+    /// staged: only the swap is left (review UT-4/UP-6).
+    pub commit_swap: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -990,6 +1036,8 @@ pub struct RecentPurge {
 pub struct SeenForward {
     pub request_id: String,
     pub seen_at: i64,
+    /// HL3-9: FNV-1a of the id as given, compared first.
+    pub id_hash: u64,
 }
 
 /// One peer link a hub reports in its presence l item: a peer it is
@@ -1268,6 +1316,10 @@ pub struct HubClient {
     pub drop_logged: i64,
     /// Drops since, not yet in a warning.
     pub drop_unlogged: i32,
+    /// 2.5.7: its own lane last dropped oldest (OVERFLOW_STALL_TIMEOUT).
+    pub overflow_at: i64,
+    /// 2.5.7: "query before sequencing" logged.
+    pub query_held_logged: bool,
     /// A newer session of this bot replaced it.
     pub superseded: bool,
     /// Peer: it sent a CMD_PRESENCE2 record.
@@ -1298,6 +1350,9 @@ pub struct HubClient {
     pub link_rx_seq: bool,
     pub link_tx_ctr: u64,
     pub link_rx_ctr: u64,
+    /// 2.5.7 (HC-5): when the link authenticated (stamped in link_offer);
+    /// LINK_SEQ_DEADLINE runs from here (0 = n/a).
+    pub auth_at: i64,
     /// D4: when the socket was accepted/created.
     pub connected_at: i64,
     /// Accepted on the listener (subject to the IP lists).
@@ -1335,6 +1390,12 @@ pub struct HubClient {
     /// (or a push below BOT_PROTO_USER_FLAGS): the dispatch then drops the
     /// link.
     pub refused: bool,
+    /// A hard send() error or a full URGENT lane: the maintenance pass drops
+    /// the link (a part-sent frame would break the stream).
+    pub send_dead: bool,
+    /// HM-4: set where `increment_active_connections` ran for this client, so
+    /// a dial (never counted) does not lower the peer address's counter.
+    pub conn_counted: bool,
     /// 2.5.5 network id, bots: `hl_checked` = this link's hl| was looked at
     /// (or the bot sent a push without one); `foreign_hold` = it names a hub
     /// key the network never knew, so nothing is taken from it and no config
@@ -1359,6 +1420,9 @@ pub struct HubClient {
     pub chan_ev_window: i64,
     pub chan_ev_count: i32,
     pub chan_ev_dropped: i32,
+    /// CMD_BOT_FLOOD rate limit (FLOOD_REPORT_MAX per CHAN_EVENT_WINDOW, BF-3).
+    pub flood_ev_window: i64,
+    pub flood_ev_count: i32,
     /// CMD_USER_CHAN_REQUEST rate limit for this connection.
     pub uchan_req_window: i64,
     pub uchan_req_count: i32,
@@ -1374,6 +1438,10 @@ pub struct HubClient {
     pub bot_eph_x25519_priv: Key32,
     pub bot_eph_x25519_pub: [u8; 32],
     pub bot_eph_priv_set: bool,
+    /// 2.5.7 (HC-1): the bot sent uuid || nonce (v2 handshake); its nonce,
+    /// kept only until the session key is derived, then wiped.
+    pub bot_auth_v2: bool,
+    pub bot_nonce: Zeroizing<[u8; BOT_AUTH_NONCE_LEN]>,
 
     // ---- Outbound queue (per-lane FIFOs, drained on POLLOUT) ----
     pub out_lanes: [QueueLane; LANE_COUNT],
@@ -1435,13 +1503,14 @@ pub struct HubClient {
     /// is applied (None = unknown: the next push is full), with its SHA-256
     /// in `cfg_base_hash`, what the keepalive's c| vouches for.  `cfg_next`
     /// is the text the one queued config frame (`cfg_queued`) leaves the bot
-    /// holding: at most one is queued (per-bot coalesce key), it always has
-    /// base S, and a newer push replaces it with delta(S -> newer), never a
-    /// delta on top of it.  When the frame is written, S := cfg_next.  A
+    /// holding. Staging moves it into `cfg_writing`. While it is in flight,
+    /// any newer push is full. Only the final write advances S. A
     /// frame lost on overflow leaves S as it was and sets `cfg_owed`, which
     /// the next flush honours.  Zeroized on replace and drop.
     pub cfg_base: Option<Zeroizing<Vec<u8>>>,
     pub cfg_base_hash: [u8; 32],
+    /// The baseline belonging to the ciphertext currently being written.
+    pub cfg_writing: Option<Zeroizing<Vec<u8>>>,
     pub cfg_next: Option<Zeroizing<Vec<u8>>>,
     pub cfg_queued: bool,
     pub cfg_owed: bool,
@@ -1501,6 +1570,8 @@ impl HubClient {
             write_wait_since: 0,
             drop_logged: 0,
             drop_unlogged: 0,
+            overflow_at: 0,
+            query_held_logged: false,
             superseded: false,
             p2_seen: false,
             p2_d: false,
@@ -1518,6 +1589,7 @@ impl HubClient {
             link_rx_seq: false,
             link_tx_ctr: 0,
             link_rx_ctr: 0,
+            auth_at: 0,
             connected_at: t,
             inbound: false,
             retiring: false,
@@ -1532,6 +1604,8 @@ impl HubClient {
             dial_uuid: String::new(),
             sniff_deadline_ms: 0,
             refused: false,
+            send_dead: false,
+            conn_counted: false,
             hl_checked: false,
             foreign_hold: false,
             hold_logged: false,
@@ -1540,6 +1614,8 @@ impl HubClient {
             chan_ev_window: 0,
             chan_ev_count: 0,
             chan_ev_dropped: 0,
+            flood_ev_window: 0,
+            flood_ev_count: 0,
             uchan_req_window: 0,
             uchan_req_count: 0,
             recv_buf: Vec::with_capacity(size.min(PREAUTH_BUF_SIZE)),
@@ -1550,6 +1626,8 @@ impl HubClient {
             bot_eph_x25519_priv: Zeroizing::new([0u8; 32]),
             bot_eph_x25519_pub: [0; 32],
             bot_eph_priv_set: false,
+            bot_auth_v2: false,
+            bot_nonce: Zeroizing::new([0u8; BOT_AUTH_NONCE_LEN]),
             out_lanes: Default::default(),
             out_total_bytes: 0,
             writing_buf: Zeroizing::new(Vec::new()),
@@ -1576,6 +1654,7 @@ impl HubClient {
             cfg_sent_hash: None,
             cfg_base: None,
             cfg_base_hash: [0; 32],
+            cfg_writing: None,
             cfg_next: None,
             cfg_queued: false,
             cfg_owed: false,
@@ -1632,7 +1711,7 @@ impl HubClient {
     /// the sender's next packet.
     pub fn has_buffered_frame(&self) -> bool {
         let unread = &self.recv_buf[self.recv_off..];
-        if self.fd <= 0 || unread.len() < 4 {
+        if self.fd < 0 || unread.len() < 4 {
             return false;
         }
         let packet_len = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]) as i64;
@@ -1662,6 +1741,7 @@ impl HubClient {
             l.bytes = 0;
         }
         self.out_total_bytes = 0;
+        self.cfg_writing = None;
         self.writing_buf.clear();
         self.writing_offset = 0;
     }
@@ -1670,6 +1750,23 @@ impl HubClient {
 // ---------------------------------------------------------------------------
 // Hub state
 // ---------------------------------------------------------------------------
+
+/// One bot-wide ignore a bot reported (CMD_BOT_FLOOD, 2.5.7 BF-3).
+#[derive(Clone, Debug, Default)]
+pub struct HubFlood {
+    /// The bot's uuid.
+    pub bot: String,
+    /// cmd msg ctcp quiet.
+    pub kind: String,
+    /// Host, user name, or "*".
+    pub source: String,
+    /// The limit it tripped.
+    pub n: i32,
+    pub s: i32,
+    /// Unix seconds; until > now = live.
+    pub since: i64,
+    pub until: i64,
+}
 
 /// The function-local `static time_t` timers of hub_maintenance() and
 /// hub_check_peers(), made explicit.
@@ -1777,6 +1874,7 @@ pub struct HubState {
     pub adrop_next: usize,
     /// "no full admin, nothing to restore" logged once.
     pub floor_warned: bool,
+    pub floor_retry: bool,
 
     pub peers: Vec<PeerConfig>,
 
@@ -1851,6 +1949,15 @@ pub struct HubState {
     pub follow_prepared: i64,
     /// The run whose restart made this process.
     pub upgrade_installed_id: String,
+    /// 2.5.7 (review UP-6): a COMMIT of this hub that found no staged build.
+    /// The stage gets it ready (its beats keep the driver waiting) and
+    /// upgrade::commit_wait_tick commits once it is staged, or answers when it
+    /// fails; the event loop never downloads or tests a build itself.  peer:
+    /// the hub the COMMIT came from, "" = this hub drives the run.
+    pub commit_wait_id: String,
+    pub commit_wait_ver: String,
+    pub commit_wait_var: String,
+    pub commit_wait_peer: String,
     /// That run's RESULT (status, detail), sent on every peer link that comes
     /// up until `upgrade_report_until` (UPGRADE_RESULT_RESEND s after the
     /// restart: the first link alone may be gone or still settling); the
@@ -1881,6 +1988,10 @@ pub struct HubState {
     pub ip_deny: Vec<IpAcl>,
     /// 2.5.7: the mesh-wide deny list (gacl.rs), live + tombstones.
     pub gacl: Vec<HubGacl>,
+    /// 2.5.7 (BF-3): every bot's bot-wide ignores, from CMD_BOT_FLOOD (ours
+    /// and relayed); volatile, entries past `until` are dropped.  At most
+    /// MAX_FLOOD_ENTS.
+    pub floods: Vec<HubFlood>,
     pub ip_acl_changed: bool,
     /// 2.5.6: an entry's hits changed since the config was last written; the
     /// graceful shutdown writes it then (never on the hit path).
@@ -1947,6 +2058,9 @@ pub struct HubState {
     /// CONFIG_WRITE_DEBOUNCE_S seconds.  This prevents N PBKDF2 calls
     /// when N peer syncs arrive in a burst.
     pub config_dirty: bool,
+    /// Successful config writes: a change made and saved between two looks
+    /// still shows as a new count (HP-3, the server-order tick).
+    pub config_writes: u64,
     /// A full config push to every local bot is owed
     /// (`client::flush_bot_config`, at most once per BOT_CONFIG_PUSH_COALESCE).
     pub bot_config_pending: bool,
@@ -2006,16 +2120,24 @@ impl Default for HubState {
 /// Names come from the store and from peers: no control byte reaches a log
 /// line through one (hub_logic.c who_clean).
 fn who_clean(s: String) -> String {
-    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        s.chars()
-            .map(|q| {
-                if (q as u32) < 0x20 || q as u32 == 0x7f {
-                    '_'
-                } else {
-                    q
-                }
-            })
-            .collect()
+    // Also the UTF-8 C1 controls U+0080-U+009F (C2 80..C2 9F, e.g. CSI C2 9B):
+    // some terminals read them as escapes; the C hub maps both bytes to '_',
+    // so each becomes two underscores here.
+    if s.chars()
+        .any(|q| (q as u32) < 0x20 || (0x7f..=0x9f).contains(&(q as u32)))
+    {
+        let mut o = String::with_capacity(s.len());
+        for q in s.chars() {
+            let c = q as u32;
+            if c < 0x20 || c == 0x7f {
+                o.push('_');
+            } else if (0x80..=0x9f).contains(&c) {
+                o.push_str("__");
+            } else {
+                o.push(q);
+            }
+        }
+        o
     } else {
         s
     }
@@ -2071,6 +2193,7 @@ impl HubState {
             adrop: vec![(String::new(), 0); crate::consts::ADMIN_DROP_LOG],
             adrop_next: 0,
             floor_warned: false,
+            floor_retry: false,
             peers: Vec::new(),
             revoked: Vec::new(),
             pending_chan_requests: vec![PendingChanRequest::default(); MAX_PENDING_CHAN_REQUESTS],
@@ -2094,6 +2217,10 @@ impl HubState {
             follow_self_ready: false,
             follow_prepared: 0,
             upgrade_installed_id: String::new(),
+            commit_wait_id: String::new(),
+            commit_wait_ver: String::new(),
+            commit_wait_var: String::new(),
+            commit_wait_peer: String::new(),
             upgrade_report_status: String::new(),
             upgrade_report_detail: String::new(),
             upgrade_report_until: 0,
@@ -2108,6 +2235,7 @@ impl HubState {
             ip_allow: Vec::new(),
             ip_deny: Vec::new(),
             gacl: Vec::new(),
+            floods: Vec::new(),
             ip_acl_changed: false,
             acl_hits_dirty: false,
             conn_cfg: crate::connlimits::ConnCfg::default(),
@@ -2150,6 +2278,7 @@ impl HubState {
             opt_flags: String::new(),
             opt_flags_ts: 0,
             config_dirty: false,
+            config_writes: 0,
             bot_config_pending: false,
             bans_swept_at: 0,
             last_bot_config_push: 0,
@@ -2177,6 +2306,14 @@ impl HubState {
     /// hub_set_config_pass().
     pub fn set_config_pass(&mut self, pass: &str) {
         self.config_pass.set_str(pass);
+        if let Some(e) = self.config_pass.lock_error() {
+            // HC2-6: once, so a swappable password is known
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::hlog_warning!("[HUB] mlock of the config password failed: {e}\n");
+            }
+        }
         self.config_key_forget(); // derived from the old password
     }
 
@@ -2437,6 +2574,107 @@ impl HubState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_tie_ignores_the_modes_field() {
+        let t = 1_000_000;
+        // a bot's re-push at the same stamp with learned modes: refused
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|k|128|add",
+            t,
+            true,
+            "#a|k|0|add"
+        ));
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|k|0|add",
+            t,
+            true,
+            "#a|k|128|add"
+        ));
+        // 3-field (admin/storage) against 4-field (bot push), same key
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|k|128|add",
+            t,
+            true,
+            "#a|k|add"
+        ));
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|k|add",
+            t,
+            true,
+            "#a|k|128|add"
+        ));
+        // a different key still ties by the greater "<chan>|<key>|<op>"
+        assert!(lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|z|0|add",
+            t,
+            true,
+            "#a|k|128|add"
+        ));
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a|k|128|add",
+            t,
+            true,
+            "#a|z|0|add"
+        ));
+        // empty key
+        assert!(!lww_accepts_val(
+            "c",
+            t,
+            true,
+            "#a||128|add",
+            t,
+            true,
+            "#a||add"
+        ));
+        assert_eq!(c_tie_key("#a|k|128|add"), "#a|k|add");
+        assert_eq!(c_tie_key("#a||add"), "#a||add");
+        // other keys still compare the whole value; newer stamp and del-over-add unchanged
+        assert!(lww_accepts_val("m", t, true, "x|add", t, true, "w|add"));
+        assert!(lww_accepts_val(
+            "c",
+            t + 1,
+            true,
+            "#a|k|0|add",
+            t,
+            true,
+            "#a|k|128|add"
+        ));
+        assert!(lww_accepts_val(
+            "c",
+            t,
+            false,
+            "#a|k|0|del",
+            t,
+            true,
+            "#a|k|128|add"
+        ));
+    }
+
+    #[test]
+    fn who_clean_maps_c1_controls() {
+        assert_eq!(who_clean("a\u{9b}b".to_string()), "a__b");
+        assert_eq!(who_clean("a\x01b\u{7f}".to_string()), "a_b_");
+        assert_eq!(who_clean("caf\u{e9}".to_string()), "caf\u{e9}");
+    }
 
     #[test]
     fn recv_offset_and_compaction() {

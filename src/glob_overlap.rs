@@ -66,17 +66,23 @@ pub fn glob_overlap(a: &str, b: &str) -> bool {
 /// "a!b@149.76.x!y@aol.com"), which no real hostmask can be.  A pattern not
 /// of that shape falls back to [`glob_overlap`] of the whole string.
 /// Host parts are typed first: one with a ':' (IPv6), or of only digits, '.',
-/// '*' and '?' with at least one digit (IPv4), is an address; one with any
-/// other symbol (a letter, '-', '/') is a name; an address pattern never
-/// overlaps a name pattern ("*aol.com" vs "149.76.*.*"), since no admin
-/// writes a name host as bare digits.  Wildcards-only ("*") overlap both.
+/// '*' and '?' that starts with a digit and holds a '.' (IPv4 shape), is an
+/// address; one with any other symbol (a letter, '-', '/') is a name; an
+/// address pattern never overlaps a name pattern ("*aol.com" vs
+/// "149.76.*.*"), since no admin writes a name host as bare digits.
+/// Everything else ("*", "*1*", "*.5*", "2?") overlaps both.
 pub fn hostmask_overlap(a: &str, b: &str) -> bool {
     fn split(m: &str) -> Option<(&str, &str, &str)> {
         let (nick, rest) = m.split_once('!')?;
         let (user, host) = rest.split_once('@')?;
         Some((nick, user, host))
     }
-    /// 'i' address, 'n' name, 'a' wildcards only (either).
+    /// 'i' address, 'n' name, 'a' unknown (either).  Digits and wildcards
+    /// alone make an address only in dotted shape -- a digit first and a dot
+    /// somewhere ("149.76.*.*") and no label mixes a wildcard with digits
+    /// ("1*.*", "12*" match "123-45-67-89.dyn.isp.net", so they stay 'a');
+    /// "*1*", "*.5*" or "2?" also match names ("host1.example.com"), so they
+    /// stay 'a' and overlap both.
     fn host_kind(h: &str) -> u8 {
         if h.contains(':') {
             return b'i';
@@ -86,7 +92,13 @@ pub fn hostmask_overlap(a: &str, b: &str) -> bool {
             .any(|c| !c.is_ascii_digit() && !b".*?".contains(&c));
         if other {
             b'n'
-        } else if h.bytes().any(|c| c.is_ascii_digit()) {
+        } else if h.bytes().any(|c| c.is_ascii_digit())
+            && !h.split('.').any(|l| {
+                l.bytes().any(|c| c.is_ascii_digit()) && l.bytes().any(|c| c == b'*' || c == b'?')
+            })
+            && h.contains('.')
+            && h.as_bytes()[0].is_ascii_digit()
+        {
             b'i'
         } else {
             b'a'
@@ -135,8 +147,16 @@ mod tests {
         assert!(!hm("aol*!*aol@*aol.com", "*!*@149.76.*.*"));
         assert!(hm("*!*@*aol.com", "*!*@149.76.*.aol.com"));
         assert!(hm("*!*@149.*", "*!*@149.76.1.2"));
+        assert!(hm("*!*@1*.*", "bot!b@123-45-67-89.dyn.isp.net"));
+        assert!(!hm("*!*@149.76.*.*", "bot!b@123-45-67-89.dyn.isp.net"));
+        assert!(hm("*!*@123.45.*.*", "bot!b@123.45.67.89"));
         assert!(hm("*!*@*", "*!*@2001:db8::*"));
         assert!(!hm("*!*@*.example", "*!*@2001:db8::*"));
         assert!(!hm("*!*@user/*", "*!*@1.2.*"));
+        // GO-1: digits and wildcards without a dotted shape stay unknown
+        assert!(hm("*!*@*1*", "*!*@host1.example.com"));
+        assert!(hm("*!*@*.5*", "*!*@h.5x.example"));
+        assert!(hm("*!*@2?", "*!*@2x"));
+        assert!(!hm("*!*@149.76.*.*", "*!*@host1.example.com"));
     }
 }

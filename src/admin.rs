@@ -43,6 +43,162 @@ pub(crate) fn admin_err(
 
 /// The admin connection again after something that may have swap-removed
 /// the client list (a disconnect).
+/// CMD_ADMIN_FLOOD (2.5.7, BF-3): "list|[bot]" and "clear|<bot>|<source|all>".
+fn admin_flood(state: &mut HubState, ci: usize, payload: &str) -> bool {
+    const USAGE: &str = "say list [bot] or clear <bot> <source|all>";
+    let Some(verb) = wire_field(payload, 0, 8) else {
+        return admin_err(state, ci, "flood.usage", USAGE, Some("flood list [bot]"));
+    };
+    let clear = verb == "clear";
+    let nf = payload.split('|').count();
+    if (!clear && verb != "list") || (!clear && nf > 2) || (clear && nf != 3) {
+        return admin_err(state, ci, "flood.usage", USAGE, Some("flood list [bot]"));
+    }
+    let who = if nf >= 2 {
+        match wire_field(payload, 1, 64) {
+            Some(w) => w,
+            None => {
+                return admin_err(
+                    state,
+                    ci,
+                    "flood.usage",
+                    "that bot name is too long",
+                    Some("bot list"),
+                );
+            }
+        }
+    } else {
+        String::new()
+    };
+    let mut hit: Option<usize> = None;
+    if !who.is_empty() {
+        hit = bot_by_uuid(state, &who).filter(|&i| state.bots[i].is_active);
+        let mut matches = usize::from(hit.is_some());
+        if hit.is_none() {
+            for (i, b) in state.bots.iter().enumerate() {
+                if b.is_active
+                    && b.entry("n")
+                        .is_some_and(|n| n.value.eq_ignore_ascii_case(&who))
+                {
+                    if hit.is_none() {
+                        hit = Some(i);
+                    }
+                    matches += 1;
+                }
+            }
+        }
+        if hit.is_none() {
+            return admin_err(
+                state,
+                ci,
+                "bot.not_found",
+                "no registered bot has that nick or uuid",
+                Some("bot list"),
+            );
+        }
+        if matches > 1 {
+            return admin_err(
+                state,
+                ci,
+                "bot.ambiguous",
+                "more than one bot has that nick",
+                Some(if clear {
+                    "flood clear <uuid> <source|all>"
+                } else {
+                    "flood list <uuid>"
+                }),
+            );
+        }
+    }
+    let hit_uuid = hit.map(|i| state.bots[i].uuid.clone());
+    if !clear {
+        client::flood_sweep(state, crate::cstr::now());
+        let mut r = Reply::new();
+        r.ok("flood.list");
+        if let Some(u) = &hit_uuid {
+            r.kv("bot", u);
+        }
+        let rows: Vec<_> = state
+            .floods
+            .iter()
+            .filter(|f| hit_uuid.as_ref().is_none_or(|u| &f.bot == u))
+            .cloned()
+            .collect();
+        for f in rows {
+            let nick = presence::bot_nick_from_config(state, &f.bot);
+            r.rec("flood");
+            r.kv("uuid", &f.bot);
+            opt(&mut r, "nick", &nick);
+            r.kv("kind", &f.kind);
+            r.kv("source", &f.source);
+            r.kvi("n", i64::from(f.n));
+            r.kvi("s", i64::from(f.s));
+            r.kvi("since", f.since);
+            r.kvi("until", f.until);
+        }
+        return send_reply(state, ci, &mut r);
+    }
+    let Some(uuid) = hit_uuid else {
+        return admin_err(
+            state,
+            ci,
+            "flood.usage",
+            "say which bot",
+            Some("flood clear <bot> <source|all>"),
+        );
+    };
+    let src = wire_field(payload, 2, FLOOD_SRC_MAX + 1).unwrap_or_default();
+    if src.is_empty() || (!src.eq_ignore_ascii_case("all") && !client::flood_src_ok(&src)) {
+        return admin_err(
+            state,
+            ci,
+            "flood.usage",
+            "say a host, a user name or all",
+            Some("flood clear <bot> <source|all>"),
+        );
+    }
+    let what = if src.eq_ignore_ascii_case("all") {
+        "*".to_string()
+    } else {
+        src
+    };
+    let nick = presence::bot_nick_from_config(state, &uuid);
+    let admin_fd = state.clients[ci].fd;
+    let by = state.who_client(ci);
+    let here = match client::flood_clear_local(state, &uuid, &what) {
+        Ok(here) => here,
+        Err(e) => return admin_err(state, ci, "flood.busy", e, None),
+    };
+    let mut told = 0;
+    if !here {
+        let id = opflow::generate_request_id();
+        opflow::forward_seen_check_and_add(state, &id);
+        let fwd = format!("{id}|{}|{uuid}|{what}", crate::cstr::now());
+        told = client::flood_relay(state, None, CMD_FLOOD_CLEAR, &fwd);
+    }
+    let shown = if what == "*" { "all" } else { what.as_str() };
+    crate::hlog_info!(
+        "[ADMIN] {by}: flood clear {shown} for {} ({})\n",
+        state.who('b', &uuid),
+        if here {
+            "linked here"
+        } else {
+            "asked the other hubs"
+        }
+    );
+    let Some(ci) = refind(state, admin_fd) else {
+        return false;
+    };
+    let mut r = Reply::new();
+    r.ok("flood.clear");
+    r.kv("uuid", &uuid);
+    opt(&mut r, "nick", &nick);
+    r.kv("source", shown);
+    r.kvb("here", here);
+    r.kvi("hubs", told);
+    send_reply(state, ci, &mut r)
+}
+
 fn refind(state: &HubState, fd: i32) -> Option<usize> {
     state.client_by_fd(fd)
 }
@@ -434,7 +590,17 @@ fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
     // On another hub: ask it over the mesh, answer when it answers.
     let me = admin_of_client(state, ci);
     let slot = state.bot_move_wait.iter().position(|w| !w.active);
-    let (Some(me), Some(slot)) = (me, slot) else {
+    // HL2-7: say why -- a console whose admin record is gone is not "busy"
+    let Some(me) = me else {
+        return admin_err(
+            state,
+            ci,
+            "bot.not_admin",
+            "this console's admin record is gone",
+            Some("log in again as a current admin"),
+        );
+    };
+    let Some(slot) = slot else {
         return admin_err(
             state,
             ci,
@@ -725,6 +891,8 @@ pub fn addr_wait_answer(state: &mut HubState, res: &crate::resolve::Resolved) ->
             "[PEER] {}: {}: {}\n",
             if state.addr_wait[slot].cmd == CMD_ADMIN_SET_PEER_ADDR {
                 "hub set address"
+            } else if state.addr_wait[slot].cmd == CMD_ADMIN_NETWORK {
+                "network join"
             } else {
                 "hub add"
             },
@@ -1000,7 +1168,7 @@ fn peer_find(state: &HubState, sel: &str) -> Option<usize> {
 }
 
 fn peer_client(state: &HubState, p: &PeerConfig) -> Option<usize> {
-    if p.fd <= 0 {
+    if p.fd < 0 {
         return None;
     }
     state
@@ -1090,8 +1258,9 @@ fn reply_peer(state: &HubState, r: &mut Reply, i: usize, detail: bool) {
             } else {
                 &e.nick
             };
-            // list[1024]: what snprintf keeps, and nothing after a cut
-            if detail && lo + e.nick.len() + 2 < 1024 {
+            // list[1024]: what snprintf keeps, and nothing after a cut; HL2-8:
+            // measure the string that is written (the uuid when unnamed)
+            if detail && lo + nm.len() + 2 < 1024 {
                 let add = format!("{}{nm}", if lo > 0 { "," } else { "" });
                 lo += add.len();
                 list.push_str(&trunc_string(&add, 1024 - list.len()));
@@ -1603,17 +1772,20 @@ fn admin_nick_chan(payload: &str) -> Option<(String, String)> {
     Some((nick, chan))
 }
 
-fn chan_name_valid(s: &str) -> bool {
+pub(crate) fn chan_name_valid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 2 || b.len() >= MAX_CHAN || (b[0] != b'#' && b[0] != b'&') {
         return false;
     }
-    b.iter().all(|&c| c > 0x20 && c != b',' && c != 0x7f)
+    // ':' refused since AC-4 (RFC 2812), as C chan_name_valid
+    b.iter()
+        .all(|&c| c > 0x20 && c != b',' && c != 0x7f && c != b':')
 }
 
 /// Write a channel's key (add, re-add or channel set key): the same stored
-/// line and sync both ways.
-fn chan_store(state: &mut HubState, chan: &str, key: &str) {
+/// line and sync both ways.  False = the table refused it (full): nothing
+/// stored and nothing sent (HL2-2).
+fn chan_store(state: &mut HubState, chan: &str, key: &str) -> bool {
     // Past the stored stamp: a remove in this same second would tie, and the
     // newest command must be the one that sticks.
     let t = lww_next_ts(storage::global_ts(state, "c", chan));
@@ -1622,11 +1794,14 @@ fn chan_store(state: &mut HubState, chan: &str, key: &str) {
     // re-add to change the key would otherwise wipe the recorded +i/+k.
     let modes = mesh::global_channel_modes(state, chan);
     let extra = format!("{key}|{modes}");
-    storage::update_global_entry(state, "c", chan, &extra, "add", t);
+    if !storage::update_global_entry(state, "c", chan, &extra, "add", t) {
+        return false;
+    }
     state.config_dirty = true;
     let sync_msg = format!("c|{chan}|{key}|{modes}|add|{t}\n");
     client::broadcast_config_to_bots(state, &sync_msg);
     mesh::broadcast_sync_to_peers(state, &sync_msg, -1);
+    true
 }
 
 /// The active key of a channel ("" = none); None when it is not managed.
@@ -1644,7 +1819,7 @@ fn chan_active_key(state: &HubState, chan: &str) -> Option<String> {
 fn chan_effective_key(state: &HubState, chan: &str) -> Option<String> {
     let key = chan_active_key(state, chan)?;
     Some(match storage::learned_find(state, chan) {
-        Some(l) if l.ts > storage::global_ts(state, "c", chan) => l.key.clone(),
+        Some(l) if l.ts > storage::global_ts(state, "c", chan) => l.key.to_string(),
         _ => key,
     })
 }
@@ -2044,6 +2219,18 @@ fn gacl_change(
                 &msg,
                 Some("acl del deny <ip[/n]> global to make room"),
             );
+        }
+        if cur.is_none() && !gacl::has_room(state) {
+            // GA-3: deleted entries hold the rest of the table until they are
+            // past the purge age; none is dropped younger
+            let live = gacl::live_count(state);
+            let msg = format!(
+                "the global deny list table is full ({} live, {} deleted entries younger than \
+                 the purge age)",
+                live,
+                state.gacl.len() - live
+            );
+            return admin_err(state, ci, "acl.full", &msg, Some("hub purge now"));
         }
         // never your own address, in either scope (loopback is never matched)
         let my_ip = state.clients[ci].ip.clone();
@@ -2592,7 +2779,26 @@ fn regen_keys(state: &mut HubState, ci: usize) -> bool {
     let fname = jiff::ZonedDateTime::now()
         .strftime("%Y%m%d%H%M_pub.b64")
         .to_string();
-    let written = std::fs::write(&fname, &pub_b64).is_ok();
+    // HL3-3: a stale file or planted symlink of that name is unlinked (the
+    // link itself, never its target), then a fresh 0600 file is created with
+    // O_EXCL | O_NOFOLLOW; the write and the close are both checked.
+    let written = {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&fname);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&fname)
+            .and_then(|mut f| {
+                let written = f.write_all(pub_b64.as_bytes()).and_then(|()| f.sync_all());
+                let closed = nix::unistd::close(f).map_err(std::io::Error::from);
+                written.and(closed)
+            })
+            .is_ok()
+    };
     let mut r = Reply::new();
     r.ok("hub.rekeyed");
     r.kv("name", hub_display_name(state));
@@ -2746,6 +2952,21 @@ fn list_full(state: &mut HubState, ci: usize, payload: &str) -> bool {
     send_reply(state, ci, &mut r)
 }
 
+/// HL3-6: an IRC nick (RFC 2812 characters, '|' left out: it is the wire
+/// separator), 1..MAX_NICK-1 bytes, not starting with a digit or '-'.
+fn bot_nick_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() >= MAX_NICK {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, &c)| {
+        let alpha = c.is_ascii_alphabetic();
+        let special = matches!(c, b'[' | b']' | b'\\' | b'`' | b'_' | b'^' | b'{' | b'}');
+        let dd = c.is_ascii_digit() || c == b'-';
+        alpha || special || (i > 0 && dd)
+    })
+}
+
 fn create_bot(state: &mut HubState, ci: usize, payload: &str) -> bool {
     // v3: bot-provided identity.  Payload: "NICK|UUID|PUBKEY_B64".  The hub no
     // longer generates the bot keypair — the bot did, locally during
@@ -2765,6 +2986,15 @@ fn create_bot(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let nick = f[0].to_string();
     let uuid_in = f[1].to_string();
     let pubkey_in = key.unwrap_or_default();
+    if !bot_nick_valid(&nick) {
+        return admin_err(
+            state,
+            ci,
+            "bot.bad_nick",
+            "a nick is 1 to 31 letters, digits or []\\`_^{}-, and does not start with a digit or -",
+            Some("bot add <nick> <uuid> <key>"),
+        );
+    }
     if !crate::cstr::is_uuid(&uuid_in) {
         return admin_err(
             state,
@@ -4014,7 +4244,7 @@ fn add_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
         );
     }
     let chan = wire_field(payload, 0, 128).unwrap_or_default();
-    let key = wire_tail(payload, 1, 64).unwrap_or_default();
+    let key = zeroize::Zeroizing::new(wire_tail(payload, 1, 64).unwrap_or_default());
     if !chan_name_valid(&chan) {
         return admin_err(
             state,
@@ -4024,7 +4254,24 @@ fn add_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
             Some("channel add #name [key]"),
         );
     }
-    if key.bytes().any(|c| c <= 0x20 || c == b',') {
+    // HL3-4: refuse a key wire_tail would have cut, and the characters the
+    // stored c| line cannot carry.
+    if let Some(bar) = payload.find('|') {
+        let tail = &payload[bar + 1..];
+        if tail.find(['\r', '\n']).unwrap_or(tail.len()) >= 64 {
+            return admin_err(
+                state,
+                ci,
+                "channel.bad_key",
+                "a channel key is at most 63 characters",
+                None,
+            );
+        }
+    }
+    if key
+        .bytes()
+        .any(|c| c <= 0x20 || c == b',' || c == b'|' || c == b'%' || c == 0x7f)
+    {
         return admin_err(
             state,
             ci,
@@ -4035,8 +4282,16 @@ fn add_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
     let old = chan_active_key(state, &chan);
     let existed = old.is_some();
-    let old_key = old.unwrap_or_default();
-    chan_store(state, &chan, &key);
+    let old_key = zeroize::Zeroizing::new(old.unwrap_or_default());
+    if !chan_store(state, &chan, &key) {
+        return admin_err(
+            state,
+            ci,
+            "channel.full",
+            "the channel table is full, so the channel was not added",
+            Some("channel del / purge"),
+        );
+    }
     let mut r = Reply::new();
     r.ok("channel.added");
     r.kv("name", &chan);
@@ -4061,6 +4316,16 @@ fn del_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
             "channel.usage",
             "say which channel",
             Some("channel del <#chan>"),
+        );
+    }
+    // HL3-5: no junk tombstone
+    if !chan_name_valid(payload) {
+        return admin_err(
+            state,
+            ci,
+            "channel.bad_name",
+            "a channel name starts with # or & and has no spaces, commas or control characters",
+            Some("channel del #name"),
         );
     }
     let existed = chan_active_key(state, payload).is_some();
@@ -4414,15 +4679,25 @@ fn admin_chan_mode(state: &mut HubState, ci: usize, payload: &str) -> bool {
         .map(|c| c.settings)
         .unwrap_or_default();
     let st = modes::chanset_put(state, &cname, &m.stored, &settings);
+    let mut key_full = false;
     if st == ModesStatus::Ok && m.key_op != 0 {
         let cur = zeroize::Zeroizing::new(chan_effective_key(state, &cname).unwrap_or_default());
         let want: &str = if m.key_op > 0 { &m.key } else { "" };
-        if *cur != want {
-            chan_store(state, &cname, want);
+        if *cur != want && !chan_store(state, &cname, want) {
+            key_full = true;
         }
     }
     if st != ModesStatus::Ok {
         return mf_status_err(state, ci, st, Some(&cname));
+    }
+    if key_full {
+        return admin_err(
+            state,
+            ci,
+            "channel.full",
+            "the channel table is full, so the key was not stored",
+            Some("channel del / purge"),
+        );
     }
     // Apply once: the answer (channel.mode with who did it, or channel.nobody)
     // comes when the election ends.
@@ -4444,6 +4719,9 @@ fn admin_chan_mode(state: &mut HubState, ci: usize, payload: &str) -> bool {
 fn mf_eff(state: &HubState, work: &str, net_target: bool, name: &str) -> (char, String) {
     if let Some(v) = modes::settings_get(work, name) {
         return (if net_target { 'n' } else { 'c' }, v);
+    }
+    if net_target {
+        return modes::setting_builtin(name);
     }
     modes::setting_effective(state, None, name)
 }
@@ -4799,6 +5077,16 @@ fn admin_cron_set(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 );
             }
         }
+    }
+    // RV-4: a deleted bot keeps no setting, so there is nothing to set
+    if !is_hub && crate::revoke::find(state, &uuid).is_some() {
+        return admin_err(
+            state,
+            ci,
+            "cron.unknown_node",
+            "that bot was deleted",
+            Some(word),
+        );
     }
     let Some(line) = crate::revoke::cron_set_one(state, kind, &uuid, on) else {
         return admin_err(
@@ -6183,6 +6471,12 @@ fn mf_payload_mutates(cmd: u8, payload: &str) -> bool {
         }
         CMD_ADMIN_NET_SET => !payload.is_empty(),
         CMD_ADMIN_NETWORK => payload.starts_with("join|"),
+        // HL4-1: only the global form ("<pattern>|<scope>|global|...") is
+        // replicated; local acl entries are host-local.
+        CMD_ADMIN_ADD_DENYLIST | CMD_ADMIN_DEL_DENYLIST => payload
+            .split_once('|')
+            .and_then(|(_, r)| r.split_once('|'))
+            .is_some_and(|(_, r2)| !r2.is_empty() && !r2.starts_with('|')),
         _ => true,
     }
 }
@@ -6252,6 +6546,8 @@ fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str
         | CMD_ADMIN_ACL_UNBLOCK => Some('h'),
         // "" and "conn" show the tables; a name and a value change one
         CMD_ADMIN_SET_SSH => (!payload.is_empty() && mf_field_count(payload) > 1).then_some('h'),
+        // list is a view; clear needs a full admin (BF-3)
+        CMD_ADMIN_FLOOD => payload.starts_with("clear|").then_some('a'),
         // R5: opt h / F decide the security model
         CMD_ADMIN_SET_OPT_FLAGS => Some('a'),
         CMD_ADMIN_ADD_CHANNEL
@@ -6265,9 +6561,9 @@ fn admin_flag_needed(state: &HubState, me: Option<usize>, cmd: u8, payload: &str
         CMD_ADMIN_POOL => mf_payload_mutates(cmd, payload).then_some('s'),
         CMD_ADMIN_NETWORK => payload.starts_with("join|").then_some('a'),
         CMD_ADMIN_UPGRADE_NET => Some('u'),
-        CMD_ADMIN_UPGRADE_STATUS => (payload == "abort"
-            || payload == "forget"
-            || payload == "continue"
+        CMD_ADMIN_UPGRADE_STATUS => (payload.eq_ignore_ascii_case("abort")
+            || payload.eq_ignore_ascii_case("forget")
+            || payload.eq_ignore_ascii_case("continue")
             || payload.starts_with("keep|"))
         .then_some('u'),
         CMD_ADMIN_ADD_ADMIN => Some('a'),
@@ -6518,6 +6814,7 @@ pub fn console_admin_op(cmd: u8) -> bool {
             | CMD_ADMIN_BOT_MOVE
             | CMD_ADMIN_REKEY_BOT
             | CMD_ADMIN_BOT_RESYNC
+            | CMD_ADMIN_FLOOD
             | CMD_CHAN_WHO
             | CMD_ADMIN_LIST_PEERS
             | CMD_ADMIN_ADD_PEER
@@ -6584,6 +6881,7 @@ fn upgrade_status_cmd(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let lower = payload.get(..8).map(str::to_ascii_lowercase);
     if lower.as_deref() == Some("releases") && (payload.len() == 8 || payload.as_bytes()[8] == b'|')
     {
+        crate::update::manifest_cache_clear();
         let mut r = Reply::new();
         upgrade::releases(state, payload, &mut r);
         return send_reply(state, ci, &mut r);
@@ -6600,14 +6898,24 @@ fn upgrade_status_cmd(state: &mut HubState, ci: usize, payload: &str) -> bool {
         let mut r = Reply::new();
         return match crate::uhist::reply_one(state, pfx, &mut r) {
             Ok(()) => send_reply(state, ci, &mut r),
-            Err(true) => admin_err(
+            Err(crate::uhist::RunMiss::Unreadable) => {
+                crate::hlog_warning!("[UPGRADE] kept history run {pfx} does not read back\n");
+                admin_err(
+                    state,
+                    ci,
+                    "upg.run.unreadable",
+                    "that run is kept, but its record does not read back",
+                    Some("upgrade history"),
+                )
+            }
+            Err(crate::uhist::RunMiss::Ambiguous) => admin_err(
                 state,
                 ci,
                 "upg.run.ambiguous",
                 "more than one run starts with that",
                 Some("upgrade history"),
             ),
-            Err(false) => admin_err(
+            Err(crate::uhist::RunMiss::Unknown) => admin_err(
                 state,
                 ci,
                 "upg.run.unknown",
@@ -7094,7 +7402,11 @@ pub fn handle_admin_command(
     }
 
     match cmd {
-        CMD_ADMIN_UPGRADE_NET => upgrade_start(state, ci, payload, false),
+        CMD_ADMIN_UPGRADE_NET => {
+            // an admin's start/preview reads the releases as they are now
+            crate::update::manifest_cache_clear();
+            upgrade_start(state, ci, payload, false)
+        }
 
         CMD_ADMIN_UPGRADE_STATUS => upgrade_status_cmd(state, ci, payload),
 
@@ -7181,6 +7493,8 @@ pub fn handle_admin_command(
             }
             send_reply(state, ci, &mut r)
         }
+
+        CMD_ADMIN_FLOOD => admin_flood(state, ci, payload),
 
         CMD_ADMIN_BOT_RESYNC => {
             // bot resync <nick|uuid|all>: a full config push, here and on
@@ -7660,11 +7974,10 @@ pub fn handle_admin_command(
             };
             state.bind_ip = trunc_string(&canon, 64);
             state.config_dirty = true;
-            let sync_msg = format!("bind_ip|{canon}|{}\n", now());
-            mesh::broadcast_sync_to_peers(state, &sync_msg, -1);
+            // hub-local: no sync line (no peer reads one, and it told every
+            // peer our bind address), so no "synced to" either (review HL3-7)
             let v = state.bind_ip.clone();
-            let peers = linked_peer_count(state);
-            hub_set_reply(state, ci, "bindip", Some(&old), &v, true, peers)
+            hub_set_reply(state, ci, "bindip", Some(&old), &v, true, -1)
         }
 
         CMD_ADMIN_SET_HUB_NAME => {
@@ -7700,18 +8013,8 @@ pub fn handle_admin_command(
             let old = state.port.to_string();
             state.port = port;
             state.config_dirty = true;
-            let sync_msg = format!("port|{port}|{}\n", now());
-            mesh::broadcast_sync_to_peers(state, &sync_msg, -1);
-            let peers = linked_peer_count(state);
-            hub_set_reply(
-                state,
-                ci,
-                "port",
-                Some(&old),
-                &port.to_string(),
-                true,
-                peers,
-            )
+            // hub-local: no sync line, no "synced to" (review HL3-7)
+            hub_set_reply(state, ci, "port", Some(&old), &port.to_string(), true, -1)
         }
 
         CMD_ADMIN_LIST_ALLOWLIST | CMD_ADMIN_LIST_DENYLIST => list_acl(state, ci),
@@ -7889,6 +8192,20 @@ pub fn handle_admin_command(
 #[cfg(test)]
 mod sendq_tests {
     use super::*;
+    #[test]
+    fn network_reset_then_edit() {
+        let mut s = HubState::new();
+        let mut work = "bantime=60".to_string();
+        modes::netset_put(&mut s, "", &work);
+        modes::settings_set(&mut work, 512, "bantime", None);
+        assert_eq!(
+            mf_eff(&s, &work, true, "bantime"),
+            modes::setting_builtin("bantime")
+        );
+        assert_eq!(mf_eff(&s, &work, false, "bantime"), ('n', "60".into()));
+        modes::settings_set(&mut work, 512, "bantime", Some("5"));
+        assert_eq!(mf_eff(&s, &work, true, "bantime"), ('n', "5".into()));
+    }
 
     #[test]
     fn sendq_canon_and_hint() {

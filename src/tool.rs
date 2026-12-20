@@ -33,38 +33,65 @@ pub fn harden_process() {
 /// which is what stops a crash leaving the user's shell with echo off.
 struct EchoGuard {
     saved: Termios,
+    action: SetArg,
+    active: bool,
+}
+
+impl EchoGuard {
+    fn restore(&mut self) -> nix::Result<()> {
+        tcsetattr(io::stdin().as_fd(), self.action, &self.saved)?;
+        self.active = false;
+        Ok(())
+    }
 }
 
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        let _ = tcsetattr(io::stdin().as_fd(), SetArg::TCSAFLUSH, &self.saved);
+        if self.active {
+            let _ = self.restore();
+        }
     }
 }
 
-/// Turn echo off on stdin, returning a guard that restores it.  None when
-/// stdin is not a terminal.
-fn echo_off() -> Option<EchoGuard> {
+pub(crate) fn hidden_line(
+    cap: usize,
+    action: SetArg,
+) -> nix::Result<Option<(Zeroizing<String>, bool)>> {
     let stdin = io::stdin();
-    let saved = tcgetattr(stdin.as_fd()).ok()?;
+    let saved = match tcgetattr(stdin.as_fd()) {
+        Ok(t) => t,
+        Err(nix::errno::Errno::ENOTTY) => return Ok(crate::secret::stdin_line_fit(cap)),
+        Err(e) => return Err(e),
+    };
     let mut noecho = saved.clone();
     noecho
         .local_flags
         .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
-    // TCSAFLUSH drops typeahead entered (and echoed) before the prompt.
-    tcsetattr(stdin.as_fd(), SetArg::TCSAFLUSH, &noecho).ok()?;
-    Some(EchoGuard { saved })
+    tcsetattr(stdin.as_fd(), action, &noecho)?;
+    let mut guard = EchoGuard {
+        saved,
+        action,
+        active: true,
+    };
+    let line = crate::secret::stdin_line_fit(cap);
+    guard.restore()?;
+    Ok(line)
 }
 
-/// read_pass_hidden(): the daemon's prompt.  Prints to stdout, reads one
-/// line with echo off, and cuts at `cap`-1 bytes — the C `fgets` shape,
-/// which truncates rather than refusing.
-pub fn read_pass_hidden(prompt: &str, cap: usize) -> Zeroizing<String> {
+/// read_pass_hidden(): the daemon's prompt.  Prints to stdout and reads one
+/// line with echo off.  CF2-1: a line longer than `cap`-1 bytes comes back
+/// as a lone newline, which no line read here can ever be (line ends are
+/// stripped): it fails exactly as a wrong password does, with no hint.
+pub fn read_pass_hidden(prompt: &str, cap: usize) -> nix::Result<Zeroizing<String>> {
     print!("{prompt}");
     let _ = io::stdout().flush();
-    let _guard = echo_off();
-    let line = crate::secret::stdin_line(cap);
+    let line = hidden_line(cap, SetArg::TCSAFLUSH)?;
     println!();
-    line.unwrap_or_default()
+    Ok(match line {
+        Some((l, true)) => l,
+        Some((_, false)) => Zeroizing::new("\n".to_string()),
+        None => Zeroizing::default(),
+    })
 }
 
 /// One line from stdin, without its line ending, cut to `cap`-1 bytes.

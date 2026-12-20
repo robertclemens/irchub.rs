@@ -17,7 +17,6 @@
 //! ```
 
 use std::io::{self, Write};
-use std::os::fd::AsFd;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -95,8 +94,8 @@ pub fn step(n: i32, title: &str) {
     out(&format!("\n {n}  {title}\n"));
 }
 
-/// Text wrapped at CLI_W bytes, indented to the answers' column (the C
-/// wrap counts bytes too).
+/// Text wrapped at CLI_W characters, indented to the answers' column; a
+/// forced cut falls between characters, never inside one (CF2-2).
 fn wrap(indent: &str, text: &str) {
     let ind = indent.len();
     let p = text.as_bytes();
@@ -110,11 +109,16 @@ fn wrap(indent: &str, text: &str) {
         }
         let room = if CLI_W > ind { CLI_W - ind } else { 20 };
         let (mut take, mut last_space) = (0usize, 0usize);
-        while i + take < p.len() && p[i + take] != b'\n' && take < room {
+        let mut chars = 0usize;
+        while i + take < p.len() && p[i + take] != b'\n' && chars < room {
             if p[i + take] == b' ' {
                 last_space = take;
             }
             take += 1;
+            while i + take < p.len() && (p[i + take] & 0xC0) == 0x80 {
+                take += 1;
+            }
+            chars += 1;
         }
         if i + take < p.len() && p[i + take] != b'\n' && last_space != 0 {
             take = last_space;
@@ -174,24 +178,19 @@ pub fn ask(label: &str, cap: usize) -> Zeroizing<String> {
     read_line(cap)
 }
 
-/// No echo; the line then shows a fixed run of dots, never the length.
-pub fn ask_secret(label: &str, cap: usize) -> Zeroizing<String> {
-    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+/// No echo; the line then shows a fixed run of dots, never the length.  The
+/// bool is false when the answer was longer than `cap`-1 bytes (CF2-1: the
+/// caller refuses it, never uses the cut start).
+pub fn ask_secret(label: &str, cap: usize) -> nix::Result<(Zeroizing<String>, bool)> {
+    use nix::sys::termios::SetArg;
     out(&format!("    {} ", pad(label, CLI_LABEL_W)));
     flush();
-    let stdin = io::stdin();
-    let old = tcgetattr(stdin.as_fd()).ok();
-    if let Some(o) = &old {
-        let mut t = o.clone();
-        t.local_flags.remove(LocalFlags::ECHO);
-        let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &t);
-    }
-    let v = read_line(cap);
-    if let Some(o) = &old {
-        let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, o);
-    }
+    let v = crate::tool::hidden_line(cap, SetArg::TCSANOW)?.unwrap_or_else(|| {
+        EOF.store(true, Ordering::Relaxed);
+        (Zeroizing::new(String::new()), true)
+    });
     out(&format!("{}\n", g(Glyph::Secret).repeat(8)));
-    v
+    Ok(v)
 }
 
 pub fn ask_yes(label: &str, dflt: bool) -> bool {
@@ -230,6 +229,43 @@ pub fn short(s: &str) -> String {
     if s.len() <= 16 {
         s.to_string()
     } else {
-        format!("{}{}{}", &s[..8], g(Glyph::More), &s[s.len() - 4..])
+        let mut end = 8;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut start = s.len() - 4;
+        while !s.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("{}{}{}", &s[..end], g(Glyph::More), &s[start..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_stays_inside_byte_limits() {
+        let more = g(Glyph::More);
+        assert_eq!(short("1234567éabcdefghéxyz"), format!("1234567{more}xyz"));
+        assert_eq!(short("123456789abcdefgh"), format!("12345678{more}efgh"));
+    }
+
+    /// The chunk `wrap` would cut first, by the same loop (CF2-2).
+    #[test]
+    fn forced_cut_keeps_characters_whole() {
+        let text = "\u{e9}".repeat(CLI_W + 10);
+        let p = text.as_bytes();
+        let (mut take, mut chars) = (0usize, 0usize);
+        while take < p.len() && chars < CLI_W {
+            take += 1;
+            while take < p.len() && (p[take] & 0xC0) == 0x80 {
+                take += 1;
+            }
+            chars += 1;
+        }
+        assert!(text.is_char_boundary(take));
+        assert_eq!(chars, CLI_W);
     }
 }

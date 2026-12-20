@@ -632,12 +632,16 @@ fn dur3(s: i64) -> Vec<u8> {
 
 /// 512 B, 86.2 KiB, 12.0 MiB, 1.31 GiB
 pub fn bytes(n: u64) -> Vec<u8> {
+    bytes_wide(n.into())
+}
+
+fn bytes_wide(n: u128) -> Vec<u8> {
     const U: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if n < 1024 {
         return format!("{n} B").into_bytes();
     }
     let mut u = 0;
-    let mut d: u64 = 1024;
+    let mut d: u128 = 1024;
     while u < 3 && n >= d * 1024 {
         d *= 1024;
         u += 1;
@@ -659,6 +663,10 @@ pub fn count(n: u64) -> Vec<u8> {
 /// count() into a C buffer of `cap` bytes (fmt_count's cut: a comma and its
 /// digit may both land while two bytes are left).
 pub fn count_cap(n: u64, cap: usize) -> Vec<u8> {
+    count_wide(n.into(), cap)
+}
+
+fn count_wide(n: u128, cap: usize) -> Vec<u8> {
     let d = n.to_string().into_bytes();
     let l = d.len();
     let mut out = Vec::with_capacity(l + l / 3);
@@ -1088,20 +1096,23 @@ impl Tbl {
 // ===========================================================================
 // Shared value phrases
 // ===========================================================================
-fn peers_phrase(peers: i64) -> Vec<u8> {
-    if peers <= 0 {
-        b"no other hub is linked now; they catch up on their next sync".to_vec()
+/// "synced to N other hub(s)"; with none linked the brief form (inside a
+/// longer phrase) or the full sentence (an effect line of its own).
+fn peers_phrase(peers: i64, brief: bool) -> Vec<u8> {
+    if peers > 0 {
+        snp(
+            96,
+            cat(&[b"synced to ", &num(peers), b" other hub", pl(peers)]),
+        )
+    } else if brief {
+        b"no other hub linked".to_vec()
     } else {
-        cat(&[b"synced to ", &num(peers), b" other hub", pl(peers)])
+        b"no other hub is linked now; they catch up on their next sync".to_vec()
     }
 }
 
 fn sync_push_phrase(cap: usize, peers: i64, bots: i64) -> Vec<u8> {
-    let p = if peers <= 0 {
-        b"no other hub linked".to_vec()
-    } else {
-        cat(&[b"synced to ", &num(peers), b" other hub", pl(peers)])
-    };
+    let p = peers_phrase(peers, true);
     snp(
         cap,
         cat(&[&p, b"; pushed to ", &num(bots), b" bot", pl(bots)]),
@@ -1296,7 +1307,7 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                     k += 1;
                 }
                 if k == vers.len() && vers.len() < 64 {
-                    vers.push(ver[..uprec(ver, 23)].to_vec());
+                    vers.push(ver.to_vec());
                     vcnt.push(0);
                 }
                 if k < vers.len() {
@@ -1346,7 +1357,7 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             b" ",
             dot,
             b" ",
-            &vers[i],
+            &vers[i][..uprec(&vers[i], 23)],
             b" ",
             glyph(ctx, G_TIMES),
             &num(vcnt[i]),
@@ -1655,6 +1666,81 @@ fn render_bot_revoked(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     );
 }
 
+/// flood list (2.5.7, BF-3): every bot-wide ignore the bots reported.  C
+/// `render_flood_list`.
+fn render_flood_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    const COLS: [Col; 6] = [
+        col("BOT", b'L', 1),
+        col("KIND", b'L', 1),
+        col("SOURCE", b'L', 1),
+        col("LIMIT", b'R', 1),
+        col("SINCE", b'L', 1),
+        col("UNTIL", b'L', 1),
+    ];
+    let mut t = Tbl::new(&COLS, -1, 1, 1);
+    for r in rep.r.iter().filter(|r| r.is("flood")) {
+        let lim = snp(48, cat(&[&num(r.rvi("n", 0)), b":", &num(r.rvi("s", 0))]));
+        let since = snp(48, when(r.rvi("since", 0), ctx.now));
+        let until = snp(48, when(r.rvi("until", 0), ctx.now));
+        let cells = [
+            Some(r.rvs("nick").or(r.rvs("uuid")).unwrap_or(b"?")),
+            Some(r.rvs("kind").unwrap_or(b"?")),
+            Some(r.rvs("source").unwrap_or(b"?")),
+            Some(lim.as_slice()),
+            Some(since.as_slice()),
+            Some(until.as_slice()),
+        ];
+        t.row(ctx, RL_NORMAL, None, &cells);
+    }
+    let right = snp(48, cat(&[&num(t.nr() as i64), b" live"]));
+    title(ctx, out, b"Bot flood ignores", Some(&right));
+    if t.nr() == 0 {
+        empty_note(out, "no bot holds an ignore now", None);
+        return;
+    }
+    t.render(ctx, out);
+    rule_line(ctx, out);
+    line(
+        out,
+        RL_DIM,
+        &[b"  flood clear <bot> <host|user|all> has a bot drop them"],
+    );
+}
+
+/// flood clear (2.5.7, BF-3): sent to the bot, here or through the other
+/// hubs.  C `render_flood_clear`.
+fn render_flood_clear(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let r = &rep.res;
+    let subj = snp(
+        200,
+        cat(&[
+            r.rvs("nick").unwrap_or(b"?"),
+            b"  ",
+            r.rvs("uuid").unwrap_or(b"?"),
+        ]),
+    );
+    ok(ctx, b"Flood clear sent", Some(&subj), out);
+    let src = r.rvs("source").unwrap_or(b"?");
+    let hubs = r.rvi("hubs", 0);
+    let e = if src == b"all" {
+        b"every ignore, and quiet mode ends".to_vec()
+    } else {
+        snp(200, cat(&[b"the ignores of ", src]))
+    };
+    effect(ctx, out, &e);
+    let e = if r.rvb("here") {
+        "it is connected to this hub: it drops them now and reports back".to_string()
+    } else if hubs != 0 {
+        format!(
+            "it is not on this hub: {hubs} other hub{} asked to pass it on",
+            if hubs == 1 { "" } else { "s" }
+        )
+    } else {
+        "no other hub is linked now: nothing was sent".to_string()
+    };
+    effect(ctx, out, &snp(200, e.into_bytes()));
+}
+
 // ===========================================================================
 // Peers and the mesh
 // ===========================================================================
@@ -1908,10 +1994,15 @@ fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
             SCAP,
             format!("split into {parts} parts:").as_bytes(),
         );
+        // FM1-5: the first hub that does not fit ends the list, and " +N"
+        // says how many were left out -- never a cut name, never a skipped
+        // middle.  5 bytes stay free for " +64".
+        let mut shown = 0usize;
+        let mut full = o + 5 >= SCAP;
         'out: for c in 0..parts {
             let mut first = true;
             for a in 0..nn {
-                if o >= SCAP {
+                if full {
                     break 'out;
                 }
                 if comp[a] != c as i32 {
@@ -1923,15 +2014,19 @@ fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
                     b" "
                 };
                 let w = csn_at(&mut split, o, SCAP, &cat(&[sep, nodes[a].name]));
-                if w >= SCAP - o {
-                    break;
+                if o + w + 5 >= SCAP {
+                    split.truncate(o);
+                    full = true;
+                    break 'out;
                 }
                 o += w;
                 first = false;
+                shown += 1;
             }
-            if o >= SCAP {
-                break;
-            }
+        }
+        // every hub is in exactly one part
+        if full && nn > shown {
+            csn_at(&mut split, o, SCAP, format!(" +{}", nn - shown).as_bytes());
         }
     }
     (parts, layout, split, partial)
@@ -1987,8 +2082,12 @@ fn render_mesh(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 (0..nn).filter(|&m| m != j).all(|m| {
                     if grp[m] {
                         cand[j] != cand[m]
+                    } else if !clash[m] {
+                        cand[j] != base[m]
                     } else {
-                        clash[m] || cand[j] != base[m]
+                        // FM1-2: another clash group's head: its settled short
+                        // head when it is done, else its (unsettled) base
+                        cand[j] != *if done[m] { &nodes[m].shrt } else { &base[m] }
                     }
                 })
             });
@@ -2000,11 +2099,17 @@ fn render_mesh(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             ord += 1;
             nodes[j].shrt = match &pick {
                 Some(cand) => cand[j].clone(),
-                None => {
-                    let mut h = mesh_head(&base[j], if ord < 10 { 4 } else { 3 }, 0, 20);
-                    h.extend_from_slice(&num(ord as i64));
-                    h
-                }
+                None => loop {
+                    let suffix = num(ord as i64);
+                    let mut h = mesh_head(&base[j], 5usize.saturating_sub(suffix.len()), 0, 20);
+                    h.extend_from_slice(&suffix);
+                    if (0..nn)
+                        .all(|m| m == j || &h != if done[m] { &nodes[m].shrt } else { &base[m] })
+                    {
+                        break h;
+                    }
+                    ord += 1;
+                },
             };
         }
     }
@@ -3351,7 +3456,7 @@ fn render_hub_set(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         }
     }
     if r.rv("peers").is_some() && setting != b"name" {
-        effect(ctx, out, &snp(160, peers_phrase(r.rvi("peers", 0))));
+        effect(ctx, out, &snp(160, peers_phrase(r.rvi("peers", 0), false)));
     }
 }
 
@@ -3502,22 +3607,16 @@ fn opname(op: u64) -> Option<&'static str> {
         0x08 => "CMD_SYNC_REQUEST",
         0x10 => "CMD_ADMIN_AUTH",
         0x11 => "CMD_ADMIN_LIST_FULL",
-        0x12 => "CMD_ADMIN_ADD",
         0x13 => "CMD_ADMIN_DEL",
         0x14 => "CMD_ADMIN_REGEN_KEYS",
         0x15 => "CMD_ADMIN_LIST_SUMMARY",
-        0x16 => "CMD_ADMIN_GET_PENDING",
-        0x17 => "CMD_ADMIN_APPROVE",
         0x18 => "CMD_ADMIN_ADD_PEER",
         0x19 => "CMD_ADMIN_LIST_PEERS",
         0x1A => "CMD_ADMIN_DEL_PEER",
         0x1B => "CMD_ADMIN_GET_PUBKEY",
-        0x1C => "CMD_ADMIN_SET_PRIVKEY",
-        0x1D => "CMD_ADMIN_GET_PRIVKEY",
         0x1E => "CMD_ADMIN_SET_PUBKEY",
         0x1F => "CMD_ADMIN_SYNC_MESH",
         0x20 => "CMD_ADMIN_REKEY_BOT",
-        0x21 => "CMD_ADMIN_DISCONNECT_BOT",
         0x22 => "CMD_ADMIN_BOT_STATUS",
         0x23 => "CMD_ADMIN_LIST_CHANNELS",
         0x24 => "CMD_ADMIN_ADD_CHANNEL",
@@ -3531,8 +3630,6 @@ fn opname(op: u64) -> Option<&'static str> {
         0x2C => "CMD_ADMIN_LIST_OPERS",
         0x2D => "CMD_ADMIN_ADD_OPER",
         0x2E => "CMD_ADMIN_DEL_OPER",
-        0x2F => "CMD_ADMIN_SET_ADMIN_PASS",
-        0x30 => "CMD_ADMIN_SET_BOT_PASS",
         0x31 => "CMD_ADMIN_OP_USER",
         0x32 => "CMD_ADMIN_CREATE_BOT",
         0x33 => "CMD_OP_FORWARD_REQUEST",
@@ -3560,7 +3657,6 @@ fn opname(op: u64) -> Option<&'static str> {
         0x49 => "CMD_ADMIN_DEL_OPER_RECORD",
         0x4A => "CMD_ADMIN_ADD_USERMASK",
         0x4B => "CMD_ADMIN_DEL_USERMASK",
-        0x4C => "CMD_ADMIN_SET_USERPASS",
         0x4D => "CMD_ADMIN_MATCH",
         0x4E => "CMD_ADMIN_LIST_ADMINS",
         0x4F => "CMD_ADMIN_LIST_OPERS_V2",
@@ -3649,6 +3745,10 @@ fn opname(op: u64) -> Option<&'static str> {
         0xA3 => "CMD_ADMIN_NETWORK",
         0xA5 => "CMD_ADMIN_SET_PEER_ADDR",
         0xA4 => "CMD_BOT_IRC_SRC",
+        0xA6 => "CMD_REKEY_ACK",
+        0xA7 => "CMD_BOT_FLOOD",
+        0xA8 => "CMD_FLOOD_CLEAR",
+        0xA9 => "CMD_ADMIN_FLOOD",
         _ => return None,
     })
 }
@@ -4116,17 +4216,26 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     render_timers(ctx, rep, ld, out);
     flines_add(out, RL_NORMAL, b"");
     title(ctx, out, b"Traffic by message", Some(b"sorted by bytes"));
-    let mut ix: Vec<usize> = (0..rep.r.len()).filter(|&i| rep.r[i].is("op")).collect();
-    let tb = |i: usize| rep.r[i].rvu("rx_b").wrapping_add(rep.r[i].rvu("tx_b"));
+    // FM2-6 (review 2026-12-13): each row's bytes and code read once, not
+    // again for both sides of every comparison
+    let mut ix: Vec<(usize, u128, Option<&[u8]>)> = (0..rep.r.len())
+        .filter(|&i| rep.r[i].is("op"))
+        .map(|i| {
+            let r = &rep.r[i];
+            (
+                i,
+                u128::from(r.rvu("rx_b")) + u128::from(r.rvu("tx_b")),
+                r.rv("code"),
+            )
+        })
+        .collect();
     // most bytes first, then the opcode
     for i in 1..ix.len() {
         let x = ix[i];
-        let bx = tb(x);
+        let (bx, cx) = (x.1, x.2);
         let mut j = i;
         while j > 0 {
-            let bj = tb(ix[j - 1]);
-            let cx = rep.r[x].rv("code");
-            let cj = rep.r[ix[j - 1]].rv("code");
+            let (bj, cj) = (ix[j - 1].1, ix[j - 1].2);
             let before = bx > bj
                 || (bx == bj && matches!((cx, cj), (Some(a), Some(b)) if cmp(a, b).is_lt()));
             if before {
@@ -4150,20 +4259,26 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         empty_note(out, "no traffic yet", None);
         return;
     }
-    let fmt4 = |v: &[u64; 4]| -> Vec<Vec<u8>> {
+    let fmt4 = |v: &[u128; 4]| -> Vec<Vec<u8>> {
         (0..4)
-            .map(|q| if q % 2 == 1 { bytes(v[q]) } else { count(v[q]) })
+            .map(|q| {
+                if q % 2 == 1 {
+                    bytes_wide(v[q])
+                } else {
+                    count_wide(v[q], 56)
+                }
+            })
             .collect()
     };
     // The rows once, as text: the table is laid out one-up or two-up below.
     let mut rows: Vec<[Vec<u8>; 6]> = Vec::with_capacity(ix.len() + 1);
-    let mut tot = [0u64; 4];
-    for &k in &ix {
+    let mut tot = [0u128; 4];
+    for &(k, _, _) in &ix {
         let r = &rep.r[k];
         let code = r.rv("code").unwrap_or(b"?");
-        let v = [r.rvu("rx_f"), r.rvu("rx_b"), r.rvu("tx_f"), r.rvu("tx_b")];
+        let v = [r.rvu("rx_f"), r.rvu("rx_b"), r.rvu("tx_f"), r.rvu("tx_b")].map(u128::from);
         for q in 0..4 {
-            tot[q] = tot[q].wrapping_add(v[q]);
+            tot[q] += v[q];
         }
         let c = fmt4(&v);
         rows.push([
@@ -5630,11 +5745,7 @@ fn render_channel_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let name = r.rv("name").unwrap_or(b"?");
     let bots = r.rvi("bots", 0);
     let peers = r.rvi("peers", 0);
-    let pp = if peers > 0 {
-        cat(&[b"synced to ", &num(peers), b" other hub", pl(peers)])
-    } else {
-        b"no other hub linked".to_vec()
-    };
+    let pp = peers_phrase(peers, true);
     if code == b"channel.added" {
         if r.rvb("existed") {
             let subj = cat(&[
@@ -6048,14 +6159,7 @@ fn modes_source_phrase(src: Option<&[u8]>) -> &'static [u8] {
 fn push_effects(ctx: &Ctx, r: &Crec, out: &mut Flines) {
     let bots = r.rvi("bots", 0);
     let peers = r.rvi("peers", 0);
-    let pp = if peers > 0 {
-        snp(
-            96,
-            cat(&[b"synced to ", &num(peers), b" other hub", pl(peers)]),
-        )
-    } else {
-        b"no other hub linked".to_vec()
-    };
+    let pp = peers_phrase(peers, true);
     let ph = snp(
         160,
         cat(&[b"pushed to ", &num(bots), b" bot", pl(bots), b"; ", &pp]),
@@ -7541,6 +7645,12 @@ fn upg_rolled(ctx: &Ctx, rep: &Creply, l: i32, out: &mut Flines) {
 }
 
 /// The multi-step plan card lines (view 4 and `upgrade status`).
+fn upgrade_span(end: i64, start: i64) -> Vec<u8> {
+    if end <= 0 || start <= 0 {
+        return b"n/a".to_vec();
+    }
+    span(end.saturating_sub(start).max(0))
+}
 fn render_upg_plan(ctx: &Ctx, pl: &Crec, l: i32, out: &mut Flines) {
     let (step, steps) = (pl.rvi("step", 0), pl.rvi("steps", 0));
     let active = pl.rvb("active");
@@ -7549,10 +7659,10 @@ fn render_upg_plan(ctx: &Ctx, pl: &Crec, l: i32, out: &mut Flines) {
     } else if active && pl.rv("state") == Some(b"running") {
         format!("step {step}/{steps} running").into_bytes()
     } else if active {
-        let nx = pl.rvi("next", 0) - ctx.now;
+        let nx = pl.rvi("next", 0);
         cat(&[
             format!("step {step}/{steps} starts in ").as_bytes(),
-            &span(nx.max(0)),
+            &upgrade_span(nx, ctx.now),
         ])
     } else {
         format!("stopped at step {step}/{steps}").into_bytes()
@@ -7565,7 +7675,7 @@ fn render_upg_plan(ctx: &Ctx, pl: &Crec, l: i32, out: &mut Flines) {
         if active { RL_NORMAL } else { RL_DIM },
     );
     if let Some(d) = pl.rvs("driver_name") {
-        let b = span(ctx.now.wrapping_sub(pl.rvi("heard", 0)));
+        let b = upgrade_span(ctx.now, pl.rvi("heard", 0));
         card(
             out,
             l,
@@ -7589,7 +7699,7 @@ fn render_upg_plan(ctx: &Ctx, pl: &Crec, l: i32, out: &mut Flines) {
         card(out, l, "  hubs", &snp(512, v), RL_NORMAL);
     }
     let a = when_dated(pl.rvi("started", 0), ctx.now);
-    let b = span(ctx.now.wrapping_sub(pl.rvi("started", 0)));
+    let b = upgrade_span(ctx.now, pl.rvi("started", 0));
     let dot = glyph(ctx, G_DOT);
     card(
         out,
@@ -7774,7 +7884,7 @@ fn render_upg_run(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         b" ",
         dot,
         b" ",
-        &span(ctx.now - started),
+        &upgrade_span(ctx.now, started),
         b" ago",
     ]);
     card(out, L, "started", &v, RL_NORMAL);
@@ -7783,7 +7893,7 @@ fn render_upg_run(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             out,
             L,
             "took",
-            &span(r.rvi("ended", 0) - started),
+            &upgrade_span(r.rvi("ended", 0), started),
             RL_NORMAL,
         );
     }
@@ -7847,7 +7957,7 @@ fn render_upg_run(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         };
         let code = snp(32, code);
         let took = if n.rvi("done", 0) > 0 && n.rvi("committed", 0) > 0 {
-            span(n.rvi("done", 0) - n.rvi("committed", 0))
+            upgrade_span(n.rvi("done", 0), n.rvi("committed", 0))
         } else {
             Vec::new()
         };
@@ -7919,15 +8029,15 @@ fn render_upg_current(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         }
         if let Some(ru) = ru {
             let a = when_dated(ru.rvi("set", 0), ctx.now);
-            let b = span(ctx.now.wrapping_sub(ru.rvi("set", 0)));
+            let b = upgrade_span(ctx.now, ru.rvi("set", 0));
             let v = cat(&[&plan, b"  (set ", &a, b" ", dot, b" ", &b, b" ago)"]);
             card(out, L, "roll-up plan", &snp(512, v), RL_NORMAL);
             // Kept only for nodes that were down when the run went through.
             if ru.rvi("expires", 0) > 0 {
-                let left = ru.rvi("expires", 0) - ctx.now;
+                let left = ru.rvi("expires", 0);
                 let v = cat(&[
                     b"waiting for nodes that missed the run; dropped in ",
-                    &span(left.max(0)),
+                    &upgrade_span(left, ctx.now),
                 ]);
                 card(out, L, "", &snp(512, v), RL_DIM);
             }
@@ -7975,7 +8085,7 @@ fn render_upg_current(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     };
     title(ctx, out, &t, Some(&snp(160, right)));
     let a = when_dated(r.rvi("started", 0), ctx.now);
-    let b = span(ctx.now.wrapping_sub(r.rvi("started", 0)));
+    let b = upgrade_span(ctx.now, r.rvi("started", 0));
     card(
         out,
         L,
@@ -8770,6 +8880,20 @@ fn render_bot_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             r.rvs("fp").unwrap_or(b"(no key)"),
             RL_NORMAL,
         );
+    } else if code == b"bot.moved" {
+        // "<bot>  <from> -> <to>" (hub) or "<bot>  -> <to>" (server: no from)
+        let bot = r.rvs("bot").unwrap_or(b"?");
+        let to = r.rvs("to").unwrap_or(b"?");
+        let subj = match r.rvs("from") {
+            Some(from) => cat(&[bot, b"  ", from, b" ", glyph(ctx, G_ARROW), b" ", to]),
+            None => cat(&[bot, b"  ", glyph(ctx, G_ARROW), b" ", to]),
+        };
+        ok(ctx, b"Bot moved", Some(&snp(256, subj)), out);
+        if let Some(note) = r.rvs("note") {
+            effect(ctx, out, note);
+        }
+    } else {
+        render_generic(ctx, rep, out);
     }
 }
 
@@ -9047,6 +9171,10 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_bot_summary(ctx, rep, out);
     } else if c == b"bot.revoked" {
         render_bot_revoked(ctx, rep, out);
+    } else if c == b"flood.list" {
+        render_flood_list(ctx, rep, out);
+    } else if c == b"flood.clear" {
+        render_flood_clear(ctx, rep, out);
     } else if has(b"bot.") {
         render_bot_change(ctx, rep, out);
     } else if c == b"peer.list" {
@@ -9127,7 +9255,8 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_upg_history(ctx, rep, out);
     } else if c == b"upg.run" {
         render_upg_run(ctx, rep, out);
-    } else if has(b"upg.") {
+    } else if has(b"upg.") || c == b"cron.set" {
+        // FM2-2
         render_upg_change(ctx, rep, out);
     } else if c == b"network.tree" {
         render_network_tree(ctx, rep, out);
@@ -9139,4 +9268,16 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_generic(ctx, rep, out);
     }
     wrap(out, ctx.width);
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::*;
+
+    #[test]
+    fn traffic_totals_preserve_counters_above_u64() {
+        let total = u128::from(u64::MAX) + 1;
+        assert_eq!(count_wide(total, 56), b"18,446,744,073,709,551,616");
+        assert_eq!(bytes_wide(total), b"16777216.00 TiB");
+    }
 }

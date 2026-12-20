@@ -174,6 +174,11 @@ pub fn cron_set_one(state: &mut HubState, kind: char, uuid: &str, on: bool) -> O
         .map_or(gts, |r| r.ts.max(gts));
     let ts = lww_next_ts(last);
     let v = i32::from(on);
+    // a deleted bot keeps no setting: no success, nothing for the peers
+    // (RV-4; the console says so before it gets here)
+    if kind == 'b' && find(state, uuid).is_some() {
+        return None;
+    }
     cron_rec_put(state, kind, uuid, v, ts)?;
     Some(format!("hs|cr.{kind}.{uuid}|{v}|{ts}\n"))
 }
@@ -307,6 +312,32 @@ pub fn is_revoked(state: &HubState, uuid: &str) -> bool {
     find(state, uuid).is_some()
 }
 
+/// revoke_deactivate(): a live bot record for a uuid that is now revoked is
+/// deleted the way `bot del` does it: a d|1 tombstone stamped after both its
+/// own d and the revoke's del_ts, so it outranks a peer still holding the bot
+/// live.  Nothing for an unknown or already deleted record.
+fn revoke_deactivate(state: &mut HubState, r: &Revoked) {
+    let Some(b) = state.bots.iter().find(|b| b.uuid == r.uuid) else {
+        return;
+    };
+    if !b.is_active {
+        return;
+    }
+    let prev = b
+        .entries
+        .iter()
+        .filter(|e| e.key == "d")
+        .fold(r.del_ts, |m, e| m.max(e.timestamp));
+    let ts = lww_next_ts(prev);
+    // update_entry forces is_active=false for a revoked uuid even if the
+    // stamp lost, so a live record never survives this call.
+    crate::storage::update_entry(state, &r.uuid, "d", "1", "", "", ts);
+    if let Some(b) = state.bots.iter_mut().find(|b| b.uuid == r.uuid) {
+        b.is_active = false;
+    }
+    state.config_dirty = true;
+}
+
 /// hub_revoke_merge(): union merge of one record.  True when the list
 /// changed.
 pub fn merge(state: &mut HubState, inp: &Revoked) -> bool {
@@ -342,6 +373,7 @@ pub fn merge(state: &mut HubState, inp: &Revoked) -> bool {
         state.revoked.push(inp.clone());
         state.config_dirty = true;
         cron_rec_drop(state, 'b', &inp.uuid);
+        revoke_deactivate(state, inp);
         return true;
     };
     let r = &mut state.revoked[i];
@@ -351,7 +383,9 @@ pub fn merge(state: &mut HubState, inp: &Revoked) -> bool {
         r.pub_ts = inp.pub_ts;
         changed = true;
     }
-    if r.nick.is_empty() && !inp.nick.is_empty() {
+    // The nick carries no stamp of its own: a non-empty one beats none, and
+    // two non-empty ones take the greater byte string.
+    if !inp.nick.is_empty() && (r.nick.is_empty() || inp.nick.as_bytes() > r.nick.as_bytes()) {
         r.nick = inp.nick.clone();
         changed = true;
     }
@@ -381,7 +415,10 @@ pub fn parse(rest: &str) -> Option<Revoked> {
             return None;
         }
         let (v, n) = cstr::strtoll(s);
-        (n == s.len() && v >= 0).then_some(v)
+        // RV-3: ERANGE (the saturated value) and a stamp ahead of this clock
+        // are refused (0 stays: "never")
+        (n == s.len() && v >= 0 && v != i64::MAX && !(v > 0 && crate::state::ts_ahead(v)))
+            .then_some(v)
     };
     let r = Revoked {
         uuid: f[0].to_string(),

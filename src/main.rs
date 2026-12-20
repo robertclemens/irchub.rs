@@ -154,7 +154,16 @@ fn passfile_context() -> String {
 
 /// File layout: `[SALT_SIZE][IV+ciphertext][GCM_TAG_LEN]`.
 fn passfile_load(path: &str) -> Option<Zeroizing<String>> {
-    let md = fs::metadata(path).ok()?;
+    // HM-7: one open (no symlink), then the owner and mode of that very file
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
     if md.uid() != nix::unistd::getuid().as_raw() {
         eprintln!("[WARN] {path}: wrong owner, ignoring.");
         return None;
@@ -167,7 +176,12 @@ fn passfile_load(path: &str) -> Option<Zeroizing<String>> {
     if (md.len() as usize) < min_size {
         return None;
     }
-    let buf = Zeroizing::new(fs::read(path).ok()?);
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).ok()?;
+    let buf = Zeroizing::new(raw);
+    if buf.len() < min_size {
+        return None;
+    }
     let enc_len = buf.len() - SALT_SIZE - GCM_TAG_LEN;
     let salt = &buf[..SALT_SIZE];
     let enc_blk = &buf[SALT_SIZE..SALT_SIZE + enc_len];
@@ -200,10 +214,12 @@ fn passfile_create(path: &str, password: &str) -> bool {
     // Written beside it and renamed over it, so a rewrite (-p, or the PBKDF2
     // migration at start) never leaves a half-written pass file.
     let tmp = format!("{path}.tmp");
+    // HM-7: a stale or planted .tmp is replaced, never followed
+    let _ = fs::remove_file(&tmp);
     let f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .mode(0o600)
         .open(&tmp);
     let Ok(mut f) = f else {
@@ -265,28 +281,55 @@ fn peer_handshake(state: &mut HubState, ci: usize, pi: usize) {
         return;
     }
 
+    // 2.5.7 (HM-1): the box's eph key first, so the v4 signature covers it
+    let Some((eph_priv, eph_pub)) = crypto::gen_ephemeral_x25519() else {
+        hlog_error!("[PEER] Ephemeral X25519 keygen failed\n");
+        auth::disconnect_client(state, ci);
+        return;
+    };
+
     let ts_str = now().to_string();
     let transcript = format!(
         "irchub-peer-auth-v3|{}|{ts_str}|{}|{}|{}",
         state.hub_uuid, state.port, state.hub_friendly_name, state.bind_ip
     );
-    if transcript.len() >= 512 {
-        hlog_error!("[PEER] v3 transcript too long\n");
+    // 2.5.7 (HM-1): v4 also binds the recipient's uuid and the box's eph
+    // key.  The v3 signature stays for 2.5.6 acceptors, which read six tokens
+    // and ignore the "v4=" one.  A peer added without its uuid gets the v3
+    // hello alone (no v4 recipient to bind).
+    let peer_uuid = state.peers[pi].uuid.clone();
+    let transcript4 = (!peer_uuid.is_empty()).then(|| {
+        client::peer_hello_v4_transcript(
+            &state.hub_uuid,
+            &ts_str,
+            state.port,
+            &state.hub_friendly_name,
+            &state.bind_ip,
+            &peer_uuid,
+            &eph_pub,
+        )
+    });
+    if transcript.len() >= 512 || transcript4.as_ref().is_some_and(|t| t.len() >= 640) {
+        hlog_error!("[PEER] v3/v4 transcript too long (or eph encode failed)\n");
         auth::disconnect_client(state, ci);
         return;
     }
-    let mut ed_seed = [0u8; 32];
+    let mut ed_seed = Zeroizing::new([0u8; 32]);
     ed_seed.copy_from_slice(state.hub_ed25519_priv.get());
     let sig = crypto::ed25519_sign(&ed_seed, transcript.as_bytes());
-    crypto::wipe(&mut ed_seed);
+    let sig4 = transcript4
+        .as_ref()
+        .map(|t| crypto::ed25519_sign(&ed_seed, t.as_bytes()));
+    drop(ed_seed);
 
     let pack = format!(
-        "HUBv3|{}|{}|{}|{}|{ts_str}|{}",
+        "HUBv3|{}|{}|{}|{}|{ts_str}|{}{}",
         state.hub_uuid,
         state.port,
         state.hub_friendly_name,
         state.bind_ip,
-        crypto::b64_encode(&sig)
+        crypto::b64_encode(&sig),
+        sig4.map_or(String::new(), |s| format!("|v4={}", crypto::b64_encode(&s)))
     );
     if pack.len() >= 1024 {
         hlog_error!("[PEER] v3 packet too long\n");
@@ -298,7 +341,9 @@ fn peer_handshake(state: &mut HubState, ci: usize, pi: usize) {
     plain.push(0);
 
     let target = state.peers[pi].x25519_pub;
-    let Some((enc, session_key)) = crypto::seal_send(&target, &plain, PEER_INFO) else {
+    let sealed = crypto::seal_send(&target, &eph_priv, &eph_pub, &plain, PEER_INFO);
+    drop(eph_priv);
+    let Some((enc, session_key)) = sealed else {
         hlog_error!("[PEER] Sealed-box encryption failed\n");
         auth::disconnect_client(state, ci);
         return;
@@ -486,6 +531,27 @@ fn resolve_poll(state: &mut HubState) {
         peer_dial_resolved(state, pi, t);
     }
     irchub::admin::addr_wait_tick(state, t);
+    // 2.5.7 PL-2: an FCrDNS answer changed: the local bots at that address
+    // (link, IRC source, or our public ip for a private link) owe an I| push
+    // (hash-checked, coalesced).
+    while let Some(fip) = resolve::fcrdns_take_changed() {
+        for k in 0..state.clients.len() {
+            let c = &state.clients[k];
+            if c.typ != ClientType::Bot || !c.authenticated {
+                continue;
+            }
+            let at = irchub::addr::ip_canon(state.bot_addr(c)).map(|(_, t)| t);
+            let via_pub = irchub::pool_rec::ip_private(&c.ip)
+                && !state.public_ip.is_empty()
+                && irchub::addr::ip_canon(&state.public_ip)
+                    .map(|(_, t)| t)
+                    .as_deref()
+                    == Some(fip.as_str());
+            if at.as_deref() == Some(fip.as_str()) || c.bot_irc_src == fip || via_pub {
+                irchub::client::bot_config_owe(&mut state.clients[k]);
+            }
+        }
+    }
 }
 
 /// hub_check_peers(): reconnect to any peer we are not linked to.
@@ -518,8 +584,22 @@ fn check_peers(state: &mut HubState) {
         // goes out from resolve_poll when the answer lands.
         if irchub::addr::addr_is_name(&ip) {
             if state.peers[pi].resolve_job != 0 {
+                // RS-1: a lookup that outlives its deadline is given up on (its
+                // late answer matches no job and is dropped); the next round
+                // asks again.
+                if t - state.peers[pi].resolve_started > irchub::consts::HUB_DIAL_RESOLVE_SECS {
+                    state.peers[pi].resolve_job = 0;
+                    state.peers[pi].resolve_err = irchub::resolve::TIMEOUT;
+                    state.peers[pi].resolve_err_at = t;
+                    hlog_warning!(
+                        "[PEER] Cannot dial {hp} for {}: {}\n",
+                        state.who('h', &uuid),
+                        irchub::resolve::err_text(irchub::resolve::TIMEOUT)
+                    );
+                }
                 continue; // still being looked up
             }
+            state.peers[pi].resolve_started = t;
             state.peers[pi].resolve_job = irchub::resolve::start(&ip);
             if state.peers[pi].resolve_job == 0 {
                 hlog_warning!(
@@ -680,8 +760,12 @@ fn maintenance(state: &mut HubState) {
 
     // Config write debounce.
     if state.config_dirty && t - state.last_config_write >= CONFIG_WRITE_DEBOUNCE_S {
-        config::write(state);
-        state.config_dirty = false;
+        // HM-3: a failed write keeps the dirty flag and retries after the
+        // debounce interval (the failure is logged by config::write).
+        if config::write(state) {
+            state.config_dirty = false;
+            state.config_writes = state.config_writes.wrapping_add(1);
+        }
         state.last_config_write = t;
     }
 
@@ -743,6 +827,12 @@ fn maintenance(state: &mut HubState) {
     // clients four times a second when the ping window is 60 s and the
     // timeout is 180 s.
     if t - state.timers.last_client_scan >= 5 {
+        if state.floor_retry
+            && let Some((floor, _)) =
+                irchub::access::admin_floor_restore(state, "deferred recovery")
+        {
+            mesh::broadcast_sync_to_peers(state, &floor, -1);
+        }
         state.timers.last_client_scan = t;
         let mut i = 0;
         while i < state.clients.len() {
@@ -765,6 +855,34 @@ fn maintenance(state: &mut HubState) {
             };
             if t - c.last_seen > idle_limit {
                 hlog_warning!("[HUB] Client {} timed out.\n", c.ip);
+                auth::disconnect_client(state, i);
+                continue;
+            }
+            // 2.5.7 (HC-5): sequenced both ways by LINK_SEQ_DEADLINE
+            if client::link_seq_overdue(state, i, t) {
+                auth::disconnect_client(state, i);
+                continue;
+            }
+            let c = &state.clients[i];
+            if c.send_dead {
+                hlog_warning!("[HUB] {}: send failed — dropping\n", state.who_client(i));
+                auth::disconnect_client(state, i);
+                continue;
+            }
+            // 2.5.7: a bot that overflowed its own queue during this stall and
+            // took nothing for OVERFLOW_STALL_TIMEOUT floods replies it does
+            // not read: dropped well before WRITE_STALL_TIMEOUT.
+            if c.typ == ClientType::Bot
+                && c.has_pending_writes()
+                && c.write_wait_since > 0
+                && c.overflow_at >= c.write_wait_since
+                && t - c.write_wait_since > OVERFLOW_STALL_TIMEOUT
+            {
+                hlog_warning!(
+                    "[HUB] {} overflowed its queue and took no output for {}s — dropping\n",
+                    state.who_client(i),
+                    t - c.write_wait_since
+                );
                 auth::disconnect_client(state, i);
                 continue;
             }
@@ -1201,9 +1319,29 @@ fn run_setup(state: &mut HubState) -> i32 {
         step += 1;
         cli::step(step, "Config password");
         loop {
-            let p1 = cli::ask_secret("password", MAX_PASS);
-            let p2 = cli::ask_secret("confirm", MAX_PASS);
-            if !p1.is_empty() && *p1 == *p2 {
+            // CF2-1: a longer password is refused, never cut to fit
+            let (p1, fit) = match cli::ask_secret("password", MAX_PASS) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("Password terminal error: {e}");
+                    return 1;
+                }
+            };
+            if !fit {
+                cli::err(&format!(
+                    "that password is too long (at most {} characters): pick another",
+                    MAX_PASS - 1
+                ));
+                continue;
+            }
+            let (p2, fit2) = match cli::ask_secret("confirm", MAX_PASS) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("Password terminal error: {e}");
+                    return 1;
+                }
+            };
+            if fit2 && !p1.is_empty() && *p1 == *p2 {
                 cli::ok("the passwords match");
                 state.set_config_pass(&p1);
                 break;
@@ -1233,17 +1371,6 @@ fn run_setup(state: &mut HubState) -> i32 {
         state.hub_keys_loaded = true;
         id_fp = crypto::key_fingerprint(&pub64);
         pub_b64_keep = crypto::b64_encode(&pub64);
-        {
-            let f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
-                .open("hub_public.b64");
-            if let Ok(mut f) = f {
-                let _ = write!(f, "{pub_b64_keep}");
-            }
-        }
         // What ssh shows admins on their first login to the console.
         sshfp = irchub::console::ssh_fingerprint(&state.hub_ed25519_pub);
         cli::kv("uuid", &state.hub_uuid);
@@ -1251,7 +1378,7 @@ fn run_setup(state: &mut HubState) -> i32 {
         cli::kv("fingerprint", &id_fp);
         cli::kv("host key", &format!("ssh-ed25519 {sshfp}"));
         cli::note(&format!(
-            "The public key is also in hub_public.b64; the private key never leaves this machine (it is stored encrypted in {HUB_CONFIG_FILE}).  ./irchub -id prints all of this again at any time."
+            "Setup will also write the public key to hub_public.b64; the private key never leaves this machine (it is stored encrypted in {HUB_CONFIG_FILE}).  ./irchub -id prints all of this again at any time."
         ));
 
         // Admin user setup — creates the first a| and m| records.  Admins
@@ -1461,9 +1588,38 @@ fn run_setup(state: &mut HubState) -> i32 {
         state.config_pass.wipe();
     }
 
-    config::write(state);
+    let saved = config::write(state);
     state.config_pass.wipe();
     state.config_key_forget();
+    state.hub_ed25519_priv.wipe();
+    state.hub_x25519_priv.wipe();
+    if !saved {
+        cli::err(&format!("could not write {HUB_CONFIG_FILE}"));
+        return 1;
+    }
+    let tmp = format!("hub_public.b64.{}.tmp", std::process::id());
+    let export = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            let result = f
+                .write_all(pub_b64_keep.as_bytes())
+                .and_then(|_| f.set_permissions(fs::Permissions::from_mode(0o644)))
+                .and_then(|_| f.sync_all())
+                .and_then(|_| fs::rename(&tmp, "hub_public.b64"));
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result
+        });
+    if let Err(e) = export {
+        cli::err(&format!(
+            "wrote {HUB_CONFIG_FILE}, but public key export failed ({e}). Use ./irchub -id"
+        ));
+        return 1;
+    }
     println!();
     cli::ok(&format!("wrote {HUB_CONFIG_FILE} and hub_public.b64"));
     cli::kv("next", "./irchub -p, then ./irchub");
@@ -1477,8 +1633,6 @@ fn run_setup(state: &mut HubState) -> i32 {
         );
     }
     println!();
-    state.hub_ed25519_priv.wipe();
-    state.hub_x25519_priv.wipe();
     0
 }
 
@@ -1525,6 +1679,7 @@ fn accept_one(state: &mut HubState, six: bool) {
     // First bytes decide: "SSH-" goes to the console.
     c.sniff_pending = true;
     c.sniff_deadline_ms = now_ms() + CONSOLE_SNIFF_MS;
+    c.conn_counted = true;
     state.clients.push(c);
     ratelimit::increment_active_connections(state, &incoming_ip);
     hlog_info!("[HUB] Incoming connect: {incoming_ip}\n");
@@ -1657,6 +1812,24 @@ fn read_one(state: &mut HubState, fd: i32) {
     client::handle_client_data(state, ci);
 }
 
+/// HM-9: the one cleanup for an exit once the config password or the hub keys
+/// are in `state`: wipe both and forget the derived config key.
+fn wipe_state(state: &mut HubState) {
+    state.hub_ed25519_priv.wipe();
+    state.hub_x25519_priv.wipe();
+    state.config_pass.wipe();
+    state.config_key_forget();
+}
+
+/// An early exit of `run`: the wipe, then the pid file goes while the lock is
+/// still held.
+fn early_exit(state: &mut HubState, rc: i32) -> i32 {
+    wipe_state(state);
+    let _ = fs::remove_file(HUB_PID_FILE);
+    state.pid_file = None;
+    rc
+}
+
 fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>) -> i32 {
     // The config password must be in place BEFORE the load: config::load
     // rewrites the file itself when it dedups or migrates records (the
@@ -1665,12 +1838,9 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
     // config under an empty password and lock the hub out on the next start.
     state.set_config_pass(&password);
     if !config::load(&mut state, &password) {
-        state.config_pass.wipe();
-        state.config_key_forget();
         println!("Config load failed. Run -setup.");
         hlog_error!("[HUB] Config load failed.\n");
-        let _ = fs::remove_file(HUB_PID_FILE);
-        return 1;
+        return early_exit(&mut state, 1);
     }
     irchub::uhist::boot(&mut state);
     irchub::upgrade::plan_boot(&mut state);
@@ -1692,7 +1862,7 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
 
     if !state.hub_keys_loaded {
         hlog_error!("No Curve25519 keypair in config. Re-run -setup.\n");
-        return 1;
+        return early_exit(&mut state, 1);
     }
     irchub::netid::start(&mut state); // 2.5.5: network id + this hub's own key in the set
     if !state.net_join.is_empty() {
@@ -1776,11 +1946,11 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
                 "[HUB] Cannot open the listening socket: {}\n",
                 net::strerror(&e)
             );
-            return 1;
+            return early_exit(&mut state, 1);
         }
         Err(net::ListenError::Bind(_)) => {
             hlog_error!("[HUB] Bind failed\n");
-            return 1;
+            return early_exit(&mut state, 1);
         }
     }
 
@@ -1975,14 +2145,13 @@ fn run(mut state: HubState, password: Zeroizing<String>, stop: &Arc<AtomicBool>)
         state.config_dirty = true;
     }
     if state.config_dirty {
-        config::write(&mut state);
+        if !config::write(&mut state) {
+            hlog_error!("[HUB] The last config change could not be saved at shutdown\n");
+        }
         state.config_dirty = false;
     }
 
-    state.hub_ed25519_priv.wipe();
-    state.hub_x25519_priv.wipe();
-    state.config_pass.wipe();
-    state.config_key_forget();
+    wipe_state(&mut state);
 
     let _ = fs::remove_file(HUB_PID_FILE);
     state.pid_file = None;
@@ -2215,7 +2384,11 @@ fn main() {
     logging::attach(state.log_level, state.console_log_level, state.log_max_size);
 
     if setup_mode {
-        std::process::exit(run_setup(&mut state));
+        // HM-9: exit() runs no destructors, so every setup exit (the early
+        // `return 1`s too) goes through one wipe of the password and keys.
+        let rc = run_setup(&mut state);
+        wipe_state(&mut state);
+        std::process::exit(rc);
     }
 
     // -p: create/replace .irchub.pass from an interactive password prompt.
@@ -2225,19 +2398,72 @@ fn main() {
             "{HUB_PASS_FILE} holds the config password, bound to this machine, so the hub starts without typing it."
         ));
         println!();
-        let pass = loop {
-            let p1 = cli::ask_secret("password", MAX_PASS);
-            if p1.is_empty() {
+        // Both typed passwords live in mlock'd buffers (C: mlock(pass1/pass2)),
+        // wiped by hand before every exit (process::exit skips Drop).  Each
+        // prompt's Zeroizing line is wiped as soon as it is copied in.
+        let mut pass1: irchub::secret::Locked<MAX_PASS> = irchub::secret::Locked::new();
+        let mut pass2: irchub::secret::Locked<MAX_PASS> = irchub::secret::Locked::new();
+        loop {
+            let (p1, fit) = match cli::ask_secret("password", MAX_PASS) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("Password terminal error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if !fit {
+                // CF2-1: no config password is longer, so this one cannot be it
+                cli::err(&format!(
+                    "that password is too long (at most {} characters)",
+                    MAX_PASS - 1
+                ));
+                continue;
+            }
+            pass1.set_str(&p1);
+            drop(p1);
+            if pass1.as_str().is_empty() {
                 cli::err("the password cannot be empty");
+                pass1.wipe();
+                pass2.wipe();
                 std::process::exit(1);
             }
-            let p2 = cli::ask_secret("confirm", MAX_PASS);
-            if *p1 == *p2 {
-                break p1;
+            let (p2, fit2) = match cli::ask_secret("confirm", MAX_PASS) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("Password terminal error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            pass2.set_str(&p2);
+            drop(p2);
+            if fit2 && pass1.as_str() == pass2.as_str() {
+                break;
             }
             cli::err("the passwords do not match: again");
-        };
-        if passfile_create(HUB_PASS_FILE, &pass) {
+            pass1.wipe();
+            pass2.wipe();
+        }
+        if !matches!(fs::symlink_metadata(HUB_CONFIG_FILE),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            let mut state = HubState::new();
+            config::READ_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+            state.set_config_pass(pass1.as_str());
+            let valid = config::load(&mut state, pass1.as_str());
+            state.config_pass.wipe();
+            state.config_key_forget();
+            state.hub_ed25519_priv.wipe();
+            state.hub_x25519_priv.wipe();
+            if !valid {
+                pass1.wipe();
+                pass2.wipe();
+                cli::err("cannot load config, password file unchanged");
+                std::process::exit(1);
+            }
+        }
+        let ok = passfile_create(HUB_PASS_FILE, pass1.as_str());
+        pass1.wipe();
+        pass2.wipe();
+        if ok {
             cli::ok(&format!(
                 "wrote {HUB_PASS_FILE} (0600, bound to this machine)"
             ));
@@ -2260,7 +2486,13 @@ fn main() {
     let password = match passfile_load(HUB_PASS_FILE) {
         Some(p) if !p.is_empty() => p,
         _ => {
-            let p = tool::read_pass_hidden("Config Password: ", MAX_PASS);
+            let p = match tool::read_pass_hidden("Config Password: ", MAX_PASS) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("Password terminal error: {e}");
+                    std::process::exit(1);
+                }
+            };
             if p.is_empty() {
                 eprintln!("No password provided.");
                 std::process::exit(1);
@@ -2289,6 +2521,13 @@ fn main() {
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
+    // HM-6 (C signal(SIGHUP, SIG_IGN)): a stray SIGHUP no longer kills the
+    // hub without its orderly stop.  A handler on a flag nobody reads is the
+    // same as ignoring it, without `unsafe`; nothing reloads.
+    let _ = signal_hook::flag::register(
+        signal_hook::consts::SIGHUP,
+        Arc::new(AtomicBool::new(false)),
+    );
 
     // The binary an upgrade replaces, and the one <exe>.prev sits beside
     // (resolved by instance_dir_enter() at startup).

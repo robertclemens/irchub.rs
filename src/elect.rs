@@ -19,19 +19,37 @@ use crate::state::{
 };
 use crate::{client, crypto, queue};
 
-fn find(state: &HubState, id: &str) -> Option<usize> {
+pub(crate) fn find(state: &HubState, id: &str) -> Option<usize> {
     state
         .chan_elections
         .iter()
         .position(|e| e.active && e.id == id)
 }
 
-/// End an election: the slot is free and a `who` answer's buffer and a
-/// batch's targets go.
+/// Each selected responder must supply its own complete WHO body.
+fn reset_who(e: &mut ChanElect) {
+    crypto::wipe(&mut e.who_buf);
+    e.who_buf.clear();
+    e.who_done = false;
+    e.who_bad = false;
+    e.who_seq = 0;
+}
+#[test]
+fn replacement_responder_starts_without_a_who_body() {
+    let mut e = ChanElect {
+        who_done: true,
+        who_seq: 1,
+        who_buf: zeroize::Zeroizing::new(b"N|example".to_vec()),
+        ..Default::default()
+    };
+    reset_who(&mut e);
+    assert!(!e.who_done && e.who_buf.is_empty());
+    assert_eq!(e.who_seq, 0);
+}
 fn release(state: &mut HubState, ei: usize) {
     let e = &mut state.chan_elections[ei];
     crypto::wipe(&mut e.who_buf); // it holds the key
-    e.who_buf = Vec::new();
+    e.who_buf = Default::default();
     e.tg = None;
     e.active = false;
 }
@@ -133,12 +151,35 @@ fn send_peer(state: &mut HubState, fd: i32, serial: u64, cmd: u8, payload: &str)
     }
 }
 
-/// ELECT_DO for an election of `kind` to the peer on `fd`.  A `mode` job reads
-/// the C| modes and c| key the console stored just before the election
-/// started, and those travel as CMD_PEER_BCAST on the DELTA lane: the DO goes
-/// on the same lane so it stays behind them on every link (URGENT jumped them,
-/// and the bot set the previous key -- nightly ring 2026-12-12).  Every other
-/// kind stays URGENT.
+/// The mode election follows the C| and c| broadcasts on the delta lane. Its
+/// first FWD sets the route for DO, so a relay also follows the broadcast's
+/// split horizon. A shortcut past the broadcast can apply stale settings.
+fn send_fwd(state: &mut HubState, from_fd: i32, mode: bool, payload: &str) {
+    let sender_links = if mode && from_fd >= 0 {
+        crate::mesh::split_horizon_links(state, from_fd)
+    } else {
+        None
+    };
+    for ci in state.peer_clients() {
+        if state.clients[ci].fd == from_fd {
+            continue;
+        }
+        if let Some(links) = &sender_links
+            && links.contains(&crate::upgrade::peer_uuid_of(state, ci))
+        {
+            continue;
+        }
+        let client = &mut state.clients[ci];
+        if !mode {
+            queue::send_urgent(client, CMD_CHAN_ELECT_FWD, payload);
+        } else if let Some(m) = QueuedMsg::new(CMD_CHAN_ELECT_FWD, Lane::Delta, payload.as_bytes())
+        {
+            queue::enqueue(client, m);
+        }
+    }
+}
+
+/// ELECT_DO follows the same mode broadcasts as ELECT_FWD on each hop.
 fn send_do(state: &mut HubState, fd: i32, serial: u64, kind: &str, payload: &str) -> bool {
     if kind != "mode" {
         return send_peer(state, fd, serial, CMD_CHAN_ELECT_DO, payload);
@@ -375,6 +416,9 @@ fn probe_local(state: &mut HubState, ei: usize) {
         if bots.len() >= MAX_CLIENTS {
             break;
         }
+        if state.clients[ci].superseded {
+            continue;
+        }
         if state.clients[ci].id == requester {
             continue; // it cannot help itself
         }
@@ -462,6 +506,7 @@ fn try_local(state: &mut HubState, ei: usize) -> bool {
             e.bots[bi].reason = "unreachable".into();
             continue;
         }
+        reset_who(e);
         e.doing = uuid;
         e.phase = ChanElectPhase::LocalDo;
         e.phase_at = now();
@@ -569,8 +614,25 @@ fn who_num(s: &[u8]) -> i64 {
     v
 }
 
+/// CW-1: each invalid UTF-8 byte becomes '?' on its own, as C's console
+/// sanitizer prints it (`from_utf8_lossy` would give U+FFFD for a sequence).
 fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+    let mut out = String::with_capacity(b.len());
+    let mut rest = b;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let v = e.valid_up_to();
+                out.push_str(&String::from_utf8_lossy(&rest[..v]));
+                out.push('?');
+                rest = &rest[v + 1..];
+            }
+        }
+    }
 }
 
 /// irssi order: ops, halfops, voices, the rest; A-Z ignoring ASCII case
@@ -670,7 +732,7 @@ fn who_answer(
     r.kvb("modes_known", f1 == b"1");
     r.kv("modes", &lossy(&modes));
     r.kvi("limit", who_num(&f2));
-    r.kv("key", &lossy(&key));
+    r.kv("key", &zeroize::Zeroizing::new(lossy(&key)));
     crypto::wipe(&mut key);
     let capped = who_line(body, b'C').is_some_and(|v| who_field(v, 1, false, 24) == b"1");
     // the members: N|@a %b +c d ... (any number of N lines)
@@ -779,11 +841,7 @@ pub fn process_who(state: &mut HubState, ci: usize, payload: &str) {
     }
     let e = &mut state.chan_elections[ei];
     if seq == 0 {
-        crypto::wipe(&mut e.who_buf);
-        e.who_buf.clear();
-        e.who_seq = 0;
-        e.who_done = false;
-        e.who_bad = false;
+        reset_who(e);
     }
     if e.who_bad {
         return;
@@ -801,7 +859,8 @@ pub fn process_who(state: &mut HubState, ci: usize, payload: &str) {
         return;
     }
     if e.who_buf.capacity() < CHAN_WHO_MAX + 1 {
-        e.who_buf.reserve_exact(CHAN_WHO_MAX + 1 - e.who_buf.len());
+        let extra = CHAN_WHO_MAX + 1 - e.who_buf.len();
+        e.who_buf.reserve_exact(extra);
     }
     e.who_buf.extend_from_slice(body.as_bytes());
     e.who_seq += 1;
@@ -863,7 +922,7 @@ fn finish(
         batch_finish(state, ei);
         return;
     }
-    let e = state.chan_elections[ei].clone();
+    let e = std::mem::take(&mut state.chan_elections[ei]);
     let asked = e.bots.len() as i64 + e.hubs.iter().map(|h| h.asked).sum::<i64>();
     let hubs = 1 + e.hubs.len() as i64;
     let ok = status == "ok";
@@ -1170,7 +1229,6 @@ fn finish(
     if e.flooded {
         end_send(state, &e.id, None); // the relays free their copies
     }
-    release(state, ei);
 }
 
 /// A relay hub's report back toward the origin.
@@ -1279,6 +1337,7 @@ fn try_hub(state: &mut HubState, ei: usize) {
                 t.st = b'd';
             }
         }
+        reset_who(e);
         e.doing = uuid;
         e.phase = ChanElectPhase::MeshDo;
         e.phase_at = now();
@@ -1322,6 +1381,7 @@ fn new_local_bot(state: &HubState, ei: usize) -> bool {
     state.clients.iter().any(|c| {
         c.typ == ClientType::Bot
             && c.authenticated
+            && !c.superseded
             && c.id != e.requester
             && target(e, &c.id).is_none()
             && !e.bots.iter().any(|b| b.uuid == c.id)
@@ -1376,11 +1436,7 @@ fn local_exhausted(state: &mut HubState, ei: usize) {
         ),
         MAX_MASK_LEN + 320,
     );
-    for i in 0..state.clients.len() {
-        if state.clients[i].typ == ClientType::Hub && state.clients[i].authenticated {
-            queue::send_urgent(&mut state.clients[i], CMD_CHAN_ELECT_FWD, &fwd);
-        }
-    }
+    send_fwd(state, -1, e.kind == "mode", &fwd);
     let e = &mut state.chan_elections[ei];
     e.flooded = true;
     e.phase = ChanElectPhase::MeshWait;
@@ -1419,6 +1475,8 @@ fn start_x(
     let ei = alloc(state, own, kind, channel)?;
     let id = crate::opflow::generate_request_id();
     if kind == "key" && !add_pending_chan_request(state, &id, requester, kind, channel, -1) {
+        // alloc counted it; the election never ran (HL4-12)
+        crate::stats::el_start_undo();
         return None;
     }
     forward_seen_check_and_add(state, &id);
@@ -1685,20 +1743,20 @@ pub fn process_elect_fwd(state: &mut HubState, ci: usize, payload: &str) {
         return; // another path got here first
     }
     let own = own_requester(state, &requester);
+    let mode = kind == "mode";
     let Some(ei) = alloc(state, own, &kind, &channel) else {
+        if kind == "key" {
+            return;
+        }
         // logged; the origin hears no answer from us, but the hubs behind us
         // still get the question
-        for i in 0..state.clients.len() {
-            let c = &state.clients[i];
-            if c.typ == ClientType::Hub && c.authenticated && c.fd != fd {
-                queue::send_urgent(&mut state.clients[i], CMD_CHAN_ELECT_FWD, payload);
-            }
-        }
+        send_fwd(state, fd, mode, payload);
         return;
     };
     // A key travels home as CHAN_REPLY through the pending table, hop by hop.
-    if kind == "key" {
-        add_pending_chan_request(state, &id, &requester, &kind, &channel, fd);
+    if kind == "key" && !add_pending_chan_request(state, &id, &requester, &kind, &channel, fd) {
+        crate::stats::el_start_undo();
+        return;
     }
     {
         let e = &mut state.chan_elections[ei];
@@ -1712,12 +1770,7 @@ pub fn process_elect_fwd(state: &mut HubState, ci: usize, payload: &str) {
         e.nick = nick;
         e.hostmask = hostmask;
     }
-    for i in 0..state.clients.len() {
-        let c = &state.clients[i];
-        if c.typ == ClientType::Hub && c.authenticated && c.fd != fd {
-            queue::send_urgent(&mut state.clients[i], CMD_CHAN_ELECT_FWD, payload);
-        }
-    }
+    send_fwd(state, fd, mode, payload);
     probe_local(state, ei);
     let e = &state.chan_elections[ei];
     crate::hlog_debug!(
@@ -2024,6 +2077,7 @@ pub fn tick(state: &mut HubState, t: i64) {
                     continue;
                 }
                 let e = &mut state.chan_elections[ei];
+
                 let doing = std::mem::take(&mut e.doing);
                 for b in e.bots.iter_mut().filter(|b| b.uuid == doing) {
                     b.reason = "no answer".into();

@@ -500,6 +500,26 @@ pub fn chan_change(
 ) -> Option<usize> {
     let ts = next_ts(state, uuid);
     let star = chan == "*";
+    // HA-1: decide before the first record is stored, so a failure leaves the
+    // local table as it was: a stamp that cannot be written, or not enough
+    // room for the records this change creates (the channel's own, and the
+    // "*" a channel-bound oper carries).  (C's third term, a del of "*" with
+    // chan != "*", can never hold.)
+    if crate::state::ts_ahead(ts) {
+        return None;
+    }
+    {
+        let mut need = 0;
+        if uchan_find(state, uuid, chan).is_none() {
+            need += 1;
+        }
+        if add && !star && uchan_find(state, uuid, "*").is_none() {
+            need += 1;
+        }
+        if state.uchan_records.len() + need > MAX_HUB_CHAN_BINDS {
+            return None;
+        }
+    }
     let mut n = 0;
     let mut emit = |state: &mut HubState, c: &str, act: bool, out: &mut String| -> bool {
         if !uchan_put(state, uuid, c, act, ts) {
@@ -565,6 +585,7 @@ fn adrop_match(state: &HubState, uuid: &str, ts: i64) -> bool {
 /// 'a').  Returns the sync lines for the peers (None when nothing was
 /// restored) and how many admins came back.  C `hub_admin_floor_restore`.
 pub fn admin_floor_restore(state: &mut HubState, from: &str) -> Option<(String, usize)> {
+    state.floor_retry = false;
     let mut cand: Vec<(usize, i64)> = Vec::new();
     let mut newest = 0i64;
     for (i, u) in state.user_records.iter().enumerate() {
@@ -607,21 +628,46 @@ pub fn admin_floor_restore(state: &mut HubState, from: &str) -> Option<(String, 
             continue;
         }
         let was_del = !state.user_records[ci].is_active;
-        let mut lost_a = false;
         let uuid = state.user_records[ci].uuid.clone();
+        let del_ts = state.user_records[ci].timestamp;
+        let dropped_mask = |mr: &crate::state::MaskRecord| {
+            !mr.is_active
+                && mr.uuid == uuid
+                && mr.timestamp >= del_ts.saturating_sub(2)
+                && mr.timestamp <= del_ts.saturating_add(2)
+        };
+        if was_del
+            && (crate::state::ts_ahead(del_ts.saturating_add(1))
+                || state.mask_records.iter().any(|m| {
+                    dropped_mask(m) && crate::state::ts_ahead(m.timestamp.saturating_add(1))
+                }))
+        {
+            state.floor_retry = true;
+            continue;
+        }
+        // Finish the only fallible write before reviving the user or masks.
+        let lost_a = !user_flags(state, &uuid).contains('a');
+        let flag = if lost_a {
+            let Some(k) = uflag_find(state, &uuid) else {
+                continue;
+            };
+            let ts = state.uflag_records[k].timestamp;
+            if !uflag_put(state, &uuid, "a", ts.saturating_add(1)) {
+                state.floor_retry = true;
+                continue;
+            }
+            Some(k)
+        } else {
+            None
+        };
         if was_del {
-            let del_ts = state.user_records[ci].timestamp;
             let u = &mut state.user_records[ci];
             u.is_active = true;
             u.timestamp = del_ts.saturating_add(1);
             out.push_str(&crate::config::format_user_record(u));
             // the masks this delete dropped (DEL_ADMIN stamps them with it)
             for mr in state.mask_records.iter_mut() {
-                if mr.is_active
-                    || mr.uuid != uuid
-                    || mr.timestamp < del_ts - 2
-                    || mr.timestamp > del_ts.saturating_add(2)
-                {
+                if !dropped_mask(mr) {
                     continue;
                 }
                 mr.is_active = true;
@@ -632,15 +678,8 @@ pub fn admin_floor_restore(state: &mut HubState, from: &str) -> Option<(String, 
                 ));
             }
         }
-        if !user_flags(state, &uuid).contains('a')
-            && let Some(k) = uflag_find(state, &uuid)
-        {
-            // back to "a": it held 'a', which covers every other letter
-            let ts = state.uflag_records[k].timestamp;
-            if uflag_put(state, &uuid, "a", ts.saturating_add(1)) {
-                lost_a = true;
-                out.push_str(&format_uflag(&state.uflag_records[k]));
-            }
+        if let Some(k) = flag {
+            out.push_str(&format_uflag(&state.uflag_records[k]));
         }
         restored += 1;
         crate::hlog_warning!(
@@ -655,7 +694,49 @@ pub fn admin_floor_restore(state: &mut HubState, from: &str) -> Option<(String, 
             }
         );
     }
+    if restored == 0 {
+        return None;
+    }
     state.config_dirty = true;
     state.floor_warned = false;
     Some((out, restored))
+}
+
+#[test]
+fn floor_defers_before_reviving_deleted_admin() {
+    let mut s = HubState::new();
+    let id = "00000000-0000-0000-0000-000000000001";
+    s.user_records.push(crate::state::UserRecord {
+        uuid: id.into(),
+        typ: 'a',
+        timestamp: 10,
+        ..Default::default()
+    });
+    s.mask_records.push(crate::state::MaskRecord {
+        uuid: id.into(),
+        timestamp: 10,
+        ..Default::default()
+    });
+    assert!(uflag_put(&mut s, id, "a", 1));
+    assert!(uflag_put(&mut s, id, "", 10));
+    let future = crate::cstr::now() + LWW_MAX_FUTURE + 30;
+    s.uflag_records[0].timestamp = future;
+    s.adrop[0].1 = future;
+    s.config_dirty = false;
+    assert!(admin_floor_restore(&mut s, "test").is_none());
+    assert!(
+        s.floor_retry
+            && !s.config_dirty
+            && !s.user_records[0].is_active
+            && !s.mask_records[0].is_active
+    );
+    s.uflag_records[0].timestamp = 10;
+    s.adrop[0].1 = 10;
+    assert_eq!(admin_floor_restore(&mut s, "retry").unwrap().1, 1);
+    assert!(
+        !s.floor_retry
+            && s.user_records[0].is_active
+            && s.mask_records[0].is_active
+            && user_flags(&s, id) == "a"
+    );
 }

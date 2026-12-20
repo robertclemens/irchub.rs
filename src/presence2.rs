@@ -90,7 +90,9 @@ pub const P2_JUMP_TRUST_MS: i64 = P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000;
 // ---- Presence v2 detail (G1, 2.5.5) -- C hub.h: one item per entity of
 // each origin (h hub, l peer link, b bot, i its IRC link, j its channels),
 // counted in a per-origin iseq; only on links whose peer's own S said caps d.
-pub const P2_CAPS_SELF: &str = "d,g"; // d: detail (G1); g: global ACL (2.5.7)
+/// d: detail (G1); g: global ACL (2.5.7); v: HUBv4 hello (2.5.7, pins the
+/// peer).
+pub const P2_CAPS_SELF: &str = "d,g,v";
 /// b has 9; room for later fields.
 pub const P2_BODY_FIELDS_MAX: usize = 12;
 /// The longest: a j body.
@@ -223,6 +225,10 @@ pub struct P2State {
     pub c_dbad: u64,
     pub c_dstorms: u64,
     pub c_dviews: u64,
+    /// P2-3: digest of the live state `own` was last rebuilt from; the
+    /// refresh skips the rebuild while it holds (`own_dg_ok`).
+    pub own_dg: u64,
+    pub own_dg_ok: bool,
 }
 
 /// The clock the timers here keep (hub stats turns them into seconds left);
@@ -517,14 +523,20 @@ pub fn caps_has(caps: &str, cap: &str) -> bool {
 
 /// 2.5.7: the hubs whose presence record lacks capability `cap` (g = global
 /// ACL), names comma-separated, at most `outcap - 1` bytes (C
-/// `hub_p2_hubs_without`, 256-byte buffer).  Their count and the text.
+/// `hub_p2_hubs_without`, 256-byte buffer).  Their count and the text.  A
+/// record already dropped from the mesh view (unreachable past its grace) is
+/// no hub of the network now: a deleted or vanished peer's is never named.
 pub fn hubs_without(state: &HubState, cap: &str, outcap: usize) -> (usize, String) {
     let mut out = String::new();
     let mut n = 0;
     let Some(p) = state.p2.as_ref() else {
         return (0, out);
     };
-    for r in p.recs.iter().filter(|r| !caps_has(&r.caps, cap)) {
+    for r in p
+        .recs
+        .iter()
+        .filter(|r| !r.purged && !caps_has(&r.caps, cap))
+    {
         let nm = crate::presence::mesh_hub_find(state, &r.origin)
             .map(|i| state.mesh_hubs[i].name.as_str())
             .filter(|s| !s.is_empty())
@@ -859,22 +871,32 @@ fn dbucket_refill(p: &mut P2State, now: i64) {
 }
 
 /// One own item change: apply, iseq++, one I (ttl 16) to every linked
-/// d-peer, or the detail storm when the bucket is empty.
-fn d_emit(state: &mut HubState, op: u8, del: bool, id: &str, body: &str) {
-    let Some(p) = state.p2.as_mut() else { return };
+/// d-peer (`peers`: `linked`, worked out once by the caller), or the detail
+/// storm when the bucket is empty.  False when it could not be applied.
+fn d_emit(
+    state: &mut HubState,
+    peers: &[(usize, String)],
+    op: u8,
+    del: bool,
+    id: &str,
+    body: &str,
+) -> bool {
+    let Some(p) = state.p2.as_mut() else {
+        return false;
+    };
     match p.own.apply(op, del, id, body) {
         None => {
             p.c_dbad += 1;
-            return;
+            return false;
         }
-        Some(false) => return,
+        Some(false) => return true,
         Some(true) => {}
     }
     p.iseq += 1;
     dbucket_refill(p, now_ms());
     if p.dstorm || p.dtokens_milli < 1000 {
         p.dstorm = true;
-        return;
+        return true;
     }
     p.dtokens_milli -= 1000;
     let frame = format!(
@@ -889,9 +911,9 @@ fn d_emit(state: &mut HubState, op: u8, del: bool, id: &str, body: &str) {
         if del { "-" } else { body }
     );
     if frame.len() >= P2_ITEM_FRAME_MAX {
-        return;
+        return true;
     }
-    for (ci, _) in linked(state) {
+    for &(ci, _) in peers {
         if state.clients[ci].p2_d {
             tx(state, ci, &frame);
         }
@@ -899,16 +921,31 @@ fn d_emit(state: &mut HubState, op: u8, del: bool, id: &str, body: &str) {
     if let Some(p) = state.p2.as_mut() {
         p.c_items += 1;
     }
+    true
 }
 
 /// Our own items, rebuilt from live state (`presence::p2_own`) and published
 /// as the differences: bot removals first (b- takes i and j along), then the
-/// other removals, then every set in list order.
+/// other removals, then every set in list order.  P2-3 (review 2026-12-13):
+/// first a digest of that live state; while it matches the last whole
+/// rebuild, nothing changed and nothing is rebuilt.
 fn detail_refresh_self(state: &mut HubState) {
+    let mut dg = 0u64;
+    crate::presence::p2_own(state, None, Some(&mut dg));
+    match state.p2.as_ref() {
+        Some(p) if p.own_dg_ok && p.own_dg == dg => return,
+        Some(_) => {}
+        None => return,
+    }
     let mut want = P2Items::default();
-    if !crate::presence::p2_own(state, &mut want) {
+    if !crate::presence::p2_own(state, Some(&mut want), None) {
+        if let Some(p) = state.p2.as_mut() {
+            p.own_dg_ok = false;
+        }
         return;
     }
+    let peers = linked(state);
+    let mut all = true;
     for pass in 0..2 {
         let gone: Vec<(u8, String)> = match state.p2.as_ref() {
             Some(p) => p
@@ -921,18 +958,23 @@ fn detail_refresh_self(state: &mut HubState) {
             None => return,
         };
         for (op, id) in gone {
-            d_emit(state, op, true, &id, "-");
+            all = d_emit(state, &peers, op, true, &id, "-") && all;
         }
     }
     for it in &want.v {
-        d_emit(state, it.op, false, &it.id, &it.body);
+        all = d_emit(state, &peers, it.op, false, &it.id, &it.body) && all;
+    }
+    // a change that could not be applied is tried again next refresh
+    if let Some(p) = state.p2.as_mut() {
+        p.own_dg = dg;
+        p.own_dg_ok = all;
     }
 }
 
 /// A detail claim about ourselves (I, N, U/V entry).
 fn dself_claim(state: &mut HubState, e: u64, is: u64) {
     let Some(p) = state.p2.as_mut() else { return };
-    if e >= P2_EPOCH_MAX || is >= P2_SEQ_MAX / 2 {
+    if e >= P2_EPOCH_MAX / 2 || is >= P2_SEQ_MAX / 2 {
         return;
     }
     if e > p.me.epoch {
@@ -1019,10 +1061,8 @@ fn rx_item(state: &mut HubState, from: usize, f: &[&str]) {
         return dself_claim(state, e, is);
     }
     let Some(ri) = rec_get(p, f[1]) else { return };
-    if !dseen_new(&mut p.ds[ri], e, is) {
-        p.c_ddups += 1;
-        return;
-    }
+    // P2-2: the stale and jump checks come first, as in rx_delta: a forged
+    // far-ahead frame must not move the dedupe window before it is refused.
     if e < p.ds[ri].d_epoch {
         p.c_dstale += 1;
         return;
@@ -1031,6 +1071,10 @@ fn rx_item(state: &mut HubState, from: usize, f: &[&str]) {
         return;
     }
     let Some(p) = state.p2.as_mut() else { return };
+    if !dseen_new(&mut p.ds[ri], e, is) {
+        p.c_ddups += 1;
+        return;
+    }
     let d = &mut p.ds[ri];
     let mut changed = false;
     let mut gap = false;
@@ -1415,10 +1459,19 @@ fn take_token(p: &mut P2State, now: i64) -> bool {
 /// One published change of ours: seq moves on, and a D goes to every linked
 /// peer but `skip` while the bucket allows and no storm snapshot is pending;
 /// otherwise the change stays silent and the next snapshot carries it.
-fn publish(state: &mut HubState, skip: Option<usize>, op: &str, id: &str, since: i64, now: i64) {
-    let peers: Vec<usize> = linked(state)
-        .into_iter()
-        .map(|(ci, _)| ci)
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    state: &mut HubState,
+    linked_now: &[(usize, String)],
+    skip: Option<usize>,
+    op: &str,
+    id: &str,
+    since: i64,
+    now: i64,
+) {
+    let peers: Vec<usize> = linked_now
+        .iter()
+        .map(|&(ci, _)| ci)
         .filter(|ci| Some(*ci) != skip)
         .collect();
     let Some(p) = state.p2.as_mut() else { return };
@@ -1445,7 +1498,10 @@ fn publish(state: &mut HubState, skip: Option<usize>, op: &str, id: &str, since:
 /// coming up gets the whole record instead.
 fn refresh_self(state: &mut HubState, skip: Option<usize>) {
     let now = now_ms();
-    let mut links: Vec<String> = linked(state).into_iter().map(|(_, u)| u).collect();
+    // P2-3: the linked set once for the whole pass (every publish below
+    // worked it out again); only what is listed as our links is capped
+    let linked_now = linked(state);
+    let mut links: Vec<String> = linked_now.iter().map(|(_, u)| u.clone()).collect();
     links.truncate(P2_MAX_LINKS);
     let mut bots: Vec<P2Bot> = Vec::new();
     for c in &state.clients {
@@ -1505,10 +1561,10 @@ fn refresh_self(state: &mut HubState, skip: Option<usize>) {
             let k = p.me.links.iter().position(|l| *l == e.id);
             if e.live && k.is_none() && p.me.links.len() < P2_MAX_LINKS {
                 p.me.links.push(e.id.clone());
-                publish(state, skip, "l+", &e.id, 0, now);
+                publish(state, &linked_now, skip, "l+", &e.id, 0, now);
             } else if let (false, Some(k)) = (e.live, k) {
                 p.me.links.remove(k);
-                publish(state, skip, "l-", &e.id, 0, now);
+                publish(state, &linked_now, skip, "l-", &e.id, 0, now);
             }
             continue;
         }
@@ -1522,10 +1578,10 @@ fn refresh_self(state: &mut HubState, skip: Option<usize>) {
                     since: e.since,
                 }),
             }
-            publish(state, skip, "b+", &e.id, e.since, now);
+            publish(state, &linked_now, skip, "b+", &e.id, e.since, now);
         } else if let (false, Some(k)) = (e.live, k) {
             p.me.bots.remove(k);
-            publish(state, skip, "b-", &e.id, 0, now);
+            publish(state, &linked_now, skip, "b-", &e.id, 0, now);
         }
     }
     // Forget entities that are gone, published and past their flap window.
@@ -1546,7 +1602,7 @@ fn refresh_self(state: &mut HubState, skip: Option<usize>) {
 /// limits are ignored, so a heal always stays well inside the sane range.
 fn self_claim(state: &mut HubState, e: u64, s: u64) {
     let Some(p) = state.p2.as_mut() else { return };
-    if e >= P2_EPOCH_MAX || s >= P2_SEQ_MAX / 2 {
+    if e >= P2_EPOCH_MAX / 2 || s >= P2_SEQ_MAX / 2 {
         return;
     }
     if e > p.me.epoch {

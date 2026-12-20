@@ -91,9 +91,22 @@ pub fn srv_get(state: &HubState, uuid: &str) -> Option<PoolSrv> {
     pool_rec::srv_parse(&state.global_entries[i].value)
 }
 
+/// The newest strike of a record (HP-4: slot 0 may be cleared or expired
+/// while the others are fresh, so `at[0]` says nothing about its age).
+fn strikes_newest(p: &PoolStrikes) -> i64 {
+    let mut t = 0;
+    for i in 0..POOL_STRIKE_BOTS {
+        if !p.bot[i].is_empty() && p.at[i] > t {
+            t = p.at[i];
+        }
+    }
+    t
+}
+
 fn strikes_for<'a>(st: &'a mut [PoolStrikes], uuid: &str) -> &'a mut PoolStrikes {
     let mut free_slot = None;
     let mut oldest = 0;
+    let mut oldest_at = strikes_newest(&st[0]);
     for (i, p) in st.iter().enumerate() {
         if p.uuid == uuid {
             return &mut st[i];
@@ -101,8 +114,10 @@ fn strikes_for<'a>(st: &'a mut [PoolStrikes], uuid: &str) -> &'a mut PoolStrikes
         if p.uuid.is_empty() && free_slot.is_none() {
             free_slot = Some(i);
         }
-        if p.at[0] < st[oldest].at[0] {
+        let pa = strikes_newest(p);
+        if pa < oldest_at {
             oldest = i;
+            oldest_at = pa;
         }
     }
     let p = &mut st[free_slot.unwrap_or(oldest)];
@@ -133,7 +148,9 @@ fn strike(state: &mut HubState, uuid: &str, who: &str, now: i64) -> (usize, bool
     let slot = slot.unwrap_or(0);
     p.bot[slot] = trunc_string(who, 64);
     p.at[slot] = now;
-    (p.bot.iter().filter(|b| !b.is_empty()).count(), added)
+    let n = p.bot.iter().filter(|b| !b.is_empty()).count();
+    order_touch(state);
+    (n, added)
 }
 
 /// hub_pool_strikes_clear().
@@ -158,9 +175,27 @@ fn linked_noted(state: &mut HubState, uuid: &str, network: &str) -> bool {
     false
 }
 
+/// Bot `who` reported entry `uuid` wrong within POOL_STRIKE_WINDOW.
+fn strike_live(state: &HubState, uuid: &str, who: &str, now: i64) -> bool {
+    state
+        .pool_strikes
+        .iter()
+        .find(|p| p.uuid == uuid)
+        .is_some_and(|p| {
+            (0..POOL_STRIKE_BOTS).any(|k| {
+                !p.bot[k].is_empty() && p.bot[k] == who && now - p.at[k] <= POOL_STRIKE_WINDOW
+            })
+        })
+}
+
 pub fn strikes_clear(state: &mut HubState, uuid: &str) {
+    let mut any = false;
     for p in state.pool_strikes.iter_mut().filter(|p| p.uuid == uuid) {
         *p = PoolStrikes::default();
+        any = true;
+    }
+    if any {
+        order_touch(state);
     }
 }
 
@@ -419,6 +454,7 @@ pub fn irc_src(state: &mut HubState, ci: usize, payload: &str) -> bool {
         return false;
     }
     state.clients[ci].bot_irc_src = src;
+    order_touch(state);
     true
 }
 
@@ -470,6 +506,9 @@ pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     c.bot_irc_network = net.to_string();
     if changed && !ent.is_empty() && !net.is_empty() && f[2] == "up" {
         learn_from_link(state, ci, ent, net);
+    }
+    if changed {
+        order_touch(state);
     }
     changed
 }
@@ -750,6 +789,8 @@ fn view_build(state: &HubState) -> Option<String> {
 
 /// s an input must hold still before a recompute.
 const ORDER_DEBOUNCE: i64 = 2;
+/// s between full looks with no event at all (HP-3).
+const ORDER_BACKSTOP: i64 = 1800;
 /// s up before an unset maxperhost is written.
 const MPH_SETTLE: i64 = 300;
 /// hosts kept for the console / the log.
@@ -807,6 +848,17 @@ pub struct OrderState {
     /// C `g_order_dirty` inverted (a fresh state is dirty).
     clean: bool,
     last_tick: i64,
+    /// HP-3 (C `g_touch` / `g_touch_seen`): bumped by `order_touch`; the
+    /// tick looks again while it differs from what it last saw.  `looked`
+    /// is false until the first look.
+    touch: u64,
+    touch_seen: u64,
+    looked: bool,
+    cfg_writes_seen: u64,
+    cfg_digest: u64,
+    full_at: i64,
+    strike_due: i64,
+    pub_seen: String,
 }
 
 struct OrdSrv {
@@ -829,6 +881,11 @@ struct OrdBot {
     rk: Vec<usize>,
     /// the order
     pos: Vec<usize>,
+    /// servers it reported wrong (wrongnet/unverified) in the last
+    /// POOL_STRIKE_WINDOW: out of its own order, so its next server is sent
+    /// at once instead of it waiting out its hold (2.5.7).  Cleared when
+    /// every server is struck: then there is nothing better to send.
+    struck: Vec<bool>,
 }
 
 fn fnv64(mut h: u64, s: &str) -> u64 {
@@ -984,7 +1041,7 @@ struct OrdIn {
 }
 
 /// The inputs, sorted, and their digest.
-fn ord_inputs(state: &HubState) -> OrdIn {
+fn ord_inputs(state: &HubState, now: i64) -> OrdIn {
     let mut srv: Vec<OrdSrv> = Vec::new();
     for e in &state.global_entries {
         if srv.len() >= MAX_POOL_SERVERS {
@@ -1027,6 +1084,13 @@ fn ord_inputs(state: &HubState) -> OrdIn {
         } else {
             None
         };
+        let mut struck: Vec<bool> = srv
+            .iter()
+            .map(|s| strike_live(state, &s.uuid, &b.uuid, now))
+            .collect();
+        if struck.iter().all(|&x| x) {
+            struck.fill(false);
+        }
         bots.push(OrdBot {
             uuid: trunc_string(&b.uuid, 64),
             origin,
@@ -1035,6 +1099,7 @@ fn ord_inputs(state: &HubState) -> OrdIn {
             first: None,
             rk: Vec::new(),
             pos: Vec::new(),
+            struck,
         });
     }
     bots.sort_by(|a, b| a.uuid.cmp(&b.uuid));
@@ -1047,6 +1112,12 @@ fn ord_inputs(state: &HubState) -> OrdIn {
         h = fnv64(fnv64(h, &s.uuid), &format!("|{}|{}\n", s.weight, s.max));
     }
     for b in &bots {
+        let st: String = b
+            .struck
+            .iter()
+            .map(|&x| if x { 'x' } else { '.' })
+            .collect();
+        h = fnv64(h, &st);
         let seat = b.seat.map_or(-1, |s| s as i64);
         h = fnv64(
             fnv64(
@@ -1071,17 +1142,21 @@ fn ord_inputs(state: &HubState) -> OrdIn {
 /// the bots before b while firsts are being given, of all of them after)
 /// stay under mph.  mph 0 = no cap.  Config only: where bots sit now filters
 /// the order a bot is sent (ord_seat_ok), never the order itself.
-fn ord_hard_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32, all_firsts: bool) -> bool {
+/// C ord_hard_ok over the bot's sibling list (HP-2, see `ord_compute`).
+fn ord_hard_ok(
+    bots: &[OrdBot],
+    sibs: &[usize],
+    s: usize,
+    mph: i32,
+    all_firsts: bool,
+    b: usize,
+) -> bool {
     if mph <= 0 {
         return true;
     }
-    let n = (0..bots.len())
-        .filter(|&o| {
-            o != b
-                && ord_siblings(&bots[o], &bots[b])
-                && (all_firsts || o < b)
-                && bots[o].first == Some(s)
-        })
+    let n = sibs
+        .iter()
+        .filter(|&&o| (all_firsts || o < b) && bots[o].first == Some(s))
         .count();
     (n as i64) < i64::from(mph)
 }
@@ -1109,11 +1184,45 @@ fn ord_seat_ok(bots: &[OrdBot], b: usize, s: usize, mph: i32) -> bool {
     (n as i64) < i64::from(mph)
 }
 
+/// HP-2: ranks depend only on (bot uuid, server uuids, weights), never on seats
+/// or maxperhost, so a reconnect wave that re-runs `ord_compute` reuses them.
+/// One cache per server-set signature (FNV-1a 64 over the servers); a changed
+/// set empties it.
+#[derive(Default)]
+struct RankCache {
+    sig: u64,
+    ranks: Vec<(String, Vec<usize>)>,
+}
+
+fn ord_srv_sig(srv: &[OrdSrv]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (s, v) in srv.iter().enumerate() {
+        h = fnv64(h, &v.uuid);
+        h ^= u64::from(v.weight as u32) + 0x100u64 * (s as u64 + 1);
+        h = h.wrapping_mul(1099511628211);
+    }
+    h ^ srv.len() as u64
+}
+
 fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
+    static RK: std::sync::Mutex<Option<RankCache>> = std::sync::Mutex::new(None);
     let ns = srv.len();
     let nb = bots.len();
+    let sig = ord_srv_sig(srv);
+    let mut guard = RK.lock().unwrap_or_else(|p| p.into_inner());
+    let cache = guard.get_or_insert_with(RankCache::default);
+    if sig != cache.sig || cache.ranks.len() > MAX_BOTS {
+        cache.sig = sig;
+        cache.ranks.clear();
+    }
     // rank: each bot's servers by score, best first (ties: server uuid).
     for b in bots.iter_mut() {
+        if let Some((_, rk)) = cache.ranks.iter().find(|(u, _)| *u == b.uuid) {
+            b.rk = rk.clone();
+            b.first = None;
+            b.pos = Vec::new();
+            continue;
+        }
         let sc: Vec<u64> = srv
             .iter()
             .map(|s| {
@@ -1137,7 +1246,24 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
         b.rk = rank;
         b.first = None;
         b.pos = Vec::new();
+        if cache.ranks.len() < MAX_BOTS {
+            // remember the ranks of this server set
+            cache.ranks.push((b.uuid.clone(), b.rk.clone()));
+        }
     }
+    drop(guard);
+    // HP-2 (review 2026-12-13, C ord_sibs_t): each bot's siblings, ascending,
+    // worked out once.  The placement loops ask "is o a sibling of b" up to
+    // nb x ns x ns x nb times (100 x 64 x 64 x 100: ~41M string compares,
+    // about 120 ms per order at that size); with the lists they visit only
+    // the siblings.  Same answers, same orders.
+    let sibs: Vec<Vec<usize>> = (0..nb)
+        .map(|b| {
+            (0..nb)
+                .filter(|&o| o != b && ord_siblings(&bots[o], &bots[b]))
+                .collect()
+        })
+        .collect();
     let wsum: i64 = srv.iter().map(|s| i64::from(s.weight)).sum();
     let mut load = vec![0i64; ns];
     // the share: floor(nb * w / W) each (capped by max), and the bots that
@@ -1166,10 +1292,13 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
         let mut pick: [Option<usize>; 5] = [None; 5];
         for r in 0..ns {
             let s = bots[b].rk[r];
-            if !ord_hard_ok(bots, b, s, mph, false) {
+            if bots[b].struck[s] || !ord_hard_ok(bots, &sibs[b], s, mph, false, b) {
                 continue;
             }
-            let sib = (0..b).any(|o| ord_siblings(&bots[o], &bots[b]) && bots[o].first == Some(s));
+            let sib = sibs[b]
+                .iter()
+                .take_while(|&&o| o < b)
+                .any(|&o| bots[o].first == Some(s));
             let max = i64::from(srv[s].max);
             let room = srv[s].max <= 0 || load[s] < max;
             let under = load[s] < base[s] || (load[s] == base[s] && extra > 0 && room);
@@ -1220,8 +1349,8 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
         used[f] = true;
         for r in 0..ns {
             let s = bots[b].rk[r];
-            if !used[s] && !ord_hard_ok(bots, b, s, mph, true) {
-                used[s] = true; // over maxperhost: never in its order
+            if !used[s] && (bots[b].struck[s] || !ord_hard_ok(bots, &sibs[b], s, mph, true, b)) {
+                used[s] = true; // over maxperhost, or reported wrong: never in its order
             }
         }
         for p in out.len()..ns {
@@ -1235,11 +1364,8 @@ fn ord_compute(srv: &[OrdSrv], bots: &mut [OrdBot], mph: i32) {
                     continue;
                 }
                 let (mut held, mut close) = (false, false);
-                for o in 0..b {
-                    if !ord_siblings(&bots[o], &bots[b])
-                        || bots[o].pos.len() <= p
-                        || bots[o].pos[p] != s
-                    {
+                for &o in sibs[b].iter().take_while(|&&o| o < b) {
+                    if bots[o].pos.len() <= p || bots[o].pos[p] != s {
                         continue;
                     }
                     held = true;
@@ -1414,7 +1540,7 @@ fn ord_mph_settle(state: &mut HubState, now: i64, ns: usize, nb: usize, need: i3
 /// Recompute when the inputs changed and held still; true when any order
 /// changed (the caller pushes configs).
 fn ord_refresh(state: &mut HubState, now: i64) -> bool {
-    let mut inp = ord_inputs(state);
+    let mut inp = ord_inputs(state, now);
     let os = &mut state.pool_order;
     if inp.digest != os.input {
         os.input = inp.digest;
@@ -1494,14 +1620,91 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
 /// hub_pool_order_tick(): once a second, recompute the bots' server orders
 /// when their inputs changed (debounced) and owe every bot a config push when
 /// one did.
+///
+/// HP-3 (review 2026-12-13), as hub_pool.c: looked at again only when an
+/// input may have moved -- `order_touch` (bot links, the roster, strikes), a
+/// config change (config_dirty or a new config_writes count, confirmed by
+/// `ord_cfg_digest`), a strike leaving POOL_STRIKE_WINDOW, a new public
+/// address -- or ORDER_BACKSTOP after the last look.
 pub fn order_tick(state: &mut HubState, now: i64) {
     if now == state.pool_order.last_tick {
         return;
     }
     state.pool_order.last_tick = now;
+    let os = &state.pool_order;
+    let mut look = !os.clean
+        || !os.looked
+        || os.touch != os.touch_seen
+        || now - os.full_at >= ORDER_BACKSTOP
+        || (os.strike_due != 0 && now >= os.strike_due)
+        || os.pub_seen != state.public_ip;
+    let mut cfg = os.cfg_digest;
+    if look || state.config_dirty || state.config_writes != os.cfg_writes_seen {
+        cfg = ord_cfg_digest(state);
+        look = look || cfg != state.pool_order.cfg_digest;
+        state.pool_order.cfg_writes_seen = state.config_writes;
+    }
+    if !look {
+        return;
+    }
+    let due = strike_next_due(state, now);
+    let os = &mut state.pool_order;
+    os.looked = true;
+    os.touch_seen = os.touch;
+    os.cfg_digest = cfg;
+    os.full_at = now;
+    os.pub_seen.clone_from(&state.public_ip);
+    os.strike_due = due;
     if ord_refresh(state, now) {
         state.bot_config_pending = true;
     }
+}
+
+/// hub_pool_order_touch(): an input of the server orders may have moved.
+pub fn order_touch(state: &mut HubState) {
+    state.pool_order.touch = state.pool_order.touch.wrapping_add(1);
+}
+
+/// C `ord_cfg_digest`: the config the orders read (servers, network,
+/// maxperhost, the bots and their h| masks).
+fn ord_cfg_digest(state: &HubState) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for e in &state.global_entries {
+        if e.key != "S" && e.key != "N" {
+            continue;
+        }
+        h = fnv64(fnv64(fnv64(h, &e.key), &e.value), "\n");
+    }
+    h = fnv64(
+        h,
+        &format!("m{}|{}\n", state.maxperhost_setting, state.maxperhost_ts),
+    );
+    for b in &state.bots {
+        h = fnv64(fnv64(h, &b.uuid), if b.is_active { "|1" } else { "|0" });
+        for e in b.entries.iter().filter(|e| e.key == "h") {
+            h = fnv64(fnv64(h, "|"), &e.value);
+        }
+        h = fnv64(h, "\n");
+    }
+    h
+}
+
+/// C `strike_next_due`: when the next live strike leaves POOL_STRIKE_WINDOW;
+/// 0 = none.
+fn strike_next_due(state: &HubState, now: i64) -> i64 {
+    let mut due = 0;
+    for p in state.pool_strikes.iter().filter(|p| !p.uuid.is_empty()) {
+        for k in 0..POOL_STRIKE_BOTS {
+            if p.bot[k].is_empty() {
+                continue;
+            }
+            let t = p.at[k] + POOL_STRIKE_WINDOW + 1;
+            if t > now && (due == 0 || t < due) {
+                due = t;
+            }
+        }
+    }
+    due
 }
 
 /// hub_pool_default_pace(): the pace gap of a network with no N| stored.
@@ -1530,6 +1733,53 @@ fn order_out<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a OrderOut> {
 /// empty when unplaced), None when it has none.
 pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a str> {
     order_out(state, bot_uuid).map(|o| o.line.as_str())
+}
+
+/// hub_pool_order_unplaced() (2.5.7 HP-1): whether a bot's computed order
+/// left it unplaced (no server under maxperhost) -- its U| line.  An empty
+/// R| is that, or a placed bot whose every server is full of its host for
+/// now.  None = no order.
+pub fn order_u(state: &HubState, bot_uuid: &str) -> Option<bool> {
+    order_out(state, bot_uuid).map(|o| o.first.is_empty())
+}
+
+/// hub_pool_addr_value() (2.5.7 PL-2): the I| value for a bot linked to this
+/// hub (pool_rec::addr_format): the ip its link comes from (bot_addr), its
+/// IRC source, the hub's public ip when that link comes from a private or
+/// link-local address (a bot on our LAN behind our NAT shows on IRC at the
+/// public ip, the loopback rule; the private ip stays too, for an ircd on the
+/// same LAN), and their FCrDNS names as cached so far (a lookup still out
+/// is '-'; its answer owes the bot a push, main.rs resolve_poll).  None when
+/// the bot is not linked here: no I|, the bot keeps the last one it was
+/// given.
+pub fn addr_value(state: &HubState, bot_uuid: &str) -> Option<String> {
+    let c = state.clients.iter().find(|k| {
+        k.typ == ClientType::Bot
+            && k.authenticated
+            && !k.retiring
+            && !k.superseded
+            && k.id == bot_uuid
+    })?;
+    let now = crate::cstr::now();
+    let mut a = pool_rec::PoolAddr {
+        ip: crate::addr::ip_canon(state.bot_addr(c))?.1,
+        ..Default::default()
+    };
+    a.ip_name = crate::resolve::fcrdns_name(&a.ip, now).unwrap_or_default();
+    if !c.bot_irc_src.is_empty()
+        && let Some((_, src)) = crate::addr::ip_canon(&c.bot_irc_src)
+    {
+        a.src_name = crate::resolve::fcrdns_name(&src, now).unwrap_or_default();
+        a.src = src;
+    }
+    if !state.public_ip.is_empty()
+        && pool_rec::ip_private(&c.ip)
+        && let Some((_, p)) = crate::addr::ip_canon(&state.public_ip)
+    {
+        a.pub_name = crate::resolve::fcrdns_name(&p, now).unwrap_or_default();
+        a.pub_ip = p;
+    }
+    pool_rec::addr_format(&a)
 }
 
 /// hub_pool_order_first(): a bot's first server ("" = unplaced) and its slot
@@ -1993,10 +2243,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strikes_evict_by_newest_strike() {
+        // HP-4: slot 0 of a busy record is cleared while its other slots are fresh
+        let mut st: Vec<PoolStrikes> = (0..4).map(|_| PoolStrikes::default()).collect();
+        for (i, p) in st.iter_mut().enumerate() {
+            p.uuid = format!("u{i}");
+            p.bot[1] = "b".to_string();
+            p.at[1] = 100 + i as i64 * 10;
+        }
+        st[0].at[1] = 500; // record 0 is the freshest, though its slot 0 is empty
+        let n = strikes_for(&mut st, "new");
+        assert_eq!(n.uuid, "new");
+        assert!(st.iter().any(|p| p.uuid == "u0"), "freshest record kept");
+        assert!(!st.iter().any(|p| p.uuid == "u1"), "oldest record evicted");
+    }
+
+    #[test]
     fn consts_mirror_pool_rec() {
         assert_eq!(POOL_N_LINE_MAX_CFG, pool_rec::POOL_N_LINE_MAX);
         assert_eq!(POOL_S_LINE_MAX_CFG, pool_rec::POOL_S_LINE_MAX);
         assert_eq!(POOL_R_LINE_MAX_CFG, pool_rec::POOL_R_LINE_MAX);
+        assert_eq!(POOL_IU_LINES_MAX_CFG, pool_rec::POOL_IU_LINES_MAX);
         assert_eq!(POOL_VIEW_LINE_MAX, POOL_UUID_LEN + 32);
     }
 
@@ -2038,6 +2305,7 @@ mod tests {
                 first: None,
                 rk: Vec::new(),
                 pos: Vec::new(),
+                struck: vec![false; srv.len()],
             })
             .collect();
         ord_compute(&srv, &mut bots, mph);
@@ -2137,7 +2405,45 @@ mod tests {
         let firsts: i64 = su.iter().map(|u| order_first_count(&s, u)).sum();
         assert_eq!(firsts, 5);
         let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
-        assert!(p.contains(&format!("R|{}|0\n", order_line(&s, VEC_BOTS[0].0).unwrap())));
+        let r = format!("R|{}|0\n", order_line(&s, VEC_BOTS[0].0).unwrap());
+        // U| (2.5.7 HP-1) right after its R|: placed; no I| while not linked
+        assert!(p.contains(&format!("{r}U|0|0\n")), "{p}");
+        assert!(!p.contains("\nI|"));
+        // I| (2.5.7 PL-2): linked here, from a TEST-NET address (no FCrDNS
+        // name) with an IRC source, IPv4-mapped source canonical
+        let mut c = crate::state::HubClient::new_detached(9, "203.0.113.7", MAX_BUFFER);
+        c.typ = ClientType::Bot;
+        c.authenticated = true;
+        c.id = VEC_BOTS[0].0.into();
+        c.bot_irc_src = "::ffff:198.51.100.4".into();
+        s.clients.push(c);
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
+        assert!(
+            p.contains("\nI|203.0.113.7|-|198.51.100.4|-|-|-|0\n"),
+            "{p}"
+        );
+        // loopback link: the hub's public address
+        s.clients[0].ip = "127.0.0.1".into();
+        s.public_ip = "192.0.2.1".into();
+        s.clients[0].bot_irc_src.clear();
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
+        assert!(p.contains("\nI|192.0.2.1|-|-|-|-|-|0\n"), "{p}");
+        // PL-2 private / link-local link: the hub's public ip too, the
+        // private ip kept (an ircd on the same LAN sees that one)
+        s.clients[0].ip = "192.168.7.9".into();
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
+        assert!(p.contains("\nI|192.168.7.9|-|-|-|192.0.2.1|-|0\n"), "{p}");
+        s.clients[0].ip = "::ffff:100.64.0.9".into();
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
+        assert!(p.contains("\nI|100.64.0.9|-|-|-|192.0.2.1|-|0\n"), "{p}");
+        // ... and without a public ip known: as loopback, the link ip alone
+        s.public_ip.clear();
+        let p = storage::generate_bot_payload(&s, VEC_BOTS[0].0);
+        assert!(p.contains("\nI|100.64.0.9|-|-|-|-|-|0\n"), "{p}");
+        s.public_ip = "192.0.2.1".into();
+        s.clients[0].retiring = true;
+        assert!(addr_value(&s, VEC_BOTS[0].0).is_none());
+        s.clients.clear();
         // same input: no recompute counts as a change
         s.bot_config_pending = false;
         order_tick(&mut s, 1010);
@@ -2163,6 +2469,7 @@ mod tests {
             first: None,
             rk: Vec::new(),
             pos: Vec::new(),
+            struck: Vec::new(),
         };
         assert!(ord_siblings(
             &mk("", "10.0.0.7"),
@@ -2177,6 +2484,41 @@ mod tests {
             &mk("b.example", "10.0.0.8")
         ));
         assert!(!ord_siblings(&mk("", ""), &mk("", "")));
+    }
+
+    #[test]
+    fn struck_server_leaves_the_reporters_order() {
+        let srv: Vec<OrdSrv> = VEC_SRV
+            .iter()
+            .map(|(u, _, _)| OrdSrv {
+                uuid: (*u).into(),
+                weight: 1,
+                max: 0,
+            })
+            .collect();
+        let mk = |struck: Vec<bool>| OrdBot {
+            uuid: VEC_BOTS[0].0.into(),
+            origin: "1.2.3.4".into(),
+            src: String::new(),
+            seat: None,
+            first: None,
+            rk: Vec::new(),
+            pos: Vec::new(),
+            struck,
+        };
+        let mut free = vec![mk(vec![false; srv.len()])];
+        ord_compute(&srv, &mut free, 0);
+        let first = free[0].first.expect("placed");
+        assert_eq!(free[0].pos.len(), srv.len());
+        // the bot reported its first wrong: the next server leads, that one is gone
+        let mut st = vec![false; srv.len()];
+        st[first] = true;
+        let mut hit = vec![mk(st)];
+        ord_compute(&srv, &mut hit, 0);
+        assert_ne!(hit[0].first, Some(first));
+        assert!(!hit[0].pos.contains(&first));
+        assert_eq!(hit[0].pos.len(), srv.len() - 1);
+        assert_eq!(hit[0].first, Some(free[0].pos[1]));
     }
 
     #[test]
@@ -2200,6 +2542,7 @@ mod tests {
                     first: None,
                     rk: Vec::new(),
                     pos: Vec::new(),
+                    struck: vec![false; srv.len()],
                 })
                 .collect()
         };

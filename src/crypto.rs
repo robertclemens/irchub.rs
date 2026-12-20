@@ -90,14 +90,14 @@ pub fn gcm_encrypt_detached(
     pt: &[u8],
 ) -> Option<(Vec<u8>, [u8; GCM_TAG_LEN])> {
     let c = cipher(key)?;
-    let mut buf = pt.to_vec();
+    let mut buf = Zeroizing::new(pt.to_vec());
     let nonce = Nonce::try_from(&iv[..]).ok()?;
     let tag = c
         .encrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into())
         .ok()?;
     let mut t = [0u8; GCM_TAG_LEN];
     t.copy_from_slice(&tag);
-    Some((buf, t))
+    Some((std::mem::take(&mut *buf), t))
 }
 
 /// Inverse of [`gcm_encrypt_detached`]; None on a bad tag (nothing is
@@ -296,7 +296,14 @@ pub fn sha256_file_hex(path: &str) -> Option<String> {
 }
 
 pub fn b64_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let v = Zeroizing::new(LENIENT.decode(s.as_bytes()).ok()?);
+    // HK-1: like C's base64_decode, space, tab, CR and LF are skipped; the
+    // stripped copy is wiped on drop.
+    let clean: Zeroizing<Vec<u8>> = Zeroizing::new(
+        s.bytes()
+            .filter(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+            .collect(),
+    );
+    let v = Zeroizing::new(LENIENT.decode(clean.as_slice()).ok()?);
     if v.is_empty() {
         return None;
     }
@@ -394,24 +401,28 @@ pub fn key_fingerprint_b64(b64: &str) -> String {
     }
 }
 
-/// hub_seal_send: seal `plain` to a recipient X25519 public key under an
-/// ephemeral key.  Returns (frame, session_key); the frame is
-/// eph_pub(32) || iv(12) || ct || tag(16) and the session key is what both
-/// sides use for every frame afterwards.
+/// hub_seal_send: seal `plain` to a recipient X25519 public key under the
+/// caller's ephemeral keypair (2.5.7 HM-1: made first by
+/// [`gen_ephemeral_x25519`] = C hub_seal_eph_new, so the v4 hello signature
+/// covers its public half; the caller's `Key32` wipes the private half).
+/// Returns (frame, session_key); the frame is eph_pub(32) || iv(12) || ct ||
+/// tag(16) and the session key is what both sides use for every frame
+/// afterwards.
 pub fn seal_send(
     recipient_x_pub: &[u8; 32],
+    eph_priv: &[u8; 32],
+    eph_pub: &[u8; 32],
     plain: &[u8],
     info: &[u8],
 ) -> Option<(Vec<u8>, Key32)> {
-    let (eph_priv, eph_pub) = gen_ephemeral_x25519()?;
-    let shared = x25519_derive(&eph_priv, recipient_x_pub)?;
+    let shared = x25519_derive(eph_priv, recipient_x_pub)?;
     let mut session_key = Zeroizing::new([0u8; 32]);
-    if !hkdf_sha256(shared.as_ref(), &eph_pub, info, session_key.as_mut()) {
+    if !hkdf_sha256(shared.as_ref(), eph_pub, info, session_key.as_mut()) {
         return None;
     }
     let (body, tag) = aes_gcm_encrypt(plain, session_key.as_ref())?;
     let mut out = Vec::with_capacity(32 + body.len() + GCM_TAG_LEN);
-    out.extend_from_slice(&eph_pub);
+    out.extend_from_slice(eph_pub);
     out.extend_from_slice(&body);
     out.extend_from_slice(&tag);
     Some((out, session_key))
@@ -474,6 +485,19 @@ pub fn fsync_parent(path: &str) -> bool {
 mod tests {
 
     #[test]
+    fn b64_decode_skips_whitespace_and_missing_padding() {
+        // HK-1
+        let want = b64_decode("aGVsbG8gd29ybGQ=").unwrap();
+        assert_eq!(&**want, b"hello world");
+        assert_eq!(
+            &**b64_decode("aGVs bG8g\td29y\r\nbGQ=").unwrap(),
+            b"hello world"
+        );
+        assert_eq!(&**b64_decode("aGVsbG8gd29ybGQ").unwrap(), b"hello world");
+        assert!(b64_decode(" \n").is_none());
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "Miri cannot model fsync on a directory")]
     fn fsync_parent_syncs_the_holding_dir() {
         assert!(fsync_parent("Cargo.toml")); // no slash: "."
@@ -515,7 +539,9 @@ mod tests {
         let (_, x_priv) = split_priv(&priv64);
         let (_, x_pub) = pub_halves(&pub64);
         let info = b"irchub-peer-session-v1";
-        let (frame, k1) = seal_send(&x_pub, b"HUBv3|uuid|7000", info).unwrap();
+        let (eph_priv, eph_pub) = gen_ephemeral_x25519().unwrap();
+        let (frame, k1) = seal_send(&x_pub, &eph_priv, &eph_pub, b"HUBv3|uuid|7000", info).unwrap();
+        assert_eq!(&frame[..32], &eph_pub);
         let (pt, k2) = seal_open(&x_priv, &frame, info).unwrap();
         assert_eq!(pt.as_slice(), b"HUBv3|uuid|7000");
         assert_eq!(k1.as_ref(), k2.as_ref());

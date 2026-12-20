@@ -74,8 +74,18 @@ pub fn source_name(i: i32) -> &'static str {
         .map_or("?", |s| s.who)
 }
 
+/// 192.0.2/24, 198.51.100/24, 203.0.113/24: the documentation ranges
+/// (RFC 5737).
+fn is_doc(a: Ipv4Addr) -> bool {
+    matches!(
+        a.octets(),
+        [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+    )
+}
+
 /// A public answer only: no private, shared, loopback, link-local,
-/// multicast or reserved range.
+/// multicast, documentation or reserved range (review PI-2 added the
+/// documentation ranges).
 pub fn is_global(ip: &str) -> bool {
     let Ok(a) = ip.parse::<Ipv4Addr>() else {
         return false;
@@ -90,7 +100,15 @@ pub fn is_global(ip: &str) -> bool {
         || (o1 == 172 && (o2 & 0xf0) == 16)
         || (o1 == 192 && o2 == 168)
         || (o1 == 192 && o2 == 0 && o3 == 0)
-        || (o1 == 198 && (o2 & 0xfe) == 18))
+        || (o1 == 198 && (o2 & 0xfe) == 18)
+        || is_doc(a))
+}
+
+/// hub_pubip_keepable(): what the hub keeps as its public address -- a global
+/// one, or in a test-hooks build also a documentation address: the sandbox
+/// pin (203.0.113.10) stands for a public address without being anybody's.
+pub fn keepable(ip: &str) -> bool {
+    is_global(ip) || (cfg!(feature = "test-hooks") && ip.parse::<Ipv4Addr>().is_ok_and(is_doc))
 }
 
 fn build(i: usize, id: u16) -> Option<Vec<u8>> {
@@ -209,6 +227,11 @@ fn recv(sock: &UdpSocket, i: usize, id: u16) -> Result<Option<String>, ()> {
                 if from != SocketAddr::V4(SocketAddrV4::new(SRC[i].server, 53)) {
                     continue;
                 }
+                // PI-1: a datagram with the wrong id is noise (a spoof guess): read
+                // on; only an answer to our query with nothing usable ends this server
+                if n < 2 || u16::from_be_bytes([b[0], b[1]]) != id {
+                    continue;
+                }
                 return parse(i, id, &b[..n]).map(Some).ok_or(());
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
@@ -287,6 +310,8 @@ fn found(state: &mut HubState, pl: &mut Pl, ip: &str, src: i32, now: i64) {
     // the timestamp alone is not worth a config rewrite
     if changed {
         state.config_dirty = true;
+        // a loopback-linked bot's I| names the public address (2.5.7 PL-2)
+        state.bot_config_pending = true;
     }
 }
 
@@ -297,7 +322,7 @@ pub fn tick(state: &mut HubState, now: i64) {
             return;
         }
         pl.next = now + PUBIP_REFRESH;
-        if h != "off" && is_global(&h) {
+        if h != "off" && keepable(&h) {
             found(state, &mut pl, &h, -1, now);
         }
         return;
@@ -407,8 +432,13 @@ mod tests {
 
     #[test]
     fn global_ranges() {
-        for ip in ["8.8.8.8", "149.76.112.174", "203.0.113.10"] {
+        for ip in ["8.8.8.8", "149.76.112.174", "192.0.3.1", "203.0.114.1"] {
             assert!(is_global(ip), "{ip}");
+        }
+        // RFC 5737 (PI-2): never global; kept only as a test-hooks pin
+        for ip in ["192.0.2.77", "198.51.100.7", "203.0.113.10"] {
+            assert!(!is_global(ip), "{ip}");
+            assert_eq!(keepable(ip), cfg!(feature = "test-hooks"), "{ip}");
         }
         for ip in [
             "0.1.2.3",
@@ -477,6 +507,8 @@ mod tests {
         assert_eq!(parse(0, 1, &reply(0, 1, &[])), None, "no answers");
         let p = reply(0, 1, &[&rr(1, 1, &[192, 168, 0, 1])]);
         assert_eq!(parse(0, 1, &p), None, "private answer");
+        let d = reply(0, 1, &[&rr(1, 1, &[203, 0, 113, 10])]);
+        assert_eq!(parse(0, 1, &d), None, "documentation answer (PI-2)");
         let w = reply(0, 1, &[&rr(1, 1, &[1, 2, 3])]);
         assert_eq!(parse(0, 1, &w), None, "A of 3 bytes");
         let ch = reply(2, 1, &[&rr(16, 1, &txt("149.76.112.174"))]);

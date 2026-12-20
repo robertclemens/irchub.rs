@@ -39,8 +39,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -50,6 +49,7 @@ use base64::engine::general_purpose::{
     GeneralPurpose, GeneralPurposeConfig, STANDARD, STANDARD_NO_PAD,
 };
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -210,19 +210,48 @@ fn unb64_64(s: &[u8], out: &mut [u8; 64]) -> bool {
     }
 }
 
-/// First line of a key file, trailing CR/LF removed: fgets(cap) then cut at
-/// the first of "\r\n".
+/// First line of a key file, trailing CR/LF removed.  Read with read(2) a byte
+/// at a time straight into a wiped buffer: no buffered reader left in freed
+/// heap holding a plain private key (review KG-3), and a symlink is refused.
 fn read_key_line(path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
-    let f = match std::fs::File::open(path) {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) => {
             eprintln!("keygen: cannot open {path}: {}", strerror(&e));
             return None;
         }
     };
+    read_key_line_from(f, path, cap)
+}
+
+fn read_key_line_from(mut f: impl Read, path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
     let mut line = Zeroizing::new(Vec::with_capacity(cap));
-    let mut r = std::io::BufReader::new(f).take(cap as u64 - 1);
-    if r.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+    let mut n = 0usize;
+    let mut c = [0u8; 1];
+    loop {
+        match f.read(&mut c) {
+            Ok(0) => break,
+            Ok(_) if c[0] == b'\n' => break,
+            Ok(_) => {
+                n += 1;
+                if line.len() + 1 < cap {
+                    line.push(c[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                c.zeroize();
+                eprintln!("keygen: cannot read {path}: {}", strerror(&e));
+                return None;
+            }
+        }
+    }
+    c.zeroize();
+    if n == 0 {
         eprintln!("keygen: {path} is empty");
         return None;
     }
@@ -230,6 +259,7 @@ fn read_key_line(path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
         .iter()
         .position(|&c| matches!(c, b'\r' | b'\n' | 0))
         .unwrap_or(line.len());
+    line[end..].zeroize();
     line.truncate(end);
     Some(line)
 }
@@ -249,15 +279,91 @@ impl Drop for EchoGuard<'_> {
     }
 }
 
+/// Prompt signals, as C's tty_open/tty_read_secret.  While a prompt runs,
+/// SIGINT, SIGTERM, SIGHUP and SIGQUIT store their number in PROMPT_STOP (the
+/// EchoGuard restores the terminal, then keygen exits 128 + sig) and SIGTSTP
+/// sets PROMPT_TSTP (restore, stop, echo off again on resume; KG-2).  SIGTTIN
+/// and SIGTTOU keep their default action, so a run in the background stops
+/// instead of spinning on tcsetattr (RKG-3).  The prompt's actions are
+/// unregistered when it returns (RKG-2); since signal-hook cannot hand a
+/// signal back to SIG_DFL (an unregistered signal would be ignored), one
+/// permanent action per signal, armed only outside a prompt and installed
+/// when the tty is opened (as C's tty_open), does what C's handlers do
+/// there: _exit(128 + sig), or stop.
+static PROMPT_STOP: AtomicUsize = AtomicUsize::new(0);
+static PROMPT_TSTP: AtomicBool = AtomicBool::new(false);
+static OUTSIDE_PROMPT: AtomicBool = AtomicBool::new(true);
+const PROMPT_TERM_SIGS: [i32; 4] = [
+    signal_hook::consts::SIGINT,
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGQUIT,
+];
+
+fn prompt_fallback() {
+    static FALLBACK: std::sync::Once = std::sync::Once::new();
+    FALLBACK.call_once(|| {
+        for sig in PROMPT_TERM_SIGS {
+            let _ =
+                signal_hook::flag::register_conditional_shutdown(sig, 128 + sig, &OUTSIDE_PROMPT);
+        }
+        let _ = signal_hook::flag::register_conditional_default(
+            signal_hook::consts::SIGTSTP,
+            &OUTSIDE_PROMPT,
+        );
+    });
+}
+
+/// The prompt's signal actions; unregistered by `disarm` or on drop.
+struct PromptSignals(Vec<signal_hook::SigId>);
+
+impl PromptSignals {
+    fn arm() -> PromptSignals {
+        prompt_fallback();
+        PROMPT_STOP.store(0, Ordering::SeqCst);
+        let mut ids = Vec::with_capacity(PROMPT_TERM_SIGS.len() + 1);
+        for sig in PROMPT_TERM_SIGS {
+            ids.extend(signal_hook::flag::register_usize(sig, &PROMPT_STOP, sig as usize).ok());
+        }
+        ids.extend(signal_hook::flag::register(signal_hook::consts::SIGTSTP, &PROMPT_TSTP).ok());
+        OUTSIDE_PROMPT.store(false, Ordering::SeqCst);
+        // a Ctrl-Z before this point already stopped through the fallback
+        PROMPT_TSTP.store(false, Ordering::SeqCst);
+        PromptSignals(ids)
+    }
+
+    /// Back to the outside-prompt actions; the signal that ended the prompt,
+    /// or 0.  Call it after the terminal is restored.
+    fn disarm(&mut self) -> usize {
+        OUTSIDE_PROMPT.store(true, Ordering::SeqCst);
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+        PROMPT_STOP.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for PromptSignals {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 struct Tty {
     file: std::fs::File,
-    interrupted: Arc<AtomicBool>,
+}
+
+/// /dev/tty opened on first use only, as C's tty_open (RKG-2).
+struct LazyTty(std::cell::OnceCell<Option<Tty>>);
+
+impl LazyTty {
+    fn get(&self) -> Option<&Tty> {
+        self.0.get_or_init(Tty::open).as_ref()
+    }
 }
 
 impl Tty {
-    /// /dev/tty, or None when there is no controlling terminal.  A signal
-    /// during a prompt sets `interrupted`, which ends the read and lets the
-    /// EchoGuard restore the terminal.
+    /// /dev/tty, or None when there is no controlling terminal.
     fn open() -> Option<Tty> {
         let file = OpenOptions::new()
             .read(true)
@@ -265,22 +371,15 @@ impl Tty {
             .custom_flags(nix::fcntl::OFlag::O_NOCTTY.bits())
             .open("/dev/tty")
             .ok()?;
-        let interrupted = Arc::new(AtomicBool::new(false));
-        for sig in [
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-            signal_hook::consts::SIGQUIT,
-        ] {
-            let _ = signal_hook::flag::register(sig, Arc::clone(&interrupted));
-        }
-        Some(Tty { file, interrupted })
+        prompt_fallback();
+        Some(Tty { file })
     }
 
     /// One line from the terminal with echo off into `p`.  Returns its
     /// length, or None (EOF, read error, a signal, longer than PASS_MAX).
     fn read_secret(&self, prompt: &str, p: &mut Pass) -> Option<usize> {
         let saved = tcgetattr(self.file.as_fd()).ok()?;
+        let mut sigs = PromptSignals::arm();
         let mut t = saved.clone();
         t.local_flags.remove(LocalFlags::ECHO | LocalFlags::ECHONL);
         t.local_flags.insert(LocalFlags::ICANON);
@@ -294,8 +393,26 @@ impl Tty {
         let (mut too_long, mut got_nl) = (false, false);
         let mut byte = [0u8; 1];
         loop {
-            if self.interrupted.load(Ordering::Relaxed) {
+            if PROMPT_STOP.load(Ordering::Relaxed) != 0 {
                 break;
+            }
+            if PROMPT_TSTP.swap(false, Ordering::Relaxed) {
+                // Ctrl-Z at the prompt: give the shell the terminal as it was,
+                // stop, and on resume switch echo off again, so the rest of
+                // the passphrase is never shown (KG-2; as readpassphrase(3)).
+                let _ = tcsetattr(self.file.as_fd(), SetArg::TCSAFLUSH, &guard.saved);
+                let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+                let _ = tcsetattr(self.file.as_fd(), SetArg::TCSAFLUSH, &t);
+                continue;
+            }
+            // wake at least every 100 ms to see a signal's flag (the handlers
+            // restart the read)
+            let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(100u8)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
             }
             match (&self.file).read(&mut byte) {
                 Ok(0) => break,
@@ -316,16 +433,17 @@ impl Tty {
             }
         }
         drop(guard);
+        let sig = sigs.disarm();
         let _ = (&self.file).write_all(b"\n");
         if n > 0 && p.buf.buf[n - 1] == b'\r' {
             n -= 1;
         }
         p.buf.buf[n..].zeroize();
         p.len = n;
-        if self.interrupted.load(Ordering::Relaxed) {
+        if sig != 0 {
             p.buf.buf.zeroize();
             p.len = 0;
-            std::process::exit(130);
+            std::process::exit(128 + sig as i32);
         }
         if !got_nl || too_long {
             p.buf.buf.zeroize();
@@ -347,7 +465,7 @@ fn file_read_secret(path: &str, p: &mut Pass) -> Option<usize> {
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path)
         .and_then(|f| f.metadata().map(|m| (f, m)));
-    let (f, md) = match f {
+    let (mut f, md) = match f {
         Ok(v) => v,
         Err(e) => {
             eprintln!("keygen: cannot open {path}: {}", strerror(&e));
@@ -360,10 +478,11 @@ fn file_read_secret(path: &str, p: &mut Pass) -> Option<usize> {
     }
     let mut n = 0usize;
     let mut too_long = false;
-    let mut r = std::io::BufReader::new(f);
+    // byte reads straight into p: no BufReader whose freed heap block would
+    // keep the passphrase (RKG-1)
     let mut byte = [0u8; 1];
     loop {
-        match r.read(&mut byte) {
+        match f.read(&mut byte) {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) => {
@@ -375,7 +494,13 @@ fn file_read_secret(path: &str, p: &mut Pass) -> Option<usize> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => {
+                // never a truncated passphrase (KG-4)
+                p.buf.buf.zeroize();
+                p.len = 0;
+                eprintln!("keygen: cannot read {path}: {}", strerror(&e));
+                return None;
+            }
         }
     }
     if n > 0 && p.buf.buf[n - 1] == b'\r' {
@@ -406,9 +531,17 @@ fn ask_new_passphrase(src: &PassSrc, tty: Option<&Tty>, p: &mut Pass) -> Option<
     }
     if let Some(file) = &src.file {
         let n = file_read_secret(file, p)?;
-        if n > 0 && n < PASS_MIN {
+        if n == 0 {
+            // fail closed: an empty file must not silently mean "no passphrase" (KG-1)
+            eprintln!(
+                "keygen: {file} holds an empty passphrase (use --no-passphrase to write the keys unprotected)"
+            );
+            return None;
+        }
+        if n < PASS_MIN {
             eprintln!("keygen: passphrase must be at least {PASS_MIN} bytes");
             p.buf.buf.zeroize();
+            p.len = 0;
             return None;
         }
         return Some(n);
@@ -436,6 +569,7 @@ fn ask_new_passphrase(src: &PassSrc, tty: Option<&Tty>, p: &mut Pass) -> Option<
         if n < PASS_MIN {
             eprintln!("keygen: passphrase must be at least {PASS_MIN} bytes");
             p.buf.buf.zeroize();
+            p.len = 0;
             continue;
         }
         let m = tty.read_secret("Same passphrase again: ", &mut again);
@@ -445,6 +579,7 @@ fn ask_new_passphrase(src: &PassSrc, tty: Option<&Tty>, p: &mut Pass) -> Option<
         }
         eprintln!("keygen: the passphrases do not match");
         p.buf.buf.zeroize();
+        p.len = 0;
     }
     result
 }
@@ -569,7 +704,7 @@ fn irckey_open(k: &IrcKey, pass: &[u8], priv_key: &mut [u8; 64]) -> bool {
 fn load_private(
     path: &str,
     old_file: Option<&str>,
-    tty: Option<&Tty>,
+    tty: &LazyTty,
     priv_key: &mut [u8; 64],
 ) -> Option<bool> {
     if let Ok(md) = std::fs::metadata(path)
@@ -592,16 +727,21 @@ fn load_private(
     let tries = if old_file.is_some() { 1 } else { 3 };
     for _ in 0..tries {
         let mut pass = Pass::new();
-        let n = match (old_file, tty) {
-            (Some(f), _) => file_read_secret(f, &mut pass),
-            (None, Some(t)) => t.read_secret("Current passphrase: ", &mut pass),
-            (None, None) => None,
+        let n = match old_file {
+            Some(f) => file_read_secret(f, &mut pass),
+            None => tty
+                .get()
+                .and_then(|t| t.read_secret("Current passphrase: ", &mut pass)),
         };
         if n.is_none() {
             if old_file.is_none() {
-                eprintln!(
-                    "keygen: the key is encrypted and there is no terminal to ask for its passphrase"
-                );
+                if tty.get().is_none() {
+                    eprintln!(
+                        "keygen: the key is encrypted and there is no terminal to ask for its passphrase"
+                    );
+                } else {
+                    eprintln!("keygen: no passphrase entered");
+                }
             }
             break;
         }
@@ -636,7 +776,12 @@ fn cmd_ssh_fingerprint(path: &str) -> i32 {
     let Some(line) = read_key_line(path, 256) else {
         return 1;
     };
-    if path.contains(".private.") || is_irckey(&line) {
+    if path
+        .rsplit('/')
+        .next()
+        .is_some_and(|base| base.ends_with(".private.b64"))
+        || is_irckey(&line)
+    {
         eprintln!("keygen: {path} is a PRIVATE key; give the .public.b64");
         return 1;
     }
@@ -766,16 +911,28 @@ fn write_file(path: &str, mode: u32, text: &[u8], replace: bool) -> bool {
     };
     // Independent of the caller's umask.
     let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
-    let mut ok = f.write_all(text).is_ok() && f.write_all(b"\n").is_ok() && f.sync_all().is_ok();
+    // the first error is kept: nothing later may overwrite it (KG-7)
+    let mut res = f
+        .write_all(text)
+        .and_then(|()| f.write_all(b"\n"))
+        .and_then(|()| f.sync_all());
     drop(f);
-    let mut err = String::new();
-    if ok
-        && replace
-        && let Err(e) = std::fs::rename(&target, path)
-    {
-        err = strerror(&e).to_string();
-        ok = false;
+    if res.is_ok() && replace {
+        res = std::fs::rename(&target, path);
     }
+    if res.is_ok() && replace {
+        // the rename itself survives a crash: fsync the directory (best effort)
+        let dir = match std::path::Path::new(path).parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => std::path::Path::new("."),
+        };
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    let ok = res.is_ok();
+    let err = res
+        .err()
+        .map(|e| strerror(&e).to_string())
+        .unwrap_or_default();
     if !ok {
         eprintln!("keygen: writing {path} failed: {err}");
         let _ = std::fs::remove_file(&target);
@@ -842,9 +999,8 @@ fn seed_of(priv_key: &[u8; 64]) -> Locked<32> {
 /// keygen --passwd <stamp_name.private.b64>
 fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
     let base = path.rsplit('/').next().unwrap_or(path);
-    // strstr: the first ".private.b64", which must end the name
-    let suf = match base.find(".private.b64") {
-        Some(i) if i > 0 && i + 12 == base.len() => i,
+    let base_stem = match base.strip_suffix(".private.b64") {
+        Some(stem) if !stem.is_empty() => stem,
         _ => {
             eprintln!("keygen: expected a <YYYYMMDDHHMMSS>_<name>.private.b64 file");
             return 1;
@@ -856,7 +1012,7 @@ fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
         return 1;
     }
     // the name: the stem after the timestamp
-    let sb = &base.as_bytes()[..suf];
+    let sb = base_stem.as_bytes();
     let name = match sb.iter().position(|&c| c == b'_') {
         Some(i) if valid_name(&sb[i + 1..]) => &sb[i + 1..],
         _ => sb,
@@ -868,19 +1024,24 @@ fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
     // valid_name: ASCII only
     let name = String::from_utf8_lossy(name).into_owned();
 
-    let tty = Tty::open();
+    let tty = LazyTty(std::cell::OnceCell::new());
     let mut priv_key = Locked::<64>::new();
-    let Some(was_enc) = load_private(path, old_file, tty.as_ref(), &mut priv_key.buf) else {
+    let Some(was_enc) = load_private(path, old_file, &tty, &mut priv_key.buf) else {
         return 1;
     };
     let mut pub_key = [0u8; 64];
     derive_pub(&priv_key.buf, &mut pub_key);
-    if !src.none && src.file.is_none() && tty.is_none() {
+    let ask_tty = if src.none || src.file.is_some() {
+        None
+    } else {
+        tty.get()
+    };
+    if !src.none && src.file.is_none() && ask_tty.is_none() {
         eprintln!("keygen: --passwd needs a terminal (or --passphrase-file / --no-passphrase)");
         return 1;
     }
     let mut pass = Pass::new();
-    let Some(n) = ask_new_passphrase(src, tty.as_ref(), &mut pass) else {
+    let Some(n) = ask_new_passphrase(src, ask_tty, &mut pass) else {
         return 1;
     };
     let key_path = format!("{stem}_ed25519");
@@ -1141,4 +1302,22 @@ fn main() {
     // Every secret is dropped (wiped) inside run() before the exit.
     let rc = run();
     std::process::exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_line_rejects_prefix_on_read_error() {
+        struct Fail;
+        impl Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected read failure"))
+            }
+        }
+
+        let prefix = b"partial key".as_slice();
+        assert!(read_key_line_from(prefix.chain(Fail), "test", 256).is_none());
+    }
 }

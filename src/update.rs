@@ -215,7 +215,7 @@ pub fn check_cli(variant: Option<&str>) -> i32 {
         return 1;
     }
     let tree = format!("{}/{want}", effective_root(""));
-    let manifest = match fetch_verified_manifest(&tree) {
+    let manifest = match fetch_verified_manifest(&tree, 0) {
         Ok(m) => m,
         Err(e) => {
             println!("checkupdate: FAIL {e} ({tree})");
@@ -261,10 +261,13 @@ fn url_host_trusted(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let end = rest.find(['/', ':', '?', '#', '@']).unwrap_or(rest.len());
-    if rest[end..].starts_with('@') {
+    // UP-3: the authority ends at / ? #; any '@' in it is userinfo (a ':'
+    // before the '@' used to hide it); only then is the port cut off.
+    let alen = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..alen].contains('@') {
         return false;
     }
+    let end = rest.find(['/', ':', '?', '#']).unwrap_or(rest.len());
     let host = rest[..end].to_ascii_lowercase();
     host == "github.com"
         || host == "githubusercontent.com"
@@ -282,16 +285,6 @@ fn validate_url(url: &str) -> bool {
         return true;
     }
     url_host_trusted(url)
-}
-
-/// Keep `[A-Za-z0-9._-]`; the result must end in ".tar.gz".
-fn sanitize_filename(input: &str) -> Option<String> {
-    let out: String = input
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
-        .take(255)
-        .collect();
-    (out.len() >= 8 && out.ends_with(".tar.gz")).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -377,24 +370,12 @@ fn tls_ready() -> bool {
     })
 }
 
-/// Manifest reads made from the event loop (a PREPARE answer, the console's
-/// release list) run on a short budget: the hub serves nothing while a fetch
-/// blocks, and a peer link that misses its pings is a worse outcome than a
-/// node answering "unable: manifest fetch failed".  0 = the full budget, for
-/// COMMIT, which is about to restart the process anyway.
-static FETCH_QUICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Run `f` with the quick fetch budget in force.
-fn quick<T>(f: impl FnOnce() -> T) -> T {
-    use std::sync::atomic::Ordering::Relaxed;
-    FETCH_QUICK.store(HUB_UPDATE_QUICK_TIMEOUT, Relaxed);
-    let out = f();
-    FETCH_QUICK.store(0, Relaxed);
-    out
-}
-
-fn agent() -> ureq::Agent {
-    let q = FETCH_QUICK.load(std::sync::atomic::Ordering::Relaxed);
+// Manifest reads made from the event loop (a PREPARE answer, the console's
+// release list) run on a short budget: the hub serves nothing while a fetch
+// blocks, and a peer link that misses its pings is a worse outcome than a
+// node answering "unable: manifest fetch failed".  0 = the full budget, for
+// COMMIT, which is about to restart the process anyway.
+fn agent_with_budget(q: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent("irchub-updater/1.0")
         .timeout_connect(Some(std::time::Duration::from_secs(if q > 0 {
@@ -419,7 +400,7 @@ fn file_url_path(url: &str) -> Option<&str> {
     url.strip_prefix("file://")
 }
 
-fn fetch(url: &str, limit: u64) -> Option<Vec<u8>> {
+fn fetch(url: &str, limit: u64, budget: u64) -> Option<Vec<u8>> {
     if let Some(path) = file_url_path(url) {
         let meta = std::fs::metadata(path).ok()?;
         if meta.len() > limit {
@@ -430,16 +411,12 @@ fn fetch(url: &str, limit: u64) -> Option<Vec<u8>> {
     if !tls_ready() {
         return None;
     }
-    let mut resp = agent().get(url).call().ok()?;
+    let mut resp = agent_with_budget(budget).get(url).call().ok()?;
     resp.body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
         .ok()
-}
-
-fn download(url: &str, path: &str) -> bool {
-    download_with(url, path, &mut |_, _| {})
 }
 
 /// `std::io::copy`, telling `tick` as it goes when the size is known.
@@ -469,16 +446,42 @@ fn copy_with(
     }
 }
 
+/// Byte-copy with an explicit mode (C `copy_file`): no symlink followed at the
+/// destination, the mode set on a stale file too (UP-7), synced, and the
+/// destination removed on failure.
+fn copy_file(src: &str, dst: &str, mode: u32) -> bool {
+    let Ok(mut input) = std::fs::File::open(src) else {
+        return false;
+    };
+    let Ok(mut out) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(dst)
+    else {
+        return false;
+    };
+    let _ = out.set_permissions(std::fs::Permissions::from_mode(mode));
+    let ok = std::io::copy(&mut input, &mut out).is_ok() && out.sync_all().is_ok();
+    drop(out);
+    if !ok {
+        let _ = std::fs::remove_file(dst);
+    }
+    ok
+}
+
 /// As `download`; `tick` hears the bytes so far against the size the server gave.
 fn download_with(url: &str, path: &str, tick: &mut dyn FnMut(u64, u64)) -> bool {
     if let Some(src) = file_url_path(url) {
         return std::fs::metadata(src).is_ok_and(|m| m.len() <= HUB_UPDATE_MAX_ARCHIVE)
-            && std::fs::copy(src, path).is_ok();
+            && copy_file(src, path, 0o600);
     }
     if !tls_ready() {
         return false;
     }
-    let Ok(mut resp) = agent().get(url).call() else {
+    let Ok(mut resp) = agent_with_budget(0).get(url).call() else {
         return false;
     };
     let total = resp
@@ -494,10 +497,13 @@ fn download_with(url: &str, path: &str, tick: &mut dyn FnMut(u64, u64)) -> bool 
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path)
     else {
         return false;
     };
+    // UP-7: an existing file keeps no looser mode
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     let mut reader = resp
         .body_mut()
         .with_config()
@@ -516,7 +522,7 @@ fn download_with(url: &str, path: &str, tick: &mut dyn FnMut(u64, u64)) -> bool 
 
 /// Fetch releases.txt and its detached signature and verify one against the
 /// other before any field in the manifest is trusted.
-fn fetch_verified_manifest(base: &str) -> Result<String, String> {
+fn fetch_verified_manifest(base: &str, budget: u64) -> Result<String, String> {
     // Pinned key; only a test-hooks build takes a throwaway one.
     #[cfg(feature = "test-hooks")]
     let pubkey_b64 =
@@ -534,10 +540,18 @@ fn fetch_verified_manifest(base: &str) -> Result<String, String> {
         return Err(why);
     }
 
-    let man = fetch(&format!("{base}/releases.txt"), HUB_UPDATE_MAX_MANIFEST)
-        .ok_or("failed to download release manifest")?;
-    let sig = fetch(&format!("{base}/releases.sig"), HUB_UPDATE_MAX_MANIFEST)
-        .ok_or("failed to download release signature")?;
+    let man = fetch(
+        &format!("{base}/releases.txt"),
+        HUB_UPDATE_MAX_MANIFEST,
+        budget,
+    )
+    .ok_or("failed to download release manifest")?;
+    let sig = fetch(
+        &format!("{base}/releases.sig"),
+        HUB_UPDATE_MAX_MANIFEST,
+        budget,
+    )
+    .ok_or("failed to download release signature")?;
     let sig_bytes = crypto::b64_decode(String::from_utf8_lossy(&sig).trim_end())
         .filter(|s| s.len() == 64)
         .ok_or("release signature is malformed")?;
@@ -545,6 +559,59 @@ fn fetch_verified_manifest(base: &str) -> Result<String, String> {
         return Err("release manifest signature INVALID — possible tampering".to_string());
     }
     String::from_utf8(man).map_err(|_| "release manifest is not text".to_string())
+}
+
+/// A short-lived copy of a VERIFIED manifest per tree URL, for the callers
+/// that run on the event loop (a plan step, `upgrade start`, a roll-up
+/// presence burst): one fetch serves them all.  Only text that passed the
+/// signature check is stored; a failure is never cached.  C
+/// `fetch_manifest_cached`.
+const MANIFEST_CACHE_SLOTS: usize = 4;
+const MANIFEST_CACHE_TTL_S: u64 = 60;
+const MANIFEST_CACHE_MAX: usize = 1024 * 1024;
+
+struct ManifestSlot {
+    tree: String,
+    text: String,
+    at: std::time::Instant,
+}
+
+static MANIFEST_CACHE: std::sync::Mutex<Vec<ManifestSlot>> = std::sync::Mutex::new(Vec::new());
+
+/// Drop every cached manifest: an admin's `upgrade start` / releases view
+/// reads what is published now (a release made seconds ago included).
+pub fn manifest_cache_clear() {
+    if let Ok(mut c) = MANIFEST_CACHE.lock() {
+        c.clear();
+    }
+}
+
+fn fetch_manifest_cached(tree: &str) -> Result<String, String> {
+    let ttl = std::time::Duration::from_secs(MANIFEST_CACHE_TTL_S);
+    if let Ok(mut c) = MANIFEST_CACHE.lock() {
+        c.retain(|s| s.at.elapsed() < ttl);
+        if let Some(s) = c.iter().find(|s| s.tree == tree) {
+            return Ok(s.text.clone());
+        }
+    }
+    let m = fetch_verified_manifest(tree, HUB_UPDATE_QUICK_TIMEOUT)?;
+    if m.is_empty() || m.len() > MANIFEST_CACHE_MAX {
+        return Ok(m);
+    }
+    if let Ok(mut c) = MANIFEST_CACHE.lock() {
+        c.retain(|s| s.tree != tree);
+        if c.len() >= MANIFEST_CACHE_SLOTS
+            && let Some(old) = (0..c.len()).min_by_key(|&i| c[i].at)
+        {
+            c.remove(old);
+        }
+        c.push(ManifestSlot {
+            tree: tree.to_string(),
+            text: m.clone(),
+            at: std::time::Instant::now(),
+        });
+    }
+    Ok(m)
 }
 
 /// One artifact row.  Columns 1-5 are the format ircbot's original updater
@@ -739,16 +806,18 @@ fn preflight_space(
     if need == 0 && is_bin {
         need = UPGRADE_SPACE_BIN_DEFAULT;
     }
+    // Saturating sums: a size column near u64::MAX must read as "needs more
+    // than there is", never panic (overflow-checks are on). C sat_add_ull.
     if !is_bin {
-        need += if variant == "rs" {
+        need = need.saturating_add(if variant == "rs" {
             UPGRADE_SPACE_BUILD_RS
         } else {
             UPGRADE_SPACE_BUILD_C
-        };
+        });
     }
-    need += std::fs::metadata(cfg).map(|m| m.len()).unwrap_or(0);
-    need += std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
-    need += UPGRADE_SPACE_MARGIN;
+    need = need.saturating_add(std::fs::metadata(cfg).map(|m| m.len()).unwrap_or(0));
+    need = need.saturating_add(std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0));
+    need = need.saturating_add(UPGRADE_SPACE_MARGIN);
     let have = sv.blocks_available().saturating_mul(sv.fragment_size());
     if have < need {
         return Err(format!(
@@ -773,7 +842,7 @@ fn preflight_artifact(url: &str) -> Result<(), String> {
     if !tls_ready() {
         return Ok(()); // the manifest read has already said why
     }
-    match agent().head(url).call() {
+    match agent_with_budget(HUB_UPDATE_QUICK_TIMEOUT).head(url).call() {
         Ok(_) | Err(ureq::Error::StatusCode(405 | 501)) => Ok(()),
         Err(ureq::Error::StatusCode(code)) => Err(format!("net: {code} from {name}")),
         Err(e) => Err(format!("net: cannot reach {name}: {e}")),
@@ -830,7 +899,15 @@ fn parse_row(line: &str) -> Option<(String, ManifestRow)> {
             libc: at(7, "any"),
             min_from: at(8, "*"),
             cpu: at(9, "-"),
-            size: f.get(10).and_then(|v| v.parse().ok()).unwrap_or(0),
+            // Too many digits saturates, as C's %llu (glibc strtoull) does.
+            size: f
+                .get(10)
+                .and_then(|v| match v.parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Some(u64::MAX),
+                    Err(_) => None,
+                })
+                .unwrap_or(0),
             libc_min: at(11, "-"),
             needs: at(12, "-"),
         },
@@ -929,12 +1006,14 @@ pub fn next_step(
         return Err("no target version".to_string());
     }
     let root = effective_root(root);
-    let var = if variant.is_empty() {
-        host_variant()
-    } else {
+    // HL4-4: the variant may come from a peer or bot announcement: only the
+    // two build names are ever a path segment.
+    let var = if variant == "c" || variant == "rs" {
         variant
+    } else {
+        host_variant()
     };
-    let manifest = fetch_verified_manifest(&format!("{root}/{var}"))?;
+    let manifest = fetch_manifest_cached(&format!("{root}/{var}"))?;
     next_step_in(&manifest, cur_ver, target_ver)
         .ok_or_else(|| format!("no release in the manifest can be installed over {cur_ver}"))
 }
@@ -1030,15 +1109,17 @@ pub fn can_take(target_ver: &str, variant: &str, min_from: &str) -> Result<(), S
     if root.len() >= 512 || bad_url_chars(&root) || bad_variant(want_variant) {
         return Err("rejected malformed manifest base or variant".to_string());
     }
-    let manifest = quick(|| fetch_verified_manifest(&format!("{root}/{want_variant}")))?;
+    let manifest =
+        fetch_verified_manifest(&format!("{root}/{want_variant}"), HUB_UPDATE_QUICK_TIMEOUT)?;
     let row = match manifest_select(&manifest, target_ver, want_variant) {
         Ok(row) => row,
         // This CPU cannot run the wanted build: say so, and when the OTHER
         // build of the same version fits, say that too.  Never switches.
         Err(why) if why.starts_with("this CPU lacks ") => {
             let other = if want_variant == "c" { "rs" } else { "c" };
-            let fits = quick(|| fetch_verified_manifest(&format!("{root}/{other}")))
-                .is_ok_and(|m| manifest_select(&m, target_ver, other).is_ok());
+            let fits =
+                fetch_verified_manifest(&format!("{root}/{other}"), HUB_UPDATE_QUICK_TIMEOUT)
+                    .is_ok_and(|m| manifest_select(&m, target_ver, other).is_ok());
             return Err(if fits {
                 format!("{why} — the {other} build fits: select this node with ={other}")
             } else {
@@ -1066,13 +1147,31 @@ pub fn can_take(target_ver: &str, variant: &str, min_from: &str) -> Result<(), S
 
 /// Does this release have something this host can install: a build for its arch and
 /// libc, or source?  An unreadable manifest says nothing either way, so it passes.
+///
+/// UP-18: the variant comes from a bot or peer report, so as in
+/// [`next_step`] only the two build names are a path segment (anything else
+/// is the host's own); a root that could split a URL or a shell word, as
+/// `release_tree` refuses it, has no build.  arch/libc match case-blind, as
+/// `row_fits_host` does.
 pub fn has_build(root: &str, variant: &str, ver: &str, arch: &str, libc: &str) -> bool {
     let base = if root.is_empty() {
         effective_root("")
     } else {
         root.to_string()
     };
-    let Ok(manifest) = quick(|| fetch_verified_manifest(&format!("{base}/{variant}"))) else {
+    if base.len() >= 512 || base.contains([';', '|', '&', '`', '$', ' ', '\t', '\r', '\n']) {
+        return false;
+    }
+    let var = if variant == "c" || variant == "rs" {
+        variant
+    } else {
+        host_variant()
+    };
+    let tree = format!("{base}/{var}");
+    if tree.len() >= 600 {
+        return true;
+    }
+    let Ok(manifest) = fetch_manifest_cached(&tree) else {
         return true;
     };
     manifest.lines().any(|line| {
@@ -1082,8 +1181,10 @@ pub fn has_build(root: &str, variant: &str, ver: &str, arch: &str, libc: &str) -
         let f: Vec<&str> = line.split_whitespace().collect();
         f.len() >= 5
             && version_eq(f[0], ver)
-            && f.get(6).is_none_or(|a| *a == "any" || *a == arch)
-            && f.get(7).is_none_or(|l| *l == "any" || *l == libc)
+            && f.get(6)
+                .is_none_or(|a| *a == "any" || a.eq_ignore_ascii_case(arch))
+            && f.get(7)
+                .is_none_or(|l| *l == "any" || l.eq_ignore_ascii_case(libc))
     })
 }
 
@@ -1154,7 +1255,7 @@ pub fn list_releases(root: &str, variant: &str, max: usize) -> Result<Vec<Releas
     if root.len() >= 512 || bad_url_chars(&root) || bad_variant(variant) {
         return Err("malformed release base".to_string());
     }
-    let manifest = quick(|| fetch_verified_manifest(&format!("{root}/{variant}")))?;
+    let manifest = fetch_verified_manifest(&format!("{root}/{variant}"), HUB_UPDATE_QUICK_TIMEOUT)?;
     Ok(releases_in(&manifest, max))
 }
 
@@ -1176,8 +1277,16 @@ pub fn marker_write(upgrade_id: &str, target_ver: &str, variant: &str) -> bool {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(HUB_UPGRADE_MARKER_FILE)
-        .and_then(|mut f| f.write_all(format!("{upgrade_id}|{target_ver}|{variant}\n").as_bytes()))
+        .and_then(|mut f| {
+            // UP-7: the mode of an existing file too
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            f.write_all(format!("{upgrade_id}|{target_ver}|{variant}\n").as_bytes())?;
+            // On disk before the exec: a crash after COMMIT must not leave it
+            // empty (RUP-B7; the directory is synced at the end of failback_stage).
+            f.sync_all()
+        })
         .is_ok()
 }
 
@@ -1201,35 +1310,124 @@ pub fn take_pending() -> Option<(String, String, String)> {
     parse_marker(&body?)
 }
 
+// Restore the config first and keep a recovery link until the binary is back.
+fn rollback_files(
+    exe: &std::path::Path,
+    prev_exe: &std::path::Path,
+    cfg: &std::path::Path,
+    prev_cfg: &std::path::Path,
+    saved_cfg: &std::path::Path,
+) -> Option<bool> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let retained = match fs::symlink_metadata(prev_cfg) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ENOENT as i32) => None,
+        Err(err) => {
+            crate::hlog_error!(
+                "[UPGRADE] Could not inspect {}: {err}\n",
+                prev_cfg.display()
+            );
+            return None;
+        }
+    };
+    let remove_saved = || {
+        if let Err(err) = fs::remove_file(saved_cfg) {
+            crate::hlog_error!(
+                "[UPGRADE] Could not remove {}: {err}\n",
+                saved_cfg.display()
+            );
+        }
+    };
+    let mut cfg_replaced = false;
+    if let Some(retained) = &retained {
+        let live = match fs::symlink_metadata(cfg) {
+            Ok(meta) if meta.is_file() && retained.is_file() => meta,
+            _ => {
+                crate::hlog_error!(
+                    "[UPGRADE] Cannot roll back without regular live and retained configs\n"
+                );
+                return None;
+            }
+        };
+        if let Err(err) = nix::unistd::access(prev_cfg, nix::unistd::AccessFlags::R_OK) {
+            crate::hlog_error!("[UPGRADE] Could not read {}: {err}\n", prev_cfg.display());
+            return None;
+        }
+        if let Err(err) = fs::hard_link(cfg, saved_cfg) {
+            crate::hlog_error!(
+                "[UPGRADE] Could not save the live config as {}: {err}\n",
+                saved_cfg.display()
+            );
+            return None;
+        }
+        // Renaming two names for the same inode succeeds without moving either.
+        cfg_replaced = (live.dev(), live.ino()) != (retained.dev(), retained.ino());
+        if cfg_replaced && let Err(err) = fs::rename(prev_cfg, cfg) {
+            crate::hlog_error!(
+                "[UPGRADE] Could not restore {}: {err}\n",
+                prev_cfg.display()
+            );
+            remove_saved();
+            return None;
+        }
+    }
+    if let Err(err) = fs::rename(prev_exe, exe) {
+        crate::hlog_error!(
+            "[UPGRADE] Could not restore {}: {err}\n",
+            prev_exe.display()
+        );
+        if cfg_replaced {
+            if let Err(err) = fs::hard_link(cfg, prev_cfg) {
+                crate::hlog_error!(
+                    "[UPGRADE] Could not put back {}: {err}\n",
+                    prev_cfg.display()
+                );
+            }
+            if let Err(err) = fs::rename(saved_cfg, cfg) {
+                crate::hlog_error!(
+                    "[UPGRADE] Could not restore the live config from {}: {err}\n",
+                    saved_cfg.display()
+                );
+            }
+        } else if retained.is_some() {
+            remove_saved();
+        }
+        return None;
+    }
+    if retained.is_some() {
+        remove_saved();
+    }
+    Some(retained.is_some())
+}
+
 /// Put back the binary and config an upgrade retained, then restart onto them.
 /// Used for CMD_UPGRADE_ABORT: by the time it arrives the new build is already
-/// the running process, so undoing it means another exec.  False when there is
-/// nothing retained to go back to.
+/// the running process, so undoing it means another exec.
 pub fn rollback(state: &mut HubState, reason: &str) -> bool {
+    use std::path::Path;
+
     let exe = state.executable_path.clone();
     if exe.is_empty() {
         return false;
     }
     let prev_exe = format!("{exe}{HUB_UPGRADE_PREV_SUFFIX}");
     let prev_cfg = format!("{HUB_CONFIG_FILE}{HUB_UPGRADE_PREV_SUFFIX}");
-    if !std::path::Path::new(&prev_exe).exists() {
+    if nix::unistd::access(prev_exe.as_str(), nix::unistd::AccessFlags::X_OK).is_err() {
         crate::hlog_error!("[UPGRADE] Rollback requested ({reason}) but no retained binary\n");
         return false;
     }
     crate::hlog_warning!("[UPGRADE] Rolling back to the retained build: {reason}\n");
-    // Config first: if the restart races us, the old binary must not come up
-    // against a config only the newer build understands.
-    let mut cfg_restored = false;
-    if std::path::Path::new(&prev_cfg).exists() {
-        cfg_restored = std::fs::rename(&prev_cfg, HUB_CONFIG_FILE).is_ok();
-        if !cfg_restored {
-            crate::hlog_error!("[UPGRADE] Could not restore {prev_cfg}; keeping the current one\n");
-        }
-    }
-    if std::fs::rename(&prev_exe, &exe).is_err() {
-        crate::hlog_error!("[UPGRADE] Could not restore {prev_exe}\n");
+    let Some(cfg_restored) = rollback_files(
+        Path::new(&exe),
+        Path::new(&prev_exe),
+        Path::new(HUB_CONFIG_FILE),
+        Path::new(&prev_cfg),
+        Path::new(&format!("{HUB_CONFIG_FILE}.live")),
+    ) else {
         return false;
-    }
+    };
     let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
     failback_clear();
 
@@ -1327,8 +1525,14 @@ cron_read() { # file
 }
 cron_sweep() { # in out
   sed -nE 's/.*# (ircbot|irchub):(production|failback):(\/[^:]*):$/\3/p' "$1" |
-    while read -r dd; do [ -d "$dd" ] || printf ':%s:\n' "$dd"; done >"$2.dead"
-  if [ -s "$2.dead" ]; then grep -vF -f "$2.dead" "$1" >"$2"; else cp "$1" "$2"; fi
+    while IFS= read -r dd; do [ -d "$dd" ] || printf ':%s:\n' "$dd"; done >"$2.dead" || return 1
+  if [ -s "$2.dead" ]; then
+    grep -vF -f "$2.dead" "$1" >"$2"
+    gst=$?
+    [ "$gst" -le 1 ] || return "$gst"
+  else
+    cp "$1" "$2" || return 1
+  fi
 }
 cron_edit() { # add|remove|orphan tag line
   command -v crontab >/dev/null 2>&1 || return 3
@@ -1343,16 +1547,32 @@ cron_edit() { # add|remove|orphan tag line
   while [ "$n" -lt 3 ]; do
     n=$((n + 1))
     cron_read "$T.cur" || break
-    if [ "$1" = remove ] && ! grep -qF "$2" "$T.cur"; then rc=0; break; fi
+    if [ "$1" = remove ]; then
+      grep -qF "$2" "$T.cur"
+      gst=$?
+      [ "$gst" -eq 1 ] && { rc=0; break; }
+      [ "$gst" -eq 0 ] || { sleep 1; continue; }
+    fi
     if [ "$1" = add ] && grep -qxF "$3" "$T.cur"; then rc=0; break; fi
-    cron_sweep "$T.cur" "$T.swept"
+    cron_sweep "$T.cur" "$T.swept" || { sleep 1; continue; }
     grep -vF "$2" "$T.swept" >"$T.rest"
-    cp "$T.rest" "$T.new"
-    [ "$1" = add ] && printf '%s\n' "$3" >>"$T.new"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
+    cp "$T.rest" "$T.new" || { sleep 1; continue; }
+    if [ "$1" = add ]; then
+      printf '%s\n' "$3" >>"$T.new" || { sleep 1; continue; }
+    fi
     crontab "$T.new" >/dev/null 2>&1 || { sleep 1; continue; }
-    crontab -l >"$T.chk" 2>/dev/null
-    grep -vF "$2" "$T.chk" | grep -v '^# \(DO NOT EDIT\|(\)' >"$T.a"
+    crontab -l >"$T.chk" 2>/dev/null || { sleep 1; continue; }
+    grep -vF "$2" "$T.chk" >"$T.filt"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
+    grep -v '^# \(DO NOT EDIT\|(\)' "$T.filt" >"$T.a"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
     grep -v '^# \(DO NOT EDIT\|(\)' "$T.rest" >"$T.b"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
     if cmp -s "$T.a" "$T.b"; then
       if [ "$1" = add ]; then grep -qF "$2" "$T.chk" && { rc=0; break; }
       else grep -qF "$2" "$T.chk" || { rc=0; break; }; fi
@@ -1492,7 +1712,7 @@ case "${1:-tick}" in
     cron_edit add "$FAILTAG" "$(fail_line)"; exit $? ;;
   phase) take_lock "$LOCK" 20 && set_state "$2" "$3" "" ;;
   restore) take_lock "$LOCK" 20 && restore "$2" ;;
-  done) take_lock "$LOCK" 20; finish ;;
+  done) take_lock "$LOCK" 20 || exit 5; finish ;;
   # A loop names its upgrade: a loop that outlived it stops here, touching nothing.
   tick) [ -n "${2:-}" ] && [ "$2" != "$ID" ] && exit 1
     take_lock "$LOCK" 2 || exit 0; tick ;;
@@ -1543,12 +1763,22 @@ fn failback_run(arg: &str) -> i32 {
 }
 
 /// Takes the upgrade back out of cron and off the disk.
-fn failback_clear() {
+fn failback_clear() -> bool {
     if std::path::Path::new(FAILBACK_FILE).exists() {
-        let _ = failback_run("done");
+        // finish exits 1 after cleanup. Retry contention once, then leave
+        // the restore's files intact and refuse a replacement upgrade.
+        let mut rc = failback_run("done");
+        if rc == CRON_RC_BUSY {
+            rc = failback_run("done");
+        }
+        if rc != 1 || std::path::Path::new(FAILBACK_FILE).exists() {
+            crate::hlog_warning!("[UPGRADE] Failback cleanup deferred ({rc})\n");
+            return false;
+        }
     }
     let _ = std::fs::remove_file(FAILBACK_STATE);
     let _ = std::fs::remove_file(FAILBACK_CONFIRM);
+    true
 }
 
 /// The new build is up and has proved it can do its job.
@@ -1563,7 +1793,16 @@ pub fn failback_confirm() {
         return;
     }
     let tmp = format!("{FAILBACK_CONFIRM}.tmp");
-    if std::fs::write(&tmp, format!("{id}\n")).is_ok() {
+    let _ = std::fs::remove_file(&tmp);
+    let wrote = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{id}\n").as_bytes()))
+        .is_ok();
+    if wrote {
         let _ = std::fs::rename(&tmp, FAILBACK_CONFIRM);
     }
 }
@@ -1630,6 +1869,7 @@ fn cron_note(c: &mut CronState, rc: i32, now: u64) {
         3 => "failed:no crontab tool",
         4 => "failed:unsafe path",
         CRON_RC_BUSY => "busy",
+        124 => "failed:timed out",
         _ => "failed:cannot read crontab",
     }
     .to_string();
@@ -1700,7 +1940,15 @@ pub fn cron_tick(exe: &str) -> bool {
                 return false;
             }
             Ok(Some(st)) => {
-                let rc = st.code().unwrap_or(1);
+                // UP-8: a helper killed at CRON_HELPER_TIMEOUT is "timed out"
+                // (124), not a read error
+                let rc = st.code().unwrap_or(
+                    if std::os::unix::process::ExitStatusExt::signal(&st).is_some() {
+                        124
+                    } else {
+                        1
+                    },
+                );
                 cron_work_rm(pid);
                 c.child = None;
                 let _ = std::fs::remove_file(CRON_HELPER);
@@ -1732,6 +1980,7 @@ pub fn cron_tick(exe: &str) -> bool {
             fail = Some("cannot write here".to_string());
         }
         if let Some(why) = fail {
+            c.ours = false;
             // C: snprintf into g_cron_status[CRON_STATUS_MAX + 1]
             c.status = crate::cstr::trunc_string(&format!("failed:{why}"), CRON_STATUS_MAX + 1);
             c.next = now + CRON_CHECK_SECS;
@@ -1753,6 +2002,7 @@ pub fn cron_tick(exe: &str) -> bool {
                 c.started = now;
             } else {
                 let _ = std::fs::remove_file(CRON_HELPER);
+                c.ours = false;
                 c.status = "failed:cannot start the helper".to_string();
             }
             // Set before it finishes: an order that arrives meanwhile clears this,
@@ -1845,6 +2095,7 @@ fn failback_write(
         now + install + UPGRADE_CONFIRM_SECS + UPGRADE_FAILBACK_EXPIRY
     ));
     text.push_str(FAILBACK_BODY);
+    // On disk before it is renamed into place: cron runs it after a crash.
     let wrote = OpenOptions::new()
         .write(true)
         .create(true)
@@ -1853,7 +2104,8 @@ fn failback_write(
         .open(path)
         .and_then(|mut f| {
             f.write_all(text.as_bytes())?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o700))
+            f.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            f.sync_all()
         })
         .is_ok();
     if !wrote {
@@ -1878,7 +2130,11 @@ fn failback_stage(
     let _ = std::fs::remove_file(FAILBACK_CONFIRM);
     let tmp = format!("{FAILBACK_STATE}.tmp");
     let state = format!("{id}|installing|{now}|{}|\n", std::process::id());
-    if std::fs::write(&tmp, state).is_err() || std::fs::rename(&tmp, FAILBACK_STATE).is_err() {
+    let wrote = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(state.as_bytes())?;
+        f.sync_all()
+    });
+    if wrote.is_err() || std::fs::rename(&tmp, FAILBACK_STATE).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
@@ -1900,22 +2156,27 @@ fn failback_stage(
         let _ = std::fs::remove_file(FAILBACK_STATE);
         return false;
     }
+    // Last of the commit's files (marker, upgrade.sh, .prev copies, state,
+    // script): one sync of the instance directory makes their names durable.
+    let _ = crypto::fsync_parent(FAILBACK_FILE);
     true
 }
 
 // ---- Staging -------------------------------------------------------------
 //
 // Get the new build ready and proven while the old one keeps running.  A thread
-// does the work under STAGE_DIR and notes each phase; the event loop reads that
-// and tells the hub.  COMMIT then only swaps a file.  Nothing here touches <exe>,
-// and everything here is gone again if no COMMIT comes.
+// works in its own directory and reports its progress to the event loop.
+// Only the current worker can publish a completed build for COMMIT.
 const STAGE_DIR: &str = ".upgrade.stage";
+const STAGE_WORK: &str = ".upgrade.stage.work.";
 
 #[derive(Default)]
 struct StageState {
     gen_id: u64,
     id: String,
     ver: String,
+    /// UP-9: the build this stage is for; a COMMIT naming another must not use it.
+    var: String,
     phase: String,
     code: String,
     note: String,
@@ -1951,6 +2212,14 @@ fn kill_group(child: &mut std::process::Child) {
 /// now, not when the stage thread next looks (the thread dies with the process
 /// and would leave it running).
 pub fn stage_kill_build() {
+    if let Ok(_guard) = STAGE.lock() {
+        stage_cancel_build();
+    }
+}
+
+// Called with STAGE locked to exclude a worker spawning a command.
+fn stage_cancel_build() {
+    STAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let g = STAGE_BUILD_PGID.swap(0, std::sync::atomic::Ordering::Relaxed);
     if g > 0 {
         let _ = nix::sys::signal::killpg(
@@ -1962,10 +2231,8 @@ pub fn stage_kill_build() {
 
 const STAGE_ASIDE: &str = ".upgrade.stage.old.";
 
-/// The stage directory goes at once: renamed aside (so a new stage can start in
-/// a clean one straight away, and nothing still writing lands in it), then
-/// removed on a thread of its own so the event loop does not sit through a
-/// cargo `target/` tree.  If it cannot be renamed, removed here as before.
+/// Retire the published directory so a new stage can publish in its place.
+/// Remove it in the background, or here if it cannot be renamed.
 fn stage_rm() {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if !std::path::Path::new(STAGE_DIR).exists() {
@@ -1998,7 +2265,9 @@ fn stage_rm_detached(dir: String) {
 fn stage_say(id: u64, phase: &str, code: &str, note: &str) {
     if let Ok(mut g) = STAGE.lock()
         && let Some(s) = g.as_mut()
+        && s.running
         && s.gen_id == id
+        && !stage_cancelled(id)
     {
         if s.phase != phase {
             s.changed = true;
@@ -2015,21 +2284,28 @@ fn stage_cancelled(id: u64) -> bool {
 
 /// A child with a limit, and a way out if the stage is called off.  Err is the
 /// first line it wrote, or that it ran out of time.
-fn stage_run(id: u64, cmd: &mut Command, limit: u64) -> Result<(), String> {
-    let log = format!("{STAGE_DIR}/run.log");
+fn stage_run(id: u64, work: &str, cmd: &mut Command, limit: u64) -> Result<(), String> {
+    let log = format!("{work}/run.log");
     let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::from(err))
-        .process_group(0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    STAGE_BUILD_PGID.store(
-        i32::try_from(child.id()).unwrap_or(0),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let mut child = {
+        let _guard = STAGE.lock().map_err(|e| e.to_string())?;
+        if stage_cancelled(id) {
+            return Err("the stage was cancelled".to_string());
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .process_group(0)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        STAGE_BUILD_PGID.store(
+            i32::try_from(child.id()).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        child
+    };
     let res = stage_wait(id, &mut child, &log, limit);
     // Only ours: a newer stage may already have put its own build here.
     let _ = STAGE_BUILD_PGID.compare_exchange(
@@ -2149,7 +2425,13 @@ fn stage_build_note(dir: &str) -> Option<String> {
 }
 
 /// `stage_run` for a build: at most one look every 5 s, and a word only on a change.
-fn stage_run_build(id: u64, dir: &str, cmd: &mut Command, limit: u64) -> Result<(), String> {
+fn stage_run_build(
+    id: u64,
+    work: &str,
+    dir: &str,
+    cmd: &mut Command,
+    limit: u64,
+) -> Result<(), String> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
         let (stop, dir) = (stop.clone(), dir.to_string());
@@ -2171,14 +2453,19 @@ fn stage_run_build(id: u64, dir: &str, cmd: &mut Command, limit: u64) -> Result<
             }
         })
     };
-    let r = stage_run(id, cmd, limit);
+    let r = stage_run(id, work, cmd, limit);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = watcher.join();
     r
 }
 
 /// The whole job, on its own thread.
-fn stage_job(id: u64, ver: &str, variant: &str) -> Result<(), (&'static str, String)> {
+fn stage_job(
+    id: u64,
+    work: &str,
+    ver: &str,
+    variant: &str,
+) -> Result<(&'static str, String), (&'static str, String)> {
     // A run names no variant unless the admin chose one: this host's own, as at PREPARE.
     let variant = if variant.is_empty() {
         host_variant()
@@ -2187,7 +2474,7 @@ fn stage_job(id: u64, ver: &str, variant: &str) -> Result<(), (&'static str, Str
     };
     stage_say(id, "fetching", "", "");
     let root = effective_root("");
-    let manifest = fetch_verified_manifest(&format!("{root}/{variant}")).map_err(|t| {
+    let manifest = fetch_verified_manifest(&format!("{root}/{variant}"), 0).map_err(|t| {
         (
             if t.contains("signature") {
                 "sig"
@@ -2206,9 +2493,10 @@ fn stage_job(id: u64, ver: &str, variant: &str) -> Result<(), (&'static str, Str
     // can be replaced before the daemon reads them.  C `fell` (191 bytes).
     let mut fell = String::new();
     for (i, row) in rows.iter().enumerate() {
-        let _ = std::fs::remove_dir_all(format!("{STAGE_DIR}/build"));
-        let _ = std::fs::remove_file(format!("{STAGE_DIR}/archive.tar.gz"));
-        match stage_one(id, row) {
+        if stage_cancelled(id) {
+            return Err(("stopped", "the stage was cancelled".to_string()));
+        }
+        match stage_one(id, work, row) {
             Ok(()) => {
                 let word = if row.kind.eq_ignore_ascii_case("bin") {
                     "bin"
@@ -2216,12 +2504,11 @@ fn stage_job(id: u64, ver: &str, variant: &str) -> Result<(), (&'static str, Str
                     "src"
                 };
                 let note = format!("{}{}", row.label(), fell);
-                stage_say(id, "staged", word, clip(&note, STAGE_NOTE_MAX));
-                return Ok(());
+                return Ok((word, clip(&note, STAGE_NOTE_MAX).to_string()));
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(format!("{STAGE_DIR}/build"));
-                let _ = std::fs::remove_file(format!("{STAGE_DIR}/archive.tar.gz"));
+                let _ = std::fs::remove_dir_all(format!("{work}/build"));
+                let _ = std::fs::remove_file(format!("{work}/archive.tar.gz"));
                 if let Some(next) = rows.get(i + 1) {
                     let note = format!(
                         "the {} build: {}; trying the {} build",
@@ -2243,11 +2530,11 @@ fn stage_job(id: u64, ver: &str, variant: &str) -> Result<(), (&'static str, Str
 }
 
 /// One candidate, in the stage job: fetch, verify, unpack, build (source),
-/// -selftest, and keep it as STAGE_DIR/new.  C `stage_one`.
-fn stage_one(id: u64, row: &ManifestRow) -> Result<(), (&'static str, String)> {
+/// -selftest, and keep the result in the worker's directory.  C `stage_one`.
+fn stage_one(id: u64, work: &str, row: &ManifestRow) -> Result<(), (&'static str, String)> {
     let is_bin = row.kind.eq_ignore_ascii_case("bin");
     let word = if is_bin { "bin" } else { "src" };
-    let archive = format!("{STAGE_DIR}/archive.tar.gz");
+    let archive = format!("{work}/archive.tar.gz");
     if !download_said(id, &row.url, &archive) {
         return Err(("net", "artifact download failed".to_string()));
     }
@@ -2255,11 +2542,12 @@ fn stage_one(id: u64, row: &ManifestRow) -> Result<(), (&'static str, String)> {
     if !crypto::sha256_file_hex(&archive).is_some_and(|h| h.eq_ignore_ascii_case(&row.hash)) {
         return Err(("hash", "artifact SHA-256 mismatch".to_string()));
     }
-    let bdir = format!("{STAGE_DIR}/build");
+    let bdir = format!("{work}/build");
     std::fs::create_dir(&bdir)
         .map_err(|_| ("dir", "could not make the build directory".to_string()))?;
     stage_run(
         id,
+        work,
         Command::new("tar").args(["-xzf", &archive, "--strip-components=1", "-C", &bdir]),
         120,
     )
@@ -2273,12 +2561,19 @@ fn stage_one(id: u64, row: &ManifestRow) -> Result<(), (&'static str, String)> {
             bin = format!("{bdir}/target/release/irchub");
             stage_run_build(
                 id,
+                work,
                 &bdir,
                 Command::new("cargo").args(["build", "--release", "--manifest-path", &cargo]),
                 limit,
             )
         } else {
-            let r = stage_run_build(id, &bdir, Command::new("make").args(["-C", &bdir]), limit);
+            let r = stage_run_build(
+                id,
+                work,
+                &bdir,
+                Command::new("make").args(["-C", &bdir]),
+                limit,
+            );
             if !std::path::Path::new(&bin).exists()
                 || std::path::Path::new(&format!("{bdir}/bin/irchub")).exists()
             {
@@ -2299,78 +2594,120 @@ fn stage_one(id: u64, row: &ManifestRow) -> Result<(), (&'static str, String)> {
     }
     let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700));
     stage_say(id, "testing", word, "");
-    stage_run(id, Command::new(&bin).arg("-selftest"), SELFTEST_TIMEOUT).map_err(|e| {
+    stage_run(
+        id,
+        work,
+        Command::new(&bin).arg("-selftest"),
+        SELFTEST_TIMEOUT,
+    )
+    .map_err(|e| {
         (
             "selftest",
             format!("new build failed its selftest: {}", clip(&e, 200)),
         )
     })?;
-    std::fs::rename(&bin, format!("{STAGE_DIR}/new"))
+    std::fs::rename(&bin, format!("{work}/new"))
         .map_err(|_| ("dir", "could not keep the staged build".to_string()))?;
     let _ = std::fs::remove_dir_all(&bdir);
     let _ = std::fs::remove_file(&archive);
     Ok(())
 }
 
+/// Finish under the stage lock. The completed build becomes visible to COMMIT
+/// and the event loop together.
+fn stage_finish(
+    s: &mut StageState,
+    id: u64,
+    work: &str,
+    published: &str,
+    result: Result<(&str, String), (&str, String)>,
+) -> bool {
+    if s.gen_id != id || !s.running {
+        return false;
+    }
+    let (phase, code, note) = match result {
+        Ok((code, note)) if std::fs::rename(work, published).is_ok() => ("staged", code, note),
+        Ok(_) => (
+            "failed",
+            "stopped",
+            "the stage stopped before it finished".to_string(),
+        ),
+        Err((code, note)) => ("failed", code, note),
+    };
+    s.phase = phase.to_string();
+    s.code = code.to_string();
+    s.note = note.replace(['|', '\r', '\n'], " ");
+    s.running = false;
+    s.changed = true;
+    s.ready = phase == "staged";
+    s.done = cron_now();
+    s.ready
+}
+
 /// A hub's STAGE.  Starting again for the same build is a no-op, so a repeat costs
 /// nothing.
 pub fn stage_start(id: &str, ver: &str, variant: &str) {
-    if let Ok(g) = STAGE.lock()
-        && let Some(s) = g.as_ref()
+    let Ok(mut g) = STAGE.lock() else {
+        return;
+    };
+    if let Some(s) = g.as_ref()
         && s.id == id
         && (s.running || s.ready)
     {
         return;
     }
-    stage_clear();
+    stage_cancel_build();
     stage_rm();
-    let gen_id = STAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let gen_id = STAGE_GEN.load(std::sync::atomic::Ordering::Relaxed);
     let mut s = StageState {
         gen_id,
         id: id.to_string(),
         ver: ver.to_string(),
+        var: if variant.is_empty() {
+            host_variant().to_string()
+        } else {
+            variant.to_string()
+        },
         phase: "fetching".to_string(),
         started: cron_now(),
         running: true,
         ..Default::default()
     };
-    if std::fs::create_dir(STAGE_DIR).is_err() {
-        s.phase = "failed".to_string();
-        s.code = "dir".to_string();
-        s.note = format!("could not make {STAGE_DIR}");
-        s.running = false;
-    }
-    let go = s.running;
-    if let Ok(mut g) = STAGE.lock() {
-        *g = Some(s);
-    }
-    if !go {
-        return;
-    }
+    let work = match nix::unistd::mkdtemp(format!("{STAGE_WORK}XXXXXX").as_str()) {
+        Ok(path) => path
+            .into_os_string()
+            .into_string()
+            .expect("ASCII stage path"),
+        Err(_) => {
+            s.phase = "failed".to_string();
+            s.code = "dir".to_string();
+            s.note = format!("could not make {STAGE_DIR}");
+            s.running = false;
+            *g = Some(s);
+            return;
+        }
+    };
+    *g = Some(s);
     let (ver, variant) = (ver.to_string(), variant.to_string());
     std::thread::spawn(move || {
-        let done = stage_job(gen_id, &ver, &variant);
-        if let Err((code, note)) = &done {
-            stage_say(gen_id, "failed", code, note);
-        }
+        let result = stage_job(gen_id, &work, &ver, &variant);
         if let Ok(mut g) = STAGE.lock()
             && let Some(s) = g.as_mut()
-            && s.gen_id == gen_id
+            && !stage_cancelled(gen_id)
+            && stage_finish(s, gen_id, &work, STAGE_DIR, result)
         {
-            s.running = false;
-            s.changed = true;
-            s.ready = done.is_ok();
-            s.done = cron_now();
+            return;
         }
+        let _ = std::fs::remove_dir_all(work);
     });
 }
 
 pub fn stage_clear() {
-    STAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    stage_kill_build();
-    let had = STAGE.lock().ok().and_then(|mut g| g.take()).is_some();
-    if had {
-        stage_rm();
+    if let Ok(mut g) = STAGE.lock() {
+        stage_cancel_build();
+        if g.take().is_some() {
+            stage_rm();
+        }
     }
 }
 
@@ -2387,41 +2724,33 @@ pub fn stage_unsaid() {
 /// When the hub should hear: the run's id and "phase|code|note".
 pub fn stage_tick() -> Option<(String, String)> {
     let now = cron_now();
-    let mut expired = false;
-    let out = {
-        let mut g = STAGE.lock().ok()?;
-        let s = g.as_mut()?;
-        if s.running && now.saturating_sub(s.started) > UPGRADE_BUILD_SECS {
-            s.running = false;
-            s.phase = "failed".to_string();
-            s.code = "limit".to_string();
-            s.note = "the stage ran past its limit".to_string();
-            s.changed = true;
-            STAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        // A failed stage holds nothing worth keeping, and the run may not come back to say so.
-        if s.changed && !s.running && s.phase == "failed" {
-            stage_rm();
-        }
-        if s.ready && now.saturating_sub(s.done) > UPGRADE_STAGE_KEEP {
-            expired = true;
-            None
-        } else if s.changed
-            || s.said == 0
-            || (s.running && now.saturating_sub(s.said) >= UPGRADE_STAGE_BEAT)
-        {
-            // A beat while it works: silence is how the driver tells a stage has died.
-            s.changed = false;
-            s.said = now;
-            Some((s.id.clone(), format!("{}|{}|{}", s.phase, s.code, s.note)))
-        } else {
-            None
-        }
-    };
-    if expired {
-        stage_clear();
+    let mut g = STAGE.lock().ok()?;
+    let s = g.as_mut()?;
+    if s.running && now.saturating_sub(s.started) > UPGRADE_BUILD_SECS {
+        stage_cancel_build();
+        s.gen_id = STAGE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        s.ready = false;
+        s.running = false;
+        s.phase = "failed".to_string();
+        s.code = "limit".to_string();
+        s.note = "the stage ran past its limit".to_string();
+        s.changed = true;
     }
-    out
+    if s.ready && now.saturating_sub(s.done) > UPGRADE_STAGE_KEEP {
+        *g = None;
+        stage_rm();
+        None
+    } else if s.changed
+        || s.said == 0
+        || (s.running && now.saturating_sub(s.said) >= UPGRADE_STAGE_BEAT)
+    {
+        // A beat while it works: silence is how the driver tells a stage has died.
+        s.changed = false;
+        s.said = now;
+        Some((s.id.clone(), format!("{}|{}|{}", s.phase, s.code, s.note)))
+    } else {
+        None
+    }
 }
 
 /// A stage belongs to one process: whatever a dead one left is rubbish.
@@ -2435,7 +2764,10 @@ pub fn stage_boot_clean() {
     if let Ok(rd) = std::fs::read_dir(".") {
         for e in rd.flatten() {
             if let Some(n) = e.file_name().to_str()
-                && n.starts_with(STAGE_ASIDE)
+                && (n.starts_with(STAGE_ASIDE)
+                    || n.strip_prefix(STAGE_WORK).is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    }))
             {
                 let _ = std::fs::remove_dir_all(n);
             }
@@ -2537,17 +2869,56 @@ pub fn tidy_tick(exe: &str, busy: bool) -> bool {
 }
 
 /// The staged build for this run, ready to swap in.
-fn stage_ready_for(id: &str, ver: &str) -> bool {
+fn stage_ready_for(id: &str, ver: &str, variant: &str) -> bool {
+    let want = if variant.is_empty() {
+        host_variant()
+    } else {
+        variant
+    };
     STAGE.lock().ok().is_some_and(|g| {
         g.as_ref()
-            .is_some_and(|s| s.ready && s.id == id && s.ver == ver)
-    }) && std::path::Path::new(&format!("{STAGE_DIR}/new")).exists()
+            .is_some_and(|s| s.ready && s.id == id && s.ver == ver && s.var == want)
+            && std::path::Path::new(&format!("{STAGE_DIR}/new")).exists()
+    })
 }
 
-/// The upgrade script.  `kind` decides the middle of it: a prebuilt binary is
-/// unpacked and moved into place, a source tarball is compiled first.  Either
-/// way the previous binary stays at `<exe>.prev` — the driving hub, not the
-/// script, decides whether to keep it.
+/// Where the stage of this run stands (review UP-6): Ok(true) staged and
+/// ready, Ok(false) still working (or its last change not yet reported, so
+/// the driver hears it first), Err((code, note)) failed or gone.  C
+/// `hub_update_stage_state`.
+pub fn stage_state(id: &str, ver: &str, variant: &str) -> Result<bool, (String, String)> {
+    let gone = || {
+        Err((
+            "stopped".to_string(),
+            "the stage for this commit is gone".to_string(),
+        ))
+    };
+    let Ok(g) = STAGE.lock() else {
+        return gone();
+    };
+    let Some(s) = g.as_ref().filter(|s| s.id == id && s.ver == ver) else {
+        return gone();
+    };
+    if s.running || s.changed {
+        return Ok(false);
+    }
+    drop(g);
+    if stage_ready_for(id, ver, variant) {
+        return Ok(true);
+    }
+    let g = STAGE.lock().ok();
+    let s = g.as_ref().and_then(|g| g.as_ref());
+    let code = s.map(|s| s.code.clone()).filter(|c| !c.is_empty());
+    let note = s.map(|s| s.note.clone()).filter(|c| !c.is_empty());
+    Err((
+        code.unwrap_or_else(|| "stopped".to_string()),
+        note.unwrap_or_else(|| "the stage stopped before it finished".to_string()),
+    ))
+}
+
+/// The upgrade script: the staged build goes in.  The previous binary stays
+/// at `<exe>.prev` — the driving hub, not the script, decides whether to keep
+/// it.
 ///
 /// It ends in a startup watchdog.  The new build daemonizes, so the script
 /// outlives it: start it, give it UPGRADE_WATCH_SECS, and if its daemon is not
@@ -2558,68 +2929,26 @@ fn stage_ready_for(id: &str, ver: &str) -> bool {
 /// old build reports "version-mismatch" on its first peer link and the driver
 /// learns of it at once.  The hub execs this script, so OLD_PID is usually
 /// the script itself; waiting on it would only burn 30 s of every restart.
-fn upgrade_script(pid: u32, kind: &str, archive: &str, exe: &str, selftest: bool) -> String {
-    let staged = kind.eq_ignore_ascii_case("staged");
-    let tar = if staged {
-        String::new()
-    } else {
-        format!(
-            "tar -xzf \"{archive}\" --strip-components=1 -C \"$UPGRADE_DIR\" 2>/dev/null || rollback \"could not extract artifact\"\n"
-        )
-    };
-    let build = if staged {
-        // Fetched, built and selftested while the old build ran: only the swap is left.
-        format!(
-            "NEW_BIN=\"{STAGE_DIR}/new\"\n[ -x \"$NEW_BIN\" ] || rollback \"the staged build is gone\""
-        )
-    } else if kind.eq_ignore_ascii_case("bin") {
-        // Prebuilt: the tarball holds the binary itself, no toolchain needed.
-        // No "run it once" probe — irchub has no --version flag and starting a
-        // second instance would fight the one we are replacing for the pid
-        // lock.  The driving hub is the health monitor.
-        r#"NEW_BIN="$UPGRADE_DIR/irchub"
-chmod 700 "$NEW_BIN" 2>/dev/null
-[ -x "$NEW_BIN" ] || rollback "artifact binary is not executable""#
-            .to_string()
-    } else {
-        r#"cd "$UPGRADE_DIR" || rollback "build directory vanished"
-if [ -f Cargo.toml ]; then
-  cargo build --release >build.log 2>&1
-  BUILT=target/release/irchub
-else
-  make clean >/dev/null 2>&1
-  make >make.log 2>&1
-  BUILT=bin/irchub
-  [ -f "$BUILT" ] || BUILT=irchub
-fi
-cd ..
-NEW_BIN="$UPGRADE_DIR/$BUILT"
-[ -f "$NEW_BIN" ] || rollback "build failed (see $UPGRADE_DIR)""#
-            .to_string()
-            // A source build is only testable once built: its -selftest runs
-            // here, before the mv, for a target that knows the flag.
-            + if selftest {
-                "\n\"$NEW_BIN\" -selftest </dev/null >/dev/null 2>&1 || rollback \"new build failed its selftest\""
-            } else {
-                ""
-            }
-    };
+fn upgrade_script(pid: u32, exe: &str) -> String {
+    // Fetched, built and selftested by the stage while the old build ran:
+    // only the swap is left.  Nothing else is installed (review UP-6).
+    let build = format!(
+        "NEW_BIN=\"{STAGE_DIR}/new\"\n[ -x \"$NEW_BIN\" ] || rollback \"the staged build is gone\""
+    );
+    // UP-4: the path is single-quoted once, never expanded.
+    let exe_def = failback_quoted("EXE", exe);
     format!(
         r#"#!/bin/bash
 set -u
-OLD_PID={pid}
+{exe_def}OLD_PID={pid}
 for i in $(seq 1 30); do
   [ "$OLD_PID" = "$$" ] && break
   kill -0 $OLD_PID 2>/dev/null || break
   sleep 1
 done
-UPGRADE_DIR="./hub_build_tmp"
-rm -rf "$UPGRADE_DIR"
-mkdir "$UPGRADE_DIR" || exit 1
 rollback() {{
   echo "[UPGRADE] FAILED: $1 — restoring previous build"
   ./{FAILBACK_FILE} restore "$1"
-  rm -rf "$UPGRADE_DIR" "{archive}"
   wait
   grep -qx "OLD_PID=$OLD_PID" ./{HUB_UPGRADE_SCRIPT} 2>/dev/null && rm -f ./{HUB_UPGRADE_SCRIPT}
   exit 0
@@ -2627,14 +2956,13 @@ rollback() {{
 ./{FAILBACK_FILE} phase installing $$
 FB_ID=$(cut -d'|' -f1 <"{FAILBACK_STATE}" 2>/dev/null)
 ( while ./{FAILBACK_FILE} tick "$FB_ID"; do sleep 10; done ) </dev/null >/dev/null 2>&1 &
-{tar}{build}
-mv -f "$NEW_BIN" "{exe}" || rollback "could not install new binary"
-chmod 700 "{exe}"
+{build}
+mv -f "$NEW_BIN" "$EXE" || rollback "could not install new binary"
+chmod 700 "$EXE"
 rm -f "{HUB_PID_FILE}"
-rm -rf "$UPGRADE_DIR" "{archive}" 2>/dev/null
 rm -rf {STAGE_DIR} 2>/dev/null
 ./{FAILBACK_FILE} phase started $$
-"{exe}" </dev/null >/dev/null 2>&1
+"$EXE" </dev/null >/dev/null 2>&1
 wait
 grep -qx "OLD_PID=$OLD_PID" ./{HUB_UPGRADE_SCRIPT} 2>/dev/null && rm -f ./{HUB_UPGRADE_SCRIPT}
 exit 0
@@ -2664,109 +2992,26 @@ pub fn commit(
         return Err("rejected malformed variant".to_string());
     }
     can_take_local(target_ver, want_variant, "")?;
-    // The run picks only the variant subtree under this hub's own root.  That
-    // is what lets one run leave each node on its own kind of build — and
-    // lets an admin move a hub from the Rust build to the C one.
-    let root = effective_root("");
-    if root.len() >= 512 || root.contains([';', '|', '&', '`', '$', ' ', '\t', '\r', '\n']) {
-        return Err("rejected malformed manifest base".to_string());
-    }
-    let tree = format!("{root}/{want_variant}");
-
     crate::hlog_info!(
         "[UPGRADE] Commit {upgrade_id}: {} -> {target_ver} (variant {want_variant})\n",
         HUB_VERSION
     );
 
-    let (row_kind, archive) = if stage_ready_for(upgrade_id, target_ver) {
-        crate::hlog_info!("[UPGRADE] Using the build staged for {target_ver}\n");
-        ("staged".to_string(), String::new())
-    } else {
-        stage_clear();
-        let manifest = fetch_verified_manifest(&tree)?;
-        let rows = manifest_candidates(&manifest, target_ver, want_variant)?;
-        // A target older than MESH_MIN_VERSION would be refused by every peer and bot.
-        if version_cmp(target_ver, MESH_MIN_VERSION) == std::cmp::Ordering::Less {
-            return Err(format!(
-                "target predates {MESH_MIN_VERSION}, the oldest the mesh links with"
-            ));
-        }
-        // Every candidate in turn, best first (gnu, static, src: irchub plan
-        // §2): the first whose download, hash and -selftest pass is the one.
-        // A source build is checked by the script.  C hub_update_perform.
-        let mut last = String::new();
-        let mut chosen: Option<(String, String)> = None;
-        for (i, row) in rows.iter().enumerate() {
-            let url_name = row
-                .url
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("irchub.tar.gz");
-            let archive = sanitize_filename(url_name)
-                .ok_or("artifact filename in manifest is not acceptable")?;
-            // Every release artifact is named "<product>-…tar.gz" (see the
-            // releases repo README).  A base override that names the OTHER
-            // product's tree would otherwise hand this daemon the wrong binary
-            // and install it over itself — fail closed here, where nothing has
-            // been downloaded yet.
-            if !archive.starts_with("irchub-") {
-                return Err("manifest artifact is not a irchub release".to_string());
-            }
-            crate::hlog_info!(
-                "[UPGRADE] Fetching the {} artifact {archive}\n",
-                row.label()
-            );
-            let no = if !download(&row.url, &archive) {
-                Some("artifact download failed".to_string())
-            } else if !crypto::sha256_file_hex(&archive)
-                .is_some_and(|h| h.eq_ignore_ascii_case(&row.hash))
-            {
-                Some("artifact SHA-256 mismatch".to_string())
-            } else if row.kind.eq_ignore_ascii_case("bin") {
-                // Run the new build's own -selftest BEFORE anything is
-                // renamed: a build that cannot run here is refused with
-                // nothing touched.
-                crate::hlog_info!("[UPGRADE] Running the new build's selftest\n");
-                match staged_selftest(&archive) {
-                    Err(e) => Some(format!("new build failed its selftest: {e}")),
-                    Ok(()) => {
-                        crate::hlog_info!(
-                            "[UPGRADE] Staged {target_ver} ({}) passed its selftest\n",
-                            row.label()
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            match no {
-                None => {
-                    chosen = Some((row.kind.clone(), archive));
-                    break;
-                }
-                Some(e) => {
-                    let _ = std::fs::remove_file(&archive);
-                    last = format!("the {} build: {e}", row.label());
-                    if let Some(next) = rows.get(i + 1) {
-                        crate::hlog_warning!(
-                            "[UPGRADE] {last}; trying the {} build\n",
-                            next.label()
-                        );
-                    }
-                }
-            }
-        }
-        chosen.ok_or(last)?
-    };
+    // Only a staged build goes in (review UP-6): the caller has the stage get
+    // one ready first, so the event loop never downloads or tests.
+    if !stage_ready_for(upgrade_id, target_ver, want_variant) {
+        return Err("no build is staged for this commit".to_string());
+    }
+    crate::hlog_info!("[UPGRADE] Using the build staged for {target_ver}\n");
 
     // End the previous upgrade's failback before laying down anything of this
     // one.  Its loop may be inside finish(), which edits cron for a second or
     // more before removing the state, the script and upgrade.sh: whatever this
     // upgrade had written by then would go with them (nightly 2026-11-06).
     // "done" waits on the lock a tick holds, so that tick is over when it returns.
-    failback_clear();
+    if !failback_clear() {
+        return Err("previous failback cleanup incomplete".to_string());
+    }
 
     // Flush the live config, then snapshot the pair we may have to restore.
     // The config is copied (this hub still needs it); the binary is renamed,
@@ -2774,31 +3019,26 @@ pub fn commit(
     let saves = config::saves();
     config::write(state);
     if config::saves() == saves {
-        if !archive.is_empty() {
-            let _ = std::fs::remove_file(&archive);
-        }
         return Err("could not save the config before the swap".to_string());
     }
     let exe = state.executable_path.clone();
     let prev_exe = format!("{exe}{HUB_UPGRADE_PREV_SUFFIX}");
     let prev_cfg = format!("{HUB_CONFIG_FILE}{HUB_UPGRADE_PREV_SUFFIX}");
-    if std::fs::copy(HUB_CONFIG_FILE, &prev_cfg).is_err() {
-        let _ = std::fs::remove_file(&archive);
+    if !copy_file(HUB_CONFIG_FILE, &prev_cfg, 0o600) {
         return Err("could not snapshot config for rollback".to_string());
     }
     // Both are copied: <exe> stays in place until the new one is renamed over
     // it, so there is never a moment with no binary there.
     let prev_tmp = format!("{prev_exe}.tmp");
-    if std::fs::copy(&exe, &prev_tmp).is_err() || std::fs::rename(&prev_tmp, &prev_exe).is_err() {
+    if !copy_file(&exe, &prev_tmp, 0o700) || std::fs::rename(&prev_tmp, &prev_exe).is_err() {
         let _ = std::fs::remove_file(&prev_tmp);
         let _ = std::fs::remove_file(&prev_cfg);
-        let _ = std::fs::remove_file(&archive);
         return Err("could not retain previous binary".to_string());
     }
 
     // From here a failure is the script's to handle: it restores <exe>.prev
     // and restarts the old build rather than leaving this hub with no binary.
-    let script = upgrade_script(std::process::id(), &row_kind, &archive, &exe, true);
+    let script = upgrade_script(std::process::id(), &exe);
     let staged = marker_write(upgrade_id, target_ver, want_variant)
         && OpenOptions::new()
             .write(true)
@@ -2808,7 +3048,8 @@ pub fn commit(
             .open(format!("{HUB_UPGRADE_SCRIPT}.tmp"))
             .and_then(|mut f| {
                 f.write_all(script.as_bytes())?;
-                f.set_permissions(std::fs::Permissions::from_mode(0o700))
+                f.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                f.sync_all()
             })
             .and_then(|_| std::fs::rename(format!("{HUB_UPGRADE_SCRIPT}.tmp"), HUB_UPGRADE_SCRIPT))
             .map_err(|_| {
@@ -2818,7 +3059,7 @@ pub fn commit(
         && failback_stage(
             &exe,
             upgrade_id,
-            !row_kind.eq_ignore_ascii_case("src"),
+            true,
             HUB_CONFIG_FILE,
             HUB_PID_FILE,
             HUB_UPGRADE_SCRIPT,
@@ -2829,7 +3070,6 @@ pub fn commit(
         let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
         let _ = std::fs::remove_file(&prev_exe);
         let _ = std::fs::remove_file(&prev_cfg);
-        let _ = std::fs::remove_file(&archive);
         return Err("could not stage the upgrade script".to_string());
     }
 
@@ -2847,6 +3087,7 @@ pub fn commit(
     crate::hlog_info!("[UPGRADE] Could not run {HUB_UPGRADE_SCRIPT}: {err}\n");
     failback_clear();
     let _ = std::fs::remove_file(&prev_exe);
+    let _ = std::fs::remove_file(&prev_cfg); // holds the hub key: no leftover snapshot
     let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
     eprintln!("exec of the upgrade script failed: {err}");
     std::process::exit(1);
@@ -2854,32 +3095,27 @@ pub fn commit(
 
 /// The feature names this host's CPU reports (/proc/cpuinfo `flags` on
 /// x86_64, `Features` on aarch64).  Read once.
-fn host_cpu_features() -> &'static std::collections::HashSet<String> {
+type CpuFeatures = std::collections::HashSet<String>;
+fn host_cpu_features() -> Option<&'static CpuFeatures> {
     use std::sync::OnceLock;
-    static SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    SET.get_or_init(|| {
-        let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-        cpuinfo_features(&text)
-    })
+    static SET: OnceLock<Option<CpuFeatures>> = OnceLock::new();
+    SET.get_or_init(|| cpuinfo_features(&std::fs::read_to_string("/proc/cpuinfo").ok()?))
+        .as_ref()
 }
-
-fn cpuinfo_features(text: &str) -> std::collections::HashSet<String> {
-    text.lines()
+fn cpuinfo_features(text: &str) -> Option<CpuFeatures> {
+    let (_, flags) = text
+        .lines()
         .filter_map(|l| l.split_once(':'))
-        .filter(|(k, _)| matches!(k.trim(), "flags" | "Features"))
-        .flat_map(|(_, v)| v.split_whitespace().map(str::to_string))
-        .collect()
+        .find(|(k, _)| matches!(k.trim(), "flags" | "Features"))?;
+    Some(flags.split_whitespace().map(str::to_string).collect())
 }
 
 /// The first feature a manifest `cpu` column (column 10) needs that `have`
 /// lacks on `arch`, or `None`.  "-" or empty = no requirement; an entry may
 /// be arch-qualified ("x86_64:avx2") and then applies only on that arch;
 /// "neon" is accepted for aarch64's "asimd".
-fn cpu_missing<'a>(
-    spec: &'a str,
-    arch: &str,
-    have: &std::collections::HashSet<String>,
-) -> Option<&'a str> {
+fn cpu_missing<'a>(spec: &'a str, arch: &str, have: Option<&CpuFeatures>) -> Option<&'a str> {
+    let have = have?;
     if spec.is_empty() || spec == "-" {
         return None;
     }
@@ -2894,82 +3130,166 @@ fn cpu_missing<'a>(
     })
 }
 
-/// Unpack `archive` into a staging directory and run the binary in it with
-/// `-selftest` from the working directory (so it reads this node's config and
-/// pass file), killed after SELFTEST_TIMEOUT.  The staging directory is
-/// always removed.  `Err` carries the first line of what the build printed.
-fn staged_selftest(archive: &str) -> Result<(), String> {
-    let dir = "./irchub_selftest_tmp";
-    let _ = std::fs::remove_dir_all(dir);
-    let out = (|| {
-        std::fs::create_dir(dir)
-            .map_err(|_| "could not create the staging directory".to_string())?;
-        let ok = Command::new("tar")
-            .args(["-xzf", archive, "--strip-components=1", "-C", dir])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return Err("could not extract artifact".to_string());
-        }
-        run_selftest(&format!("{dir}/irchub"))
-    })();
-    let _ = std::fs::remove_dir_all(dir);
-    out
-}
-
-/// Run `bin -selftest`, polling for its exit and killing it at the timeout.
-fn run_selftest(bin: &str) -> Result<(), String> {
-    use std::io::Read;
-    let mut child = Command::new(bin)
-        .arg("-selftest")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run it ({e})"))?;
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(SELFTEST_TIMEOUT);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if std::time::Instant::now() < end => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {SELFTEST_TIMEOUT} s"));
-            }
-        }
-    };
-    let mut text = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_string(&mut text);
-    }
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut text);
-    }
-    if status.success() {
-        return Ok(());
-    }
-    let first = text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    Err(if first.is_empty() {
-        format!("exited with {status}")
-    } else {
-        first.chars().take(160).collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cmp::Ordering::*;
+
+    #[test]
+    fn busy_done_preserves_restore_files() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-done-XXXXXX")).unwrap();
+        let files = [
+            FAILBACK_STATE,
+            FAILBACK_CONFIRM,
+            FAILBACK_FILE,
+            "upgrade.sh",
+        ];
+        for file in files {
+            std::fs::write(root.join(file), "keep").unwrap();
+        }
+        std::fs::write(root.join(".upgrade.lock"), std::process::id().to_string()).unwrap();
+        // Skip the real wait and keep cron entirely out of this test.
+        let script = FAILBACK_BODY
+            .replace("done) take_lock", "done) cron_edit() { :; }; take_lock")
+            .replace(
+                "take_lock \"$LOCK\" 20 || exit 5",
+                "take_lock \"$LOCK\" 1 || exit 5",
+            );
+        let status = Command::new("sh")
+            .current_dir(&root)
+            .env("D", &root)
+            .env("HOME", &root)
+            .env("EXE", "irchub")
+            .env("SCRIPT", "upgrade.sh")
+            .args(["-c", &script, "test", "done"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(CRON_RC_BUSY));
+        for file in files {
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), b"keep");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_files_preserves_both_configs_on_failure() {
+        use std::fs;
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-rollback-XXXXXX")).unwrap();
+        let exe = root.join("hub");
+        let prev_exe = root.join("hub.prev");
+        let cfg = root.join("cfg");
+        let prev = root.join("cfg.prev");
+        let saved = root.join("cfg.live");
+        let restore = || rollback_files(&exe, &prev_exe, &cfg, &prev, &saved);
+        fs::write(&exe, "new").unwrap();
+        fs::write(&prev_exe, "old").unwrap();
+        fs::write(&cfg, "current").unwrap();
+        fs::write(&prev, "retained").unwrap();
+        fs::write(&saved, "recovery").unwrap();
+        assert_eq!(restore(), None);
+        assert_eq!(fs::read(&saved).unwrap(), b"recovery");
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read(&cfg).unwrap(), b"current");
+        assert_eq!(fs::read(&prev).unwrap(), b"retained");
+
+        fs::remove_file(&saved).unwrap();
+        fs::remove_file(&prev_exe).unwrap();
+        assert_eq!(restore(), None);
+        assert_eq!(fs::read(&cfg).unwrap(), b"current");
+        assert_eq!(fs::read(&prev).unwrap(), b"retained");
+        assert!(!saved.exists());
+
+        fs::write(&prev_exe, "old").unwrap();
+        assert_eq!(restore(), Some(true));
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(fs::read(&cfg).unwrap(), b"retained");
+        assert!(!prev.exists() && !saved.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_files_distinguishes_missing_and_invalid_snapshots() {
+        use std::fs;
+        let root =
+            nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-rollback-XXXXXX")).unwrap();
+        let exe = root.join("hub");
+        let prev_exe = root.join("hub.prev");
+        let cfg = root.join("cfg");
+        let prev = root.join("cfg.prev");
+        let saved = root.join("cfg.live");
+        let restore = || rollback_files(&exe, &prev_exe, &cfg, &prev, &saved);
+        fs::write(&prev_exe, "old").unwrap();
+        fs::write(&cfg, "current").unwrap();
+        std::os::unix::fs::symlink("missing", &prev).unwrap();
+        assert_eq!(restore(), None);
+        assert!(!exe.exists());
+        fs::remove_file(&prev).unwrap();
+        fs::hard_link(&cfg, &prev).unwrap();
+        assert_eq!(restore(), Some(true));
+        assert!(!saved.exists());
+        fs::remove_file(&prev).unwrap();
+        fs::write(&prev_exe, "older").unwrap();
+        assert_eq!(restore(), Some(false));
+        assert_eq!(fs::read(&exe).unwrap(), b"older");
+        assert_eq!(fs::read(&cfg).unwrap(), b"current");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stage_publishes_only_the_current_running_generation() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-stage-XXXXXX")).unwrap();
+        let old = root.join("old");
+        let current = root.join("current");
+        let published = root.join(STAGE_DIR);
+        for (work, contents) in [(&old, "old"), (&current, "current")] {
+            std::fs::create_dir(work).unwrap();
+            std::fs::write(work.join("new"), contents).unwrap();
+        }
+        let mut stage = StageState {
+            gen_id: 2,
+            running: true,
+            ..Default::default()
+        };
+        let published_path = published.to_str().unwrap();
+        let complete = |stage: &mut StageState, id, work| {
+            stage_finish(
+                stage,
+                id,
+                work,
+                published_path,
+                Ok(("bin", "static".into())),
+            )
+        };
+
+        assert!(!complete(&mut stage, 1, old.to_str().unwrap()));
+        assert!(!published.exists());
+        assert!(stage.running);
+        stage.running = false;
+        assert!(!complete(&mut stage, 2, current.to_str().unwrap()));
+        assert!(!published.exists());
+
+        stage.running = true;
+        assert!(complete(&mut stage, 2, current.to_str().unwrap()));
+        assert!(!complete(&mut stage, 1, old.to_str().unwrap()));
+        std::fs::remove_dir_all(&old).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(published.join("new")).unwrap(),
+            "current"
+        );
+        assert!(stage.ready && !stage.running);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn url_host_trusted_refuses_userinfo_behind_a_colon() {
+        // UP-3
+        assert!(url_host_trusted("https://github.com/x/y"));
+        assert!(url_host_trusted("https://github.com:443/x"));
+        assert!(!url_host_trusted("https://github.com@evil.example/x"));
+        assert!(!url_host_trusted("https://github.com:x@evil.example/x"));
+        assert!(!url_host_trusted("https://evil.example/?a=github.com"));
+    }
 
     /// The downgrade guard compares through version_cmp, which must ignore a
     /// leading 'v' on either side — strverscmp alone ranks "v0.0.1" above
@@ -3019,11 +3339,6 @@ mod tests {
 
     #[test]
     fn names_and_urls() {
-        assert_eq!(
-            sanitize_filename("v2.0.tar.gz").as_deref(),
-            Some("v2.0.tar.gz")
-        );
-        assert!(sanitize_filename("evil.sh").is_none());
         assert!(validate_url("https://github.com/x/y/archive/v1.tar.gz"));
         assert!(!validate_url("https://github.com/x;rm"));
         assert!(!validate_url("http://github.com/x"));
@@ -3120,10 +3435,13 @@ v3.0.0 2026-03-01 https://github.com/x/c.tar.gz cc none bin any any v2.0.0
 
     #[test]
     fn watchdog_script_shape() {
-        let s = upgrade_script(42, "bin", "a.tar.gz", "/x/irchub", true);
+        let s = upgrade_script(42, "/x/irchub");
+        // only the staged build goes in: tested by the stage, never here (UP-6)
         assert!(!s.contains("-selftest"));
-        let src = upgrade_script(42, "src", "a.tar.gz", "/x/irchub", true);
-        assert!(src.contains(r#""$NEW_BIN" -selftest"#));
+        assert!(!s.contains("tar -xzf"));
+        assert!(!s.contains("hub_build_tmp"));
+        assert!(!s.contains("UPGRADE_DIR"));
+        assert!(s.contains(&format!("NEW_BIN=\"{STAGE_DIR}/new\"")));
         assert!(s.contains(r#"[ "$OLD_PID" = "$$" ] && break"#));
         assert!(s.contains("phase started $$"));
         // Neither rollback path removes the marker.
@@ -3133,24 +3451,41 @@ v3.0.0 2026-03-01 https://github.com/x/c.tar.gz cc none bin any any v2.0.0
     #[test]
     fn cpu_column() {
         let have = cpuinfo_features(
-            "processor\t: 0\nflags\t\t: fpu aes pclmulqdq avx\n\nprocessor\t: 1\nflags\t\t: fpu aes\n",
+            "processor\t: 0\nflags\t\t: fpu aes pclmulqdq avx\n\nprocessor\t: 1\nflags\t\t: fpu aes avx2\n",
         );
-        assert_eq!(cpu_missing("-", "x86_64", &have), None);
-        assert_eq!(cpu_missing("", "x86_64", &have), None);
-        assert_eq!(cpu_missing("aes,pclmulqdq,avx", "x86_64", &have), None);
-        assert_eq!(cpu_missing("aes,avx2,bmi1", "x86_64", &have), Some("avx2"));
+        assert_eq!(cpu_missing("-", "x86_64", have.as_ref()), None);
+        assert_eq!(cpu_missing("", "x86_64", have.as_ref()), None);
         assert_eq!(
-            cpu_missing("aarch64:sha2,x86_64:avx", "x86_64", &have),
+            cpu_missing("aes,pclmulqdq,avx", "x86_64", have.as_ref()),
             None
         );
         assert_eq!(
-            cpu_missing("aarch64:sha2,x86_64:adx", "x86_64", &have),
+            cpu_missing("aes,avx2,bmi1", "x86_64", have.as_ref()),
+            Some("avx2")
+        );
+        assert_eq!(
+            cpu_missing("aarch64:sha2,x86_64:avx", "x86_64", have.as_ref()),
+            None
+        );
+        assert_eq!(
+            cpu_missing("aarch64:sha2,x86_64:adx", "x86_64", have.as_ref()),
             Some("adx")
         );
-        let arm = cpuinfo_features("Features\t: fp asimd aes pmull sha2\n");
-        assert_eq!(cpu_missing("neon,aes,pmull,sha2", "aarch64", &arm), None);
         assert_eq!(
-            cpu_missing("x86_64:avx2,aarch64:neon", "aarch64", &arm),
+            cpu_missing("aes", "x86_64", cpuinfo_features("").as_ref()),
+            None
+        );
+        assert_eq!(
+            cpu_missing("aes", "x86_64", cpuinfo_features("flags:").as_ref()),
+            Some("aes")
+        );
+        let arm = cpuinfo_features("Features\t: fp asimd aes pmull sha2\n");
+        assert_eq!(
+            cpu_missing("neon,aes,pmull,sha2", "aarch64", arm.as_ref()),
+            None
+        );
+        assert_eq!(
+            cpu_missing("x86_64:avx2,aarch64:neon", "aarch64", arm.as_ref()),
             None
         );
     }

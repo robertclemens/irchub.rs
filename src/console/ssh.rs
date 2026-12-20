@@ -24,7 +24,7 @@ use russh::server::{
 };
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, unbounded_channel};
 
 use super::ui::Ui;
 use super::{FromConsole, Shared, ToConsole};
@@ -177,8 +177,7 @@ fn clean_name(s: &str) -> String {
 
 /// What the console task hears from the handler.
 enum Ev {
-    Data(Vec<u8>),
-    Resize(u32, u32),
+    Data(zeroize::Zeroizing<Vec<u8>>),
     Eof,
     Close,
 }
@@ -206,8 +205,12 @@ struct Info {
     /// The most telling refusal, for the hub's log only.
     refuse_why: String,
     fail_sent: bool,
+    /// CS-2: the key exchange finished (run_stream returned).
+    kex_done: bool,
     shell: bool,
     drop_why: Option<String>,
+    /// CO-1: the Ed25519 key that passed auth.
+    authed_pub: [u8; 32],
 }
 
 struct H {
@@ -223,7 +226,8 @@ struct H {
     term: String,
     cols: u32,
     rows: u32,
-    events: Option<UnboundedSender<Ev>>,
+    events: Option<Sender<Ev>>,
+    resize: Option<tokio::sync::watch::Sender<(u32, u32)>>,
 }
 
 fn violation(info: &Mutex<Info>, why: &str) -> russh::Error {
@@ -269,7 +273,13 @@ impl H {
             }
         }
         let eq = crate::crypto::ct_eq(&want, &offered.unwrap_or([0u8; 32]));
-        if offered.is_some() && known && eq {
+        if let Some(o) = offered
+            && known
+            && eq
+        {
+            if let Ok(mut i) = self.info.lock() {
+                i.authed_pub = o;
+            }
             return true;
         }
         if offered.is_none() {
@@ -543,8 +553,8 @@ impl Handler for H {
     ) -> Result<(), Self::Error> {
         self.cols = col_width;
         self.rows = row_height;
-        if let Some(tx) = &self.events {
-            let _ = tx.send(Ev::Resize(col_width, row_height));
+        if let Some(tx) = &self.resize {
+            tx.send_replace((col_width, row_height));
         }
         Ok(())
     }
@@ -558,7 +568,11 @@ impl Handler for H {
         if Some(channel) == self.channel
             && let Some(tx) = &self.events
         {
-            let _ = tx.send(Ev::Data(data.to_vec()));
+            if data.len() > 65536 {
+                return Err(russh::Error::Disconnect);
+            }
+            tx.try_send(Ev::Data(zeroize::Zeroizing::new(data.to_vec())))
+                .map_err(|_| russh::Error::Disconnect)?;
         }
         Ok(())
     }
@@ -567,7 +581,7 @@ impl Handler for H {
         // No more input, but what was typed still gets its answer (a script
         // piping commands in and closing stdin).
         if let Some(tx) = &self.events {
-            let _ = tx.send(Ev::Eof);
+            tx.try_send(Ev::Eof).map_err(|_| russh::Error::Disconnect)?;
         } else {
             return Err(violation(&self.info, "client closed"));
         }
@@ -576,7 +590,8 @@ impl Handler for H {
 
     async fn channel_close(&mut self, _c: ChannelId, _s: &mut Session) -> Result<(), Self::Error> {
         if let Some(tx) = &self.events {
-            let _ = tx.send(Ev::Close);
+            tx.try_send(Ev::Close)
+                .map_err(|_| russh::Error::Disconnect)?;
         }
         Ok(())
     }
@@ -586,8 +601,8 @@ impl Handler for H {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let (authed, shell, user) = match self.info.lock() {
-            Ok(i) => (i.authed, i.shell, i.user.clone()),
+        let (authed, shell, user, authed_pub) = match self.info.lock() {
+            Ok(i) => (i.authed, i.shell, i.user.clone(), i.authed_pub),
             Err(_) => return Err(russh::Error::Disconnect),
         };
         if shell || !authed || Some(channel) != self.channel {
@@ -606,6 +621,7 @@ impl Handler for H {
             // no longer pre-auth
             c.unregister(self.pre_id);
         }
+        let permit = ConsolePermit(self.ctx.clone());
         let Ok((ours, theirs)) = UnixStream::pair() else {
             return Err(violation(&self.info, "no socketpair"));
         };
@@ -622,6 +638,7 @@ impl Handler for H {
             stream: theirs,
             name: user.clone(),
             ip: self.ip.clone(),
+            key: authed_pub,
         });
         let hub = self
             .ctx
@@ -641,31 +658,45 @@ impl Handler for H {
         );
         ui.set_limits(self.lim.idle, self.lim.cmdrate_n, self.lim.cmdrate_s);
         ui.start(now_ms());
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
         self.events = Some(tx);
+        let (resize, sizes) = tokio::sync::watch::channel((self.cols, self.rows));
+        self.resize = Some(resize);
         session.channel_success(channel)?;
-        let ctx = self.ctx.clone();
+
         let handle = session.handle();
         let ip = self.ip.clone();
-        tokio::spawn(console_task(ctx, ui, core, handle, channel, rx, user, ip));
+        tokio::spawn(console_task(
+            permit, ui, core, handle, channel, rx, sizes, user, ip,
+        ));
         Ok(())
     }
 }
 
+struct ConsolePermit(Arc<Ctx>);
+impl Drop for ConsolePermit {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.0.counts.lock() {
+            c.consoles = c.consoles.saturating_sub(1);
+        }
+    }
+}
 /// The running console: UI <-> core socketpair <-> SSH channel.
 #[allow(clippy::too_many_arguments)]
 async fn console_task(
-    ctx: Arc<Ctx>,
+    permit: ConsolePermit,
     mut ui: Ui,
     core: tokio::net::UnixStream,
     handle: Handle,
     ch: ChannelId,
-    mut ev: UnboundedReceiver<Ev>,
+    mut ev: Receiver<Ev>,
+    mut sizes: tokio::sync::watch::Receiver<(u32, u32)>,
     user: String,
     ip: String,
 ) {
     let (mut core_r, mut core_w) = core.into_split();
     let backlog = Arc::new(AtomicUsize::new(0));
+    let ctx = &permit.0;
     let (wtx, mut wrx) = unbounded_channel::<Vec<u8>>();
     let writer = {
         let handle = handle.clone();
@@ -689,9 +720,13 @@ async fn console_task(
     let why: String = loop {
         tokio::select! {
             _ = tick.tick() => ui.tick(now_ms()),
+            Ok(()) = sizes.changed() => {
+                let (cols, rows) = *sizes.borrow_and_update();
+                ui.resize(cols as i32, rows as i32, now_ms());
+            },
             e = ev.recv() => match e {
                 Some(Ev::Data(b)) => ui.input(&b, now_ms()),
-                Some(Ev::Resize(c, r)) => ui.resize(c as i32, r as i32, now_ms()),
+
                 Some(Ev::Eof) => eof = true,
                 Some(Ev::Close) | None => break "client closed".to_string(),
             },
@@ -722,9 +757,16 @@ async fn console_task(
             },
             _ = shutdown.changed() => break "hub shutting down".to_string(),
         }
-        let c = ui.take_core();
-        if !c.is_empty() && core_w.write_all(&c).await.is_err() {
-            break "hub link error".to_string();
+        let c = zeroize::Zeroizing::new(ui.take_core());
+        if !c.is_empty() {
+            tokio::select! {
+                _ = shutdown.changed() => break "hub shutting down".to_string(),
+                result = tokio::time::timeout(Duration::from_secs(10), core_w.write_all(&c)) => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        break "hub link error".to_string();
+                    }
+                }
+            }
         }
         ui.backlog = backlog.load(Ordering::Relaxed);
         let t = ui.take_term();
@@ -777,9 +819,7 @@ async fn console_task(
         )
         .await;
     drop(core_w);
-    if let Ok(mut c) = ctx.counts.lock() {
-        c.consoles = c.consoles.saturating_sub(1);
-    }
+
     drop(ui);
 }
 
@@ -869,6 +909,7 @@ async fn connection(ctx: Arc<Ctx>, sock: std::net::TcpStream, ip: String) {
             cols: 80,
             rows: 24,
             events: None,
+            resize: None,
         };
         // Login grace: connect -> running shell within CONSOLE_LOGIN_GRACE,
         // counted from the connect.  run_stream itself waits for the client's
@@ -885,7 +926,13 @@ async fn connection(ctx: Arc<Ctx>, sock: std::net::TcpStream, ip: String) {
             }
         };
         let running = match tokio::time::timeout_at(deadline, handshake).await {
-            Ok(Some(Ok(r))) => r,
+            Ok(Some(Ok(r))) => {
+                // the key exchange is done: the link is encrypted (CS-2)
+                if let Ok(mut i) = info.lock() {
+                    i.kex_done = true;
+                }
+                r
+            }
             Ok(Some(Err(_))) => return,
             Ok(None) => {
                 if let Ok(mut i) = info.lock()
@@ -945,10 +992,11 @@ async fn connection(ctx: Arc<Ctx>, sock: std::net::TcpStream, ip: String) {
         }
     };
     run.await;
-    let (authed, refused, shell, user, why) = match info.lock() {
+    let (authed, refused, kex_done, shell, user, why) = match info.lock() {
         Ok(i) => (
             i.authed,
             i.refused,
+            i.kex_done,
             i.shell,
             clean_name(&i.user),
             i.drop_why.clone(),
@@ -958,7 +1006,12 @@ async fn connection(ctx: Arc<Ctx>, sock: std::net::TcpStream, ip: String) {
     if let Ok(mut c) = ctx.counts.lock() {
         c.unregister(pre_id);
     }
-    if !authed && refused > 0 {
+    // CS-2 (C sess_service): a client that finished the key exchange and then
+    // let the grace run out without offering a key counts as a failed login
+    // too; a bare TCP connect never gets that far.
+    let silent =
+        !authed && refused == 0 && kex_done && why.as_deref() == Some("login grace expired");
+    if !authed && (refused > 0 || silent) {
         let h = H {
             ctx: ctx.clone(),
             ip: ip.clone(),
@@ -971,8 +1024,13 @@ async fn connection(ctx: Arc<Ctx>, sock: std::net::TcpStream, ip: String) {
             cols: 0,
             rows: 0,
             events: None,
+            resize: None,
         };
-        h.report_fail(why.as_deref().unwrap_or("key refused"));
+        if silent {
+            h.report_fail("login grace expired, no key offered");
+        } else {
+            h.report_fail(why.as_deref().unwrap_or("key refused"));
+        }
     }
     if authed
         && !shell

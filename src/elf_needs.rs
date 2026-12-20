@@ -78,7 +78,8 @@ fn glob_last(pat: &str) -> Vec<String> {
     out
 }
 
-/// One ld.so.conf file: a directory per line, "include <glob>" one level down.
+/// One ld.so.conf file: a directory per line, "include <glob>" one level down
+/// (a relative glob is taken from this file's directory).
 fn conf_read(ds: &mut Vec<String>, path: &str, depth: u32, files: &mut usize) {
     if depth > 1 || *files >= EN_CONF_FILES {
         return;
@@ -101,8 +102,18 @@ fn conf_read(ds: &mut Vec<String>, path: &str, depth: u32, files: &mut usize) {
             .filter(|r| r.starts_with([' ', '\t']))
         {
             let g = rest.trim_start_matches([' ', '\t']);
-            if g.starts_with('/') {
-                for f in glob_last(g) {
+            // a relative pattern is taken from the including file's
+            // directory, as ldconfig does (review 2026-12-13 EN-2)
+            let pat = if g.starts_with('/') {
+                Some(g.to_string())
+            } else {
+                path.rfind('/')
+                    .filter(|_| !g.is_empty())
+                    .map(|i| format!("{}/{g}", &path[..i]))
+                    .filter(|p| p.len() <= EN_DIR_MAX)
+            };
+            if let Some(p) = pat {
+                for f in glob_last(&p) {
                     conf_read(ds, &f, depth + 1, files);
                 }
             }
@@ -157,10 +168,39 @@ pub fn find_lib(soname: &str) -> Option<String> {
     if !soname_ok(soname) {
         return None;
     }
-    dirs()
-        .into_iter()
-        .map(|d| format!("{d}/{soname}"))
-        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()) && std::fs::File::open(p).is_ok())
+    find_in(&dirs(), soname)
+}
+
+/// `find_lib` over a search list built once by the caller (EN-2, C `en_find_in`).
+fn find_in(dirs: &[String], soname: &str) -> Option<String> {
+    dirs.iter().map(|d| format!("{d}/{soname}")).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+            && std::fs::File::open(p).is_ok()
+            && arch_ok(p)
+    })
+}
+
+/// ELF class (32/64-bit), data encoding and e_machine of a file, packed; 0 =
+/// unreadable (C `en_arch_of`).
+fn arch_of(path: &str) -> u32 {
+    let mut h = [0u8; 20];
+    let Ok(f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    if std::os::unix::fs::FileExt::read_exact_at(&f, &mut h, 0).is_err() || &h[..4] != b"\x7fELF" {
+        return 0;
+    }
+    (u32::from(h[4]) << 16) | (u32::from(h[18]) | (u32::from(h[19]) << 8)) | (u32::from(h[5]) << 24)
+}
+
+/// ld.so skips a library built for another class or machine; so do we, or an
+/// i386 libcurl on a multiarch box would read as provided (review EN-1).  An
+/// unreadable header of ours or theirs does not exclude.
+fn arch_ok(lib: &str) -> bool {
+    static SELF_ARCH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let me = *SELF_ARCH.get_or_init(|| arch_of("/proc/self/exe"));
+    let a = arch_of(lib);
+    me == 0 || a == 0 || a == me
 }
 
 // ---- The version-definition table ------------------------------------------
@@ -307,6 +347,7 @@ pub fn check(needs: &str) -> Result<(), String> {
     if needs.is_empty() || needs == "-" || needs.len() > 1024 {
         return Ok(());
     }
+    let ds = dirs(); // the loader's search list, built once for the whole list (EN-2)
     for item in needs.split(',') {
         let (soname, vers) = match item.split_once('@') {
             Some((s, v)) => (s, Some(v)),
@@ -315,7 +356,7 @@ pub fn check(needs: &str) -> Result<(), String> {
         if !soname_ok(soname) {
             return Ok(()); // unreadable: decide nothing
         }
-        let Some(path) = find_lib(soname) else {
+        let Some(path) = find_in(&ds, soname) else {
             return Err(format!("{soname} (not found on this host)"));
         };
         let Some(vers) = vers.filter(|v| *v != "-") else {
@@ -355,4 +396,31 @@ pub fn glibc() -> Option<String> {
                 && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')
         })
         .max_by(|a, b| glibc_cmp(a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EN-2: an `include` with a relative pattern is taken from the including
+    /// file's directory, as ldconfig does; an absolute one as written.
+    #[test]
+    fn relative_include_from_the_files_dir() {
+        let base = format!("{}/target/en2-test", env!("CARGO_MANIFEST_DIR"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(format!("{base}/conf.d")).unwrap();
+        std::fs::write(
+            format!("{base}/ld.so.conf"),
+            format!("include conf.d/*.conf\ninclude {base}/abs.conf\n/opt/top\n"),
+        )
+        .unwrap();
+        std::fs::write(format!("{base}/conf.d/a.conf"), "/opt/rel-a\n").unwrap();
+        std::fs::write(format!("{base}/conf.d/b.conf"), "/opt/rel-b # c\n").unwrap();
+        std::fs::write(format!("{base}/abs.conf"), "/opt/abs\n").unwrap();
+        let mut ds = Vec::new();
+        let mut files = 0;
+        conf_read(&mut ds, &format!("{base}/ld.so.conf"), 0, &mut files);
+        assert_eq!(ds, ["/opt/rel-a", "/opt/rel-b", "/opt/abs", "/opt/top"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

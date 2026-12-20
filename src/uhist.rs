@@ -79,6 +79,9 @@ pub struct UhistView {
 }
 
 // Field capacities, as the C structs size them (bytes + NUL).
+/// UH-1: a rev past this is refused from peers, and the owner stops counting
+/// there, so its next update can never reach 19 digits.
+const UHIST_REV_MAX: i64 = 1_000_000_000_000;
 const CAP_ID: usize = 64;
 const CAP_RESULT: usize = 16;
 const CAP_VARIANT: usize = 8;
@@ -215,7 +218,7 @@ pub fn parse(body: &str) -> Option<UhistView> {
         return None;
     }
     let id = unesc(f[0], CAP_ID).filter(|x| id_ok(x))?;
-    let rev = num(f[1]).filter(|&r| r > 0)?;
+    let rev = num(f[1]).filter(|&r| r > 0 && r <= UHIST_REV_MAX)?;
     let driver_uuid = unesc(f[2], CAP_ID).filter(|x| !x.is_empty())?;
     let driver_name = unesc(f[3], CAP_ID)?;
     let by = unesc(f[4], CAP_ID)?;
@@ -518,19 +521,24 @@ pub fn process(state: &mut HubState, ci: usize, payload: &str) {
 
 /// The driver stores a new rev of its own record, floods it and writes the
 /// file now: it may be about to replace this process.
-pub fn put_own(state: &mut HubState, v: &mut UhistView) {
-    v.rev = find(state, &v.id).map_or(1, |at| state.uhist[at].rev + 1);
+pub fn put_own(state: &mut HubState, v: &mut UhistView) -> bool {
+    v.rev = find(state, &v.id).map_or(1, |at| (state.uhist[at].rev + 1).min(UHIST_REV_MAX));
     let Some(body) = format(v) else {
         crate::hlog_warning!(
             "[UPGRADE] History record for {} does not fit; not kept\n",
             v.id
         );
-        return;
+        return false;
     };
-    if merge(state, v, &body) {
+    let Some(checked) = parse(&body) else {
+        crate::hlog_warning!("[UPGRADE] Invalid local history record\n");
+        return false;
+    };
+    if merge(state, &checked, &body) {
+        state.config_dirty = true;
         flood(state, &body, None);
     }
-    crate::config::write(state);
+    crate::config::write(state)
 }
 
 /// What the plan's earlier steps recorded as the admin who typed it.
@@ -690,10 +698,21 @@ pub fn reply_runs(state: &HubState, r: &mut Reply) {
     }
 }
 
-/// Ok on one run found; Err(true) = more than one matches, Err(false) = none.
-pub fn reply_one(state: &HubState, pfx: &str, r: &mut Reply) -> Result<(), bool> {
+/// Why `upgrade history <id>` found no one run (hub_uhist_reply_one's -1/-2/-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMiss {
+    /// no kept run starts with that
+    Unknown,
+    /// more than one does
+    Ambiguous,
+    /// one is kept, but its body does not read back (UH-2)
+    Unreadable,
+}
+
+/// Ok on one run found, else why not.
+pub fn reply_one(state: &HubState, pfx: &str, r: &mut Reply) -> Result<(), RunMiss> {
     if pfx.len() < UHIST_MIN_PREFIX {
-        return Err(false);
+        return Err(RunMiss::Unknown);
     }
     let hits: Vec<&UhistRec> = state
         .uhist
@@ -701,9 +720,10 @@ pub fn reply_one(state: &HubState, pfx: &str, r: &mut Reply) -> Result<(), bool>
         .filter(|x| x.id.starts_with(pfx))
         .collect();
     if hits.len() > 1 {
-        return Err(true);
+        return Err(RunMiss::Ambiguous);
     }
-    let v = hits.first().and_then(|x| parse(&x.body)).ok_or(false)?;
+    let rec = hits.first().ok_or(RunMiss::Unknown)?;
+    let v = parse(&rec.body).ok_or(RunMiss::Unreadable)?;
     r.ok("upg.run");
     reply_run(r, &v);
     for (k, s) in [
@@ -802,6 +822,14 @@ mod tests {
         assert_eq!(v.nodes[0].reason, "x;y,z|%\u{e9}");
     }
 
+    #[test]
+    fn invalid_local_view_does_not_enter_history() {
+        let mut state = HubState::new();
+        let mut v = sample("run", 100, 1);
+        v.summary = "a".repeat(CAP_SUMMARY);
+        assert!(!put_own(&mut state, &mut v));
+        assert!(state.uhist.is_empty());
+    }
     #[test]
     fn malformed_bodies_are_refused() {
         let good = format(&sample("run-1", 1000, 1)).unwrap();

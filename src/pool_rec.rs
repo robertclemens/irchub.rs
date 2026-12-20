@@ -14,6 +14,18 @@
 //!      the bot stays off IRC until a new order
 //!      a bot's server order, computed by the hubs (never stored on a hub,
 //!      cached by the bot; server order plan 2026-11-24)
+//!   I: <hub-seen ip>|<its fcrdns name|->|<irc src ip|->|<its fcrdns name|->|
+//!      <hub public ip|->|<its fcrdns name|->
+//!      (2.5.7 PL-2) the addresses this bot's hub knows for it, outside IRC:
+//!      the ip its hub link comes from (the hub's public ip for a loopback
+//!      link), the source it dials IRC from (CMD_BOT_IRC_SRC), and the hub's
+//!      public ip when the link comes from a private or link-local address
+//!      (ip_private: a bot on the hub's LAN behind its NAT), each with its
+//!      forward-confirmed reverse DNS name; computed per hub link, in that
+//!      link's payload only, never stored (hub) or saved (bot); stamp 0
+//!   U: <1 unplaced|0 placed> (2.5.7 HP-1) why an empty R| order is empty:
+//!      1 = no server has room under maxperhost, 0 = placed, every server of
+//!      its order full of its host for now (a seat frees later); stamp 0
 //!
 //! An S| uuid is derived, never chosen: the first 16 bytes of
 //! SHA-256(<net_id> "|" <key>) with the RFC 9562 version-8 / variant bits set,
@@ -22,6 +34,8 @@
 //! so "host" and "host:6667" are one entry; TLS is port 6697 (the bot's rule).
 //! The same server added on any hub or bot is the same record, and a value
 //! whose uuid does not match its own net_id/host/port is refused.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use sha2::{Digest, Sha256};
 
@@ -68,6 +82,13 @@ pub const POOL_S_LINE_MAX: usize = 2
     + 16;
 pub const POOL_R_LINE_MAX: usize =
     2 + 8 + 4 + 4 + 3 + 4 + POOL_ORDER_MAX * (POOL_UUID_LEN + 1) + 20 + 16;
+/// I| (2.5.7 PL-2): an IP literal's text (INET6_ADDRSTRLEN) and a DNS name.
+pub const POOL_IP_TEXT_MAX: usize = 46;
+pub const POOL_DNS_NAME_MAX: usize = 253;
+pub const POOL_I_LINE_MAX: usize = 2 + 3 * (POOL_IP_TEXT_MAX + 1 + POOL_DNS_NAME_MAX + 1) + 20 + 16;
+pub const POOL_U_LINE_MAX: usize = 2 + 1 + 1 + 20 + 16;
+/// What I| and U| add to a bot's payload (one each).
+pub const POOL_IU_LINES_MAX: usize = POOL_I_LINE_MAX + POOL_U_LINE_MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PoolState {
@@ -119,6 +140,24 @@ pub struct PoolOrder {
     pub gap: i32,
     /// 0..POOL_ORDER_MAX server uuids (0 = unplaced)
     pub ids: Vec<String>,
+}
+
+/// I| (2.5.7 PL-2, C `pool_addr_t`).  "" = none (a '-' on the wire); ip is
+/// never empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolAddr {
+    /// hub-seen ip
+    pub ip: String,
+    /// its fcrdns name
+    pub ip_name: String,
+    /// the IRC source (vhost) ip
+    pub src: String,
+    /// its fcrdns name
+    pub src_name: String,
+    /// the hub's public ip (a private or link-local hub-seen ip only)
+    pub pub_ip: String,
+    /// its fcrdns name
+    pub pub_name: String,
 }
 
 /// Exactly `want` '|'-separated fields (the C split_fields; its scratch cap
@@ -198,9 +237,17 @@ pub fn host_ok(s: &str) -> bool {
             if i + 1 < n && b[i + 1] == b'.' {
                 return false;
             }
-        } else if c != b'-' {
+        } else if c == b'-' {
+            // a label may not start or end with '-' (PR-1)
+            if (i + 1 < n && b[i + 1] == b'.') || (i > 0 && b[i - 1] == b'.') {
+                return false;
+            }
+        } else {
             return false;
         }
+    }
+    if b[n - 1] == b'-' {
+        return false;
     }
     alnum
 }
@@ -214,22 +261,13 @@ pub fn net_name_ok(s: &str) -> bool {
 }
 
 /// Up to POOL_NET_ALIASES names, comma separated, no empty items; "" valid.
+/// `split` keeps empty items, and `net_name_ok` refuses them, so no edge
+/// check is needed for a leading, trailing or doubled comma (review PR-3).
 fn aliases_ok(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
-    }
-    if s.len() > POOL_NET_ALIASES_MAX || s.starts_with(',') || s.ends_with(',') || s.contains(",,")
-    {
-        return false;
-    }
-    let mut count = 0;
-    for t in s.split(',') {
-        count += 1;
-        if count > POOL_NET_ALIASES || !net_name_ok(t) {
-            return false;
-        }
-    }
-    true
+    s.is_empty()
+        || (s.len() <= POOL_NET_ALIASES_MAX
+            && s.split(',').count() <= POOL_NET_ALIASES
+            && s.split(',').all(net_name_ok))
 }
 
 /// Printable text without '|' (a label); "" valid.
@@ -529,9 +567,223 @@ pub fn order_parse(value: &str) -> Option<PoolOrder> {
     (fnv32(body.as_bytes()) == generation).then_some(o)
 }
 
+// ---- I| / U| (2.5.7 PL-2, HP-1) ---------------------------------------------
+
+/// s as 16 bytes (IPv4 as ::ffff:a.b.c.d), None when not a literal (C
+/// inet_pton, never DNS).
+fn ip16(s: &str) -> Option<[u8; 16]> {
+    if s.len() >= POOL_IP_TEXT_MAX {
+        return None;
+    }
+    if let Ok(v4) = s.parse::<Ipv4Addr>() {
+        return Some(v4.to_ipv6_mapped().octets());
+    }
+    s.parse::<Ipv6Addr>().ok().map(|v6| v6.octets())
+}
+
+/// An IPv4 or IPv6 literal (never DNS), < POOL_IP_TEXT_MAX.
+pub fn ip_ok(s: &str) -> bool {
+    ip16(s).is_some()
+}
+
+/// Two IP literals name one address (an IPv4-mapped IPv6 one = its IPv4).
+pub fn ip_same(a: &str, b: &str) -> bool {
+    matches!((ip16(a), ip16(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// PL-2: a private or link-local IP literal (IPv4 10/8, 172.16/12,
+/// 192.168/16, 100.64/10, 169.254/16; IPv6 fc00::/7, fe80::/10; the
+/// IPv4-mapped forms too).  Loopback is not (the hub handles it apart).
+pub fn ip_private(s: &str) -> bool {
+    let Some(a) = ip16(s) else {
+        return false;
+    };
+    if a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff {
+        let v = &a[12..];
+        return v[0] == 10
+            || (v[0] == 172 && (v[1] & 0xf0) == 16)
+            || (v[0] == 192 && v[1] == 168)
+            || (v[0] == 100 && (v[1] & 0xc0) == 64)
+            || (v[0] == 169 && v[1] == 254);
+    }
+    (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
+}
+
+/// A DNS host name: LDH labels of 1-63 bytes ('-' never first or last), at
+/// most POOL_DNS_NAME_MAX bytes, no trailing dot, at least one dot or the
+/// single label "localhost", a last label not all digits.
+pub fn dns_name_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    let n = b.len();
+    if n == 0 || n > POOL_DNS_NAME_MAX {
+        return false;
+    }
+    let (mut label, mut dots) = (0usize, 0usize);
+    let mut digits = true;
+    for i in 0..=n {
+        let c = if i < n { b[i] } else { b'.' };
+        if c == b'.' {
+            if label == 0 || label > 63 || b[i - 1] == b'-' {
+                return false;
+            }
+            if i < n {
+                dots += 1;
+            }
+            label = 0;
+            continue;
+        }
+        let digit = c.is_ascii_digit();
+        if !c.is_ascii_alphabetic() && !digit && c != b'-' {
+            return false;
+        }
+        if c == b'-' && label == 0 {
+            return false;
+        }
+        if label == 0 {
+            digits = true;
+        }
+        if !digit {
+            digits = false;
+        }
+        label += 1;
+    }
+    if digits {
+        return false;
+    }
+    dots > 0 || s.eq_ignore_ascii_case("localhost")
+}
+
+/// An I| value: "<ip>|<name|->|<src|->|<name|->|<pub|->|<name|->" (no tag,
+/// no stamp); None on a bad field.  A name that is not dns_name_ok goes out
+/// as '-'.
+pub fn addr_format(a: &PoolAddr) -> Option<String> {
+    if !ip_ok(&a.ip)
+        || (!a.src.is_empty() && !ip_ok(&a.src))
+        || (!a.pub_ip.is_empty() && !ip_ok(&a.pub_ip))
+    {
+        return None;
+    }
+    let inm = if dns_name_ok(&a.ip_name) {
+        a.ip_name.as_str()
+    } else {
+        "-"
+    };
+    let sn = if !a.src.is_empty() && dns_name_ok(&a.src_name) {
+        a.src_name.as_str()
+    } else {
+        "-"
+    };
+    let src = if a.src.is_empty() {
+        "-"
+    } else {
+        a.src.as_str()
+    };
+    let pn = if !a.pub_ip.is_empty() && dns_name_ok(&a.pub_name) {
+        a.pub_name.as_str()
+    } else {
+        "-"
+    };
+    let pubip = if a.pub_ip.is_empty() {
+        "-"
+    } else {
+        a.pub_ip.as_str()
+    };
+    let v = format!("{}|{inm}|{src}|{sn}|{pubip}|{pn}", a.ip);
+    (v.len() < POOL_I_LINE_MAX).then_some(v)
+}
+
+/// One I| name field: '-' = none, else a DNS name.
+fn addr_name_take(f: &str) -> Option<String> {
+    if f == "-" {
+        return Some(String::new());
+    }
+    dns_name_ok(f).then(|| f.to_string())
+}
+
+/// Parse an I| value: None on any shape, length or charset error.
+pub fn addr_parse(value: &str) -> Option<PoolAddr> {
+    let f = split_fields(value, 6, POOL_I_LINE_MAX)?;
+    if !ip_ok(f[0]) {
+        return None;
+    }
+    let ip_name = addr_name_take(f[1])?;
+    let src = if f[2] == "-" {
+        String::new()
+    } else if ip_ok(f[2]) {
+        f[2].to_string()
+    } else {
+        return None;
+    };
+    let src_name = addr_name_take(f[3])?;
+    if src.is_empty() && !src_name.is_empty() {
+        return None; // a name for no address
+    }
+    let pub_ip = if f[4] == "-" {
+        String::new()
+    } else if ip_ok(f[4]) {
+        f[4].to_string()
+    } else {
+        return None;
+    };
+    let pub_name = addr_name_take(f[5])?;
+    if pub_ip.is_empty() && !pub_name.is_empty() {
+        return None;
+    }
+    Some(PoolAddr {
+        ip: f[0].to_string(),
+        ip_name,
+        src,
+        src_name,
+        pub_ip,
+        pub_name,
+    })
+}
+
+/// A U| value: "1" (unplaced) or "0" (placed); None on anything else.
+pub fn unplaced_parse(value: &str) -> Option<bool> {
+    match value {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// PL-2: is `host` (the host part of an ident@host a peer sees us as) one of
+/// the I| addresses or names (hub-seen, IRC source, hub public), or the
+/// bot's own vhost ip (`vhost`, "" = none;
+/// used only when it is an IP literal)?  IPs compare as addresses, names
+/// ASCII case-insensitively; a host that is neither an IP literal nor a DNS
+/// name (a cloak, '?') never matches.
+pub fn addr_host_matches(a: &PoolAddr, vhost: &str, host: &str) -> bool {
+    if ip_ok(host) {
+        if ip_same(host, &a.ip)
+            || (!a.src.is_empty() && ip_same(host, &a.src))
+            || (!a.pub_ip.is_empty() && ip_same(host, &a.pub_ip))
+        {
+            return true;
+        }
+        return !vhost.is_empty() && ip_same(host, vhost);
+    }
+    if !dns_name_ok(host) {
+        return false;
+    }
+    (!a.ip_name.is_empty() && host.eq_ignore_ascii_case(&a.ip_name))
+        || (!a.src_name.is_empty() && host.eq_ignore_ascii_case(&a.src_name))
+        || (!a.pub_name.is_empty() && host.eq_ignore_ascii_case(&a.pub_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_label_dashes() {
+        assert!(host_ok("irc-1.example.net"));
+        assert!(!host_ok("irc-.example.net"));
+        assert!(!host_ok("irc.-example.net"));
+        assert!(!host_ok("irc.example.net-"));
+        assert!(!host_ok("-irc.example.net"));
+    }
 
     #[test]
     fn uuid_matches_c() {
@@ -641,5 +893,203 @@ mod tests {
         assert!(hostport_parse("irc.x.net:0").is_none());
         assert!(hostport_parse("irc.x.net:06667").is_none());
         assert!(hostport_parse("::1").is_none());
+    }
+
+    #[test]
+    fn addr_round_trip() {
+        let a = PoolAddr {
+            ip: "203.0.113.7".into(),
+            ip_name: "bot.example.net".into(),
+            src: "2001:db8::7".into(),
+            src_name: String::new(),
+            ..Default::default()
+        };
+        let v = addr_format(&a).unwrap();
+        assert_eq!(v, "203.0.113.7|bot.example.net|2001:db8::7|-|-|-");
+        assert_eq!(addr_parse(&v).unwrap(), a);
+        // the hub public ip pair (a private hub-seen ip)
+        let mut p = a.clone();
+        p.ip = "192.168.1.5".into();
+        p.pub_ip = "198.51.100.3".into();
+        p.pub_name = "nat.example.net".into();
+        let pv = addr_format(&p).unwrap();
+        assert_eq!(
+            pv,
+            "192.168.1.5|bot.example.net|2001:db8::7|-|198.51.100.3|nat.example.net"
+        );
+        assert_eq!(addr_parse(&pv).unwrap(), p);
+        // all '-'
+        let only = addr_parse("198.51.100.1|-|-|-|-|-").unwrap();
+        assert_eq!(only.ip, "198.51.100.1");
+        assert!(only.ip_name.is_empty() && only.src.is_empty() && only.src_name.is_empty());
+        assert!(only.pub_ip.is_empty() && only.pub_name.is_empty());
+        assert_eq!(addr_format(&only).unwrap(), "198.51.100.1|-|-|-|-|-");
+        // a bad name goes out as '-'; a src/pub name with no address too
+        let mut b = a.clone();
+        b.ip_name = "not a name".into();
+        b.src.clear();
+        b.src_name = "x.example".into();
+        b.pub_name = "y.example".into();
+        assert_eq!(addr_format(&b).unwrap(), "203.0.113.7|-|-|-|-|-");
+        // refused
+        b = a.clone();
+        b.ip.clear();
+        assert!(addr_format(&b).is_none());
+        b.ip = "host.example".into();
+        assert!(addr_format(&b).is_none());
+        b = a.clone();
+        b.pub_ip = "nat.example".into();
+        assert!(addr_format(&b).is_none());
+        for bad in [
+            "",
+            "-|-|-|-|-|-",
+            "203.0.113.7|-|-",
+            "203.0.113.7|-|-|-",   // the 2.5.7 scratch 4-field form
+            "203.0.113.7|-|-|-|-", // five
+            "203.0.113.7|-|-|-|-|-|-",
+            "203.0.113.7|-|-|a.example|-|-", // a name for no address
+            "203.0.113.7|-|-|-|-|a.example",
+            "203.0.113.7|-|-|-|nat.example|-",
+            "203.0.113.7|bad_name.example|-|-|-|-",
+            "203.0.113.7|-|irc.example|-|-|-",
+            "203.0.113.7|-.example|-|-|-|-",
+            "203.0.113.7|1.2.3.4|-|-|-|-", // last label all digits
+            "203.0.113.7|example.|-|-|-|-",
+            "01.2.3.4|-|-|-|-|-",
+            "fe80::1%eth0|-|-|-|-|-",
+            "203.0.113.7||-|-|-|-",
+            "203.0.113.7|-|-|-||-",
+        ] {
+            assert!(addr_parse(bad).is_none(), "{bad}");
+        }
+        assert!(addr_parse("::ffff:203.0.113.7|LOCALHOST|::1|localhost|-|-").is_some());
+        assert_eq!(POOL_IU_LINES_MAX, 981);
+    }
+
+    #[test]
+    fn dns_and_ip() {
+        assert!(dns_name_ok("a.b"));
+        assert!(dns_name_ok("Host-1.Example.NET"));
+        assert!(dns_name_ok("localhost"));
+        assert!(dns_name_ok("1.2.3.4a"));
+        assert!(!dns_name_ok("host"));
+        assert!(!dns_name_ok("a-.b"));
+        assert!(!dns_name_ok("a..b"));
+        assert!(!dns_name_ok(".a.b"));
+        assert!(!dns_name_ok(&format!("{}.b", "a".repeat(64))));
+        assert!(dns_name_ok(&format!("{}.b", "a".repeat(63))));
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long.len(), 253);
+        assert!(dns_name_ok(&long));
+        assert!(!dns_name_ok(&format!("{long}e")));
+        assert!(ip_ok("10.0.0.1") && ip_ok("::1") && ip_ok("::ffff:10.0.0.1"));
+        assert!(!ip_ok("10.0.0") && !ip_ok("10.0.0.256") && !ip_ok("") && !ip_ok("?"));
+        assert!(ip_same("10.0.0.1", "::ffff:10.0.0.1"));
+        assert!(ip_same("2001:DB8::1", "2001:db8:0:0::1"));
+        assert!(!ip_same("10.0.0.1", "10.0.0.2"));
+        assert!(!ip_same("10.0.0.1", "::10.0.0.1"));
+    }
+
+    /// PL-2: private / link-local classification, edges and IPv4-mapped.
+    #[test]
+    fn private_addresses() {
+        for yes in [
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "169.254.1.1",
+            "fc00::",
+            "fd00::1",
+            "fdff:ffff::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.20.1.1",
+            "::ffff:192.168.9.9",
+            "::FFFF:100.64.1.1",
+            "::ffff:169.254.0.1",
+        ] {
+            assert!(ip_private(yes), "{yes}");
+        }
+        for no in [
+            "172.15.255.255",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "11.0.0.1",
+            "9.255.255.255",
+            "192.169.0.1",
+            "169.253.1.1",
+            "127.0.0.1",
+            "::1",
+            "203.0.113.7",
+            "fec0::1",
+            "fb00::1",
+            "2001:db8::1",
+            "::10.0.0.1", // IPv4-compatible, not mapped
+            "::ffff:203.0.113.7",
+            "",
+            "host.example",
+            "fe80::1%eth0",
+        ] {
+            assert!(!ip_private(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn unplaced() {
+        assert_eq!(unplaced_parse("1"), Some(true));
+        assert_eq!(unplaced_parse("0"), Some(false));
+        for bad in ["", "2", "01", " 1", "1|0", "true"] {
+            assert!(unplaced_parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_matches() {
+        let a = PoolAddr {
+            ip: "203.0.113.7".into(),
+            ip_name: "Bot.Example.net".into(),
+            src: "2001:db8::7".into(),
+            src_name: "v6.example.net".into(),
+            pub_ip: "198.51.100.3".into(),
+            pub_name: "nat.example.net".into(),
+        };
+        assert!(addr_host_matches(&a, "", "198.51.100.3")); // hub public ip
+        assert!(addr_host_matches(&a, "", "::ffff:198.51.100.3"));
+        assert!(addr_host_matches(&a, "", "NAT.example.net"));
+        assert!(addr_host_matches(&a, "", "203.0.113.7"));
+        assert!(addr_host_matches(&a, "", "::ffff:203.0.113.7")); // IPv4-mapped
+        assert!(addr_host_matches(&a, "", "2001:DB8:0::7"));
+        assert!(addr_host_matches(&a, "", "bot.example.NET")); // case
+        assert!(addr_host_matches(&a, "", "V6.EXAMPLE.NET"));
+        assert!(!addr_host_matches(&a, "", "198.51.100.9"));
+        assert!(addr_host_matches(&a, "198.51.100.9", "198.51.100.9")); // vhost
+        assert!(!addr_host_matches(
+            &a,
+            "vhost.example.net",
+            "vhost.example.net"
+        ));
+        assert!(!addr_host_matches(&a, "", "other.example.net"));
+        assert!(!addr_host_matches(&a, "", "?"));
+        assert!(!addr_host_matches(&a, "", "-"));
+        assert!(!addr_host_matches(&a, "", ""));
+        assert!(!addr_host_matches(&a, "", "user/robert/cloak")); // a cloak
+        assert!(!addr_host_matches(&a, "", "9A3F1C2B.5D7E8A01.IP")); // hash cloak
+        // no names / no src ('-' fields): only the ip
+        let b = addr_parse("203.0.113.7|-|-|-|-|-").unwrap();
+        assert!(addr_host_matches(&b, "", "203.0.113.7"));
+        assert!(!addr_host_matches(&b, "", "bot.example.net"));
+        assert!(!addr_host_matches(&b, "", "2001:db8::7"));
     }
 }

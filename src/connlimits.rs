@@ -424,13 +424,23 @@ fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
     }
     // Full: recycle an address that is not blocked, longest unseen; failing
     // that, the one whose block ends first.  Never refuses a newcomer.
+    // CN-1: entries with no escalation memory go first, so recycling cannot be
+    // used to wipe the doubling of an address that was blocked before.
     let mut slot: Option<usize> = None;
-    for (i, e) in tab.iter().enumerate() {
-        if e.blocked_until > now {
-            continue;
+    for pass in 0..2 {
+        if slot.is_some() {
+            break;
         }
-        if slot.is_none_or(|s| e.last_seen < tab[s].last_seen) {
-            slot = Some(i);
+        for (i, e) in tab.iter().enumerate() {
+            if e.blocked_until > now {
+                continue;
+            }
+            if pass == 0 && (e.level > 0 || e.last_block > 0) {
+                continue;
+            }
+            if slot.is_none_or(|s| e.last_seen < tab[s].last_seen) {
+                slot = Some(i);
+            }
         }
     }
     let slot = slot.unwrap_or_else(|| {

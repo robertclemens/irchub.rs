@@ -374,8 +374,9 @@ fn chan_name_shape(s: &str) -> bool {
     if b.len() < 2 || b.len() >= MAX_CHAN || (b[0] != b'#' && b[0] != b'&') {
         return false;
     }
+    // ':' refused since AC-4 (RFC 2812)
     b.iter()
-        .all(|&c| c > 0x20 && c != b',' && c != 0x7f && c != b'|')
+        .all(|&c| c > 0x20 && c != b',' && c != 0x7f && c != b'|' && c != b':')
 }
 
 /// Field `idx` of a '|' separated value, cut to what a `char[cap]` holds;
@@ -495,6 +496,10 @@ pub fn netset_put(state: &mut HubState, modes: &str, settings: &str) -> ModesSta
     }
     announce_record(state, "D", &value, ts);
     ModesStatus::Ok
+}
+
+pub fn setting_builtin(name: &str) -> (char, String) {
+    setting_find(name).map_or_else(|| ('\0', String::new()), |d| ('b', d.def.to_string()))
 }
 
 /// hub_setting_effective(): effective value of a setting for a channel:

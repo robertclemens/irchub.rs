@@ -219,6 +219,19 @@ pub const CONNECT_TIMEOUT: u64 = 5;
 /// D4 — pre-authentication handshake timeout.
 pub const PREAUTH_TIMEOUT_SEC: i64 = 10;
 
+/// 2.5.7 (HC-1): a bot's first frame is its uuid (BOT_UUID_TEXT_LEN, the
+/// legacy frame) or uuid || nonce(BOT_AUTH_NONCE_LEN) (BOT_AUTH_V2_FRAME_LEN):
+/// the v2 challenge signature, the bot's answer and the session KDF cover the
+/// nonce (auth::handle_bot_authentication).
+pub const BOT_UUID_TEXT_LEN: usize = 36;
+pub const BOT_AUTH_NONCE_LEN: usize = 32;
+pub const BOT_AUTH_V2_FRAME_LEN: usize = BOT_UUID_TEXT_LEN + BOT_AUTH_NONCE_LEN;
+
+/// 2.5.7 (HC-5): a bot or peer link that has not both seen the other side's
+/// CMD_LINK_SEQ "offer" and its "go" for ours this long after authentication
+/// is dropped (client scan and every received frame).
+pub const LINK_SEQ_DEADLINE: i64 = 15;
+
 /// D2 — two-tier client buffers: unauthenticated clients get a small buffer,
 /// grown to the per-type bulk size on successful auth.
 pub const PREAUTH_BUF_SIZE: usize = 4096;
@@ -592,6 +605,39 @@ pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
 /// own hub, 2.5.6): a linked hub's address; an empty port keeps the current
 /// one.  Answered with peer.set setting=address.
 pub const CMD_ADMIN_SET_PEER_ADDR: u8 = 0xA5;
+/// CMD_REKEY_ACK "ok|<pub_b64>" / "no|<pub_b64>" (hub -> bot, 2.5.7, review
+/// 2026-12-13 CM-4): answers a "pub" CMD_BOT_DELTA from a bot that linked
+/// with the 68-byte hello: "ok" when the key now stored for it is that one.
+pub const CMD_REKEY_ACK: u8 = 0xA6;
+/// CMD_BOT_FLOOD (2.5.7, review BF-3): a bot-wide ignore (ircbot botflood).
+///   bot -> hub  "<kind>|<source>|<n>:<s>|<since>|<until>": kind cmd (source:
+///               a user record's name), msg / ctcp (a host), quiet ("*"), or
+///               "reset|*|0:0|0|0" = the bot's table is empty now (sent at
+///               every link-up, before its live ignores); until 0 = lifted.
+///   hub <-> hub "<id>|<ts>|<bot uuid>|<kind>|<source>|<n>:<s>|<since>|<until>",
+///               flooded like CMD_CFG_RESYNC (seen ring, FLOOD_FWD_TTL).
+/// Every hub keeps the volatile table `flood list` shows (HubFlood).
+pub const CMD_BOT_FLOOD: u8 = 0xA7;
+/// CMD_FLOOD_CLEAR (2.5.7, BF-3): `flood clear`.
+///   hub -> bot  "<source>" or "*" (every ignore, and quiet mode ends); the
+///               bot answers with CMD_BOT_FLOOD lines.
+///   hub <-> hub "<id>|<ts>|<bot uuid>|<source or *>", flooded; the hub the
+///               bot is linked to passes it on to the bot.
+pub const CMD_FLOOD_CLEAR: u8 = 0xA8;
+/// CMD_ADMIN_FLOOD (console -> its own hub, 2.5.7, BF-3): "list|[bot]" ->
+/// flood.list with a flood record per live ignore; "clear|<bot>|<source|all>"
+/// (+a) -> flood.clear.
+pub const CMD_ADMIN_FLOOD: u8 = 0xA9;
+/// Every bot's ignores, mesh-wide (volatile).
+pub const MAX_FLOOD_ENTS: usize = 256;
+/// A host or user name, as ircbot's.
+pub const FLOOD_SRC_MAX: usize = 128;
+/// cmd msg ctcp quiet reset (C buffer size).
+pub const FLOOD_KIND_MAX: usize = 8;
+/// Seconds a relayed flood frame stays valid.
+pub const FLOOD_FWD_TTL: i64 = 60;
+/// CMD_BOT_FLOOD per bot per CHAN_EVENT_WINDOW.
+pub const FLOOD_REPORT_MAX: i32 = 80;
 /// console: "show" -- this hub's network id, state, known hubs, held bots;
 /// "join|<hex>|<hub add payload>" -- an empty hub (no peers, no bots, no
 /// revoked bots) drops its synced store and joins that network (§6).
@@ -652,7 +698,9 @@ pub const HUB_LINK_AAD_LEN: usize = 13;
 /// Review 7: ephemeral keys of the HUBv3 hellos accepted in the last
 /// HELLO_SEEN_SECS (the hello's freshness window); a repeat is a replay.
 pub const HELLO_SEEN_MAX: usize = 128;
-pub const HELLO_SEEN_SECS: i64 = 60;
+/// HM-2: twice the +-60 s skew window, +1: a fast-clocked sender's hello stays
+/// acceptable that long.
+pub const HELLO_SEEN_SECS: i64 = 121;
 /// Revoke list ceiling; the oldest is dropped past it.
 pub const MAX_REVOKED: usize = 1024;
 /// Seconds an online bot gets to answer CMD_BOT_RETIRE.
@@ -737,6 +785,10 @@ pub const BOT_RELAY_PER_SEC: i32 = 20;
 /// A client with output queued that takes no byte of it for this long is
 /// dropped: a bot or peer that stopped reading only looks connected.
 pub const WRITE_STALL_TIMEOUT: i64 = 60;
+/// 2.5.7: a bot whose own queue overflowed (its replies dropped oldest) and
+/// that has taken no byte for this long is dropped: a reading bot never fills
+/// its lanes, so this is a flood the bot does not read, not a slow link.
+pub const OVERFLOW_STALL_TIMEOUT: i64 = 10;
 /// A full DELTA/BULK lane's drop warning: one line per client this often.
 pub const QUEUE_DROP_LOG_EVERY: i64 = 60;
 /// A bot whose new session replaces a live one more often than this in an
@@ -901,6 +953,10 @@ pub const MAX_ROLLUP_TRIES: usize = 64;
 /// long regardless -- a bot down for a day is likely coming back, one down for
 /// months is not, and its admin can still run an upgrade by hand.
 pub const ROLLUP_PLAN_TTL: i64 = 7 * 86400;
+/// HL4-13: "is anyone still owed the plan" (bots x clients + roster, every
+/// hub) is asked at most this often, not on every maintenance second; a
+/// finished plan is dropped within a minute.
+pub const ROLLUP_OWED_SECS: i64 = 60;
 
 // Multi-step upgrades (2.5.1): a target some node cannot jump to directly is
 // reached through the intermediate releases the manifests name, one ordinary
@@ -1000,6 +1056,10 @@ pub const POOL_N_LINE_MAX_CFG: usize = 2 + 16 + 32 + 64 + 8 * (64 + 1) + 4 + 3 +
 pub const POOL_S_LINE_MAX_CFG: usize = 2 + 36 + 16 + 253 + 5 + 3 + 4 + 8 + 64 + 3 + 20 + 16;
 /// pool_rec::POOL_R_LINE_MAX: a bot's R| order (in its payload only).
 pub const POOL_R_LINE_MAX_CFG: usize = 2 + 8 + 4 + 4 + 3 + 4 + 64 * (36 + 1) + 20 + 16;
+/// pool_rec::POOL_IU_LINES_MAX: a bot's I| and U| lines (2.5.7 PL-2, HP-1;
+/// in its payload only).
+pub const POOL_IU_LINES_MAX_CFG: usize =
+    (2 + 3 * (46 + 1 + 253 + 1) + 20 + 16) + (2 + 1 + 1 + 20 + 16);
 pub const POOL_RECORDS_MAX: usize = MAX_NETWORKS * POOL_N_LINE_MAX_CFG
     + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX_CFG
     + POOL_R_LINE_MAX_CFG;
@@ -1123,6 +1183,7 @@ pub const MAX_CONFIG_PAYLOAD: usize = MAX_BOT_ENTRIES * GLOBAL_LINE_MAX
     + HM_LINE_MAX
     + MODES_RECORDS_MAX
     + POOL_RECORDS_MAX
+    + POOL_IU_LINES_MAX_CFG
     + PAYLOAD_SLACK;
 
 /// Hub<->hub full-state sync (`mesh::generate_sync_packet`): globals + users +
@@ -1307,6 +1368,20 @@ pub const HUB_HOSTPORT_MAX: usize = HUB_ADDR_MAX + 8;
 pub const HUB_RESOLVE_MAX: usize = 4;
 /// Lookups queued or running at once.
 pub const HUB_RESOLVE_JOBS: usize = 16;
+/// Resolver threads (RS-1).
+pub const HUB_RESOLVE_THREADS: usize = 3;
+/// A peer dial lookup older than this is given up on (RS-1).
+pub const HUB_DIAL_RESOLVE_SECS: i64 = 15;
+/// 2.5.7 PL-2: forward-confirmed reverse DNS (FCrDNS) of a bot's addresses,
+/// for the I| line of its config (resolve::fcrdns_name).  Answers cached per
+/// ip, least recently asked evicted.
+pub const HUB_FCRDNS_CACHE: usize = 256;
+/// s a confirmed name is kept
+pub const HUB_FCRDNS_TTL: i64 = 3600;
+/// s a miss is kept
+pub const HUB_FCRDNS_NEG_TTL: i64 = 600;
+/// FCrDNS lookups at once: one thread is always left for peer dials.
+pub const HUB_FCRDNS_RUNNING: usize = HUB_RESOLVE_THREADS - 1;
 
 pub const CONFIG_WRITE_DEBOUNCE_S: i64 = 5;
 
