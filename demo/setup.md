@@ -42,19 +42,19 @@ cd ..
 
 ![Hub1: setup wizard, password file for unattended start, start it](setup-02.svg)
 
-## 3. Hub2: the same, on its own port
+## 3. Hub2 joins hub1's network: hub1's -id has what its setup asks for
 
-A second hub, set up the same way.
+A second hub joins the network of the first. Answer `n` to *first hub of a new network* and give the network id, address, uuid and public key of a hub already on it (its `./irchub -id`). It asks for no admin: admins, users, channels and bots come from the network on the first link. Start it once the other hub knows it (step 7).
 
 ```
+hub1/irchub -id
 mkdir hub2 && cp irchub/bin/irchub hub2/ && cd hub2
 ./irchub -setup
 ./irchub -p
-./irchub
 cd ..
 ```
 
-![Hub2: the same, on its own port](setup-03.svg)
+![Hub2 joins hub1's network: hub1's -id has what its setup asks for](setup-03.svg)
 
 ## 4. Print each hub's identity: uuid, key and ready 'hub add' / '+hub' lines
 
@@ -67,7 +67,7 @@ hub1/irchub -id
 
 ![Print each hub's identity: uuid, key and ready 'hub add' / '+hub' lines](setup-04.svg)
 
-## 5. Bot1: setup wizard (hub-managed, both hubs), password file, start
+## 5. Bot1: setup wizard (hub-managed, both hubs), password file
 
 Hub-managed mode: the bot only needs each hub's address and public key, and gets admins, opers and channels from the hub. The wizard prints the bot's UUID and public key for `bot add`.
 
@@ -75,20 +75,19 @@ Hub-managed mode: the bot only needs each hub's address and public key, and gets
 mkdir bot1 && cp ircbot/ircbot bot1/ && cd bot1
 ./ircbot -setup
 ./ircbot -p
-./ircbot
 cd ..
 ```
 
-![Bot1: setup wizard (hub-managed, both hubs), password file, start](setup-05.svg)
+![Bot1: setup wizard (hub-managed, both hubs), password file](setup-05.svg)
 
 ## 6. On hub1's console: link hub2, add the IRC server, register bot1, add a channel
 
 Log in to hub1's console (the [console walkthrough](console.md) covers login), then link hub2, add the IRC server to the hub's server pool (hub-managed bots take their servers from it), register bot1 and add a channel. Every bot joins it.
 
 ```
-ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
-> hub add 127.0.0.1 8002 f28b1c54-dd2a-4dac-863f-400c43c95412 hub2 JxRyrrrOQHAfFqgjIL1C1ZYorFfHEPee1kcecQY21zp3jfF58ByfEygRiwyzPnnng8fZbSE3OHNiNXdmtjc3cA==
-> bot add bot1 1a0c2f3c-1e82-4cf1-a23d-8704af5911a2 MyMYtHQqzNPOEumeY5ylZmVXjCU20cIgC/5AfZJFGtjSHQ7wSx9o2xj6XS3A6wAZ2bZki/O/swxRcVpPPSnmCA==
+ssh -i admin/20261226130241_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+> hub add 127.0.0.1 8002 ea7ccbb0-9887-4464-b169-7ea5464cd323 hub2 SxU5Va6vBkta9fgS2yhuuhCyldefPhbWP24CHDCm5qDxqI+mZyuf66QErVknDUR7+1EWy3kaiS8ccITzCa2KTQ==
+> bot add bot1 596a8e4b-72ae-4a32-9fa3-d65d15d78e99 LdIX9tl/aD5TNFHc7PXEk+SeMcd5FZpyYU9JIS1AZKVoDePDeWTnDCGV5cTqAYOMwx2oZktuaDA80Og4dCvlCw==
 > server add 127.0.0.1:16667
 > channel add #demo
 > quit
@@ -96,28 +95,30 @@ ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@12
 
 ![On hub1's console: link hub2, add the IRC server, register bot1, add a channel](setup-06.svg)
 
-## 7. On hub2's console, link back to hub1
+## 7. Start hub2 and bot1, now that hub1 knows them; bot tree shows the mesh
 
-Each hub must add the other.
-
-```
-ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8002 admin@127.0.0.1
-> hub add 127.0.0.1 8001 e84967e6-4961-400f-8bed-2762a2007f6e hub1 Oukff+dwOV8ZVjUxwip5067iqIxe2s1a+tVlGypeu3zMUKRtILXuNlBeSm2VOqnFqE0QtsIYP6cjMzs993lXRA==
-> quit
-```
-
-![On hub2's console, link back to hub1](setup-07.svg)
-
-## 8. The link comes up on the hubs' next dial (up to 2 min); bot tree shows the mesh
-
-The new link comes up on the hubs' next dial, which can take up to two minutes. `bot tree` then shows both hubs and bot1.
+Register first, then start: three failed logins block an address for five minutes, and on one machine that is your own. The link can take up to two minutes. `bot tree` then shows both hubs and bot1.
 
 ```
-ssh -i admin/20261128130755_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
+cd hub2 && ./irchub && cd ..
+cd bot1 && ./ircbot && cd ..
+ssh -i admin/20261226130241_admin_ed25519 -o IdentitiesOnly=yes -p 8001 admin@127.0.0.1
 > bot tree
 > quit
 ```
 
-![The link comes up on the hubs' next dial (up to 2 min); bot tree shows the mesh](setup-08.svg)
+![Start hub2 and bot1, now that hub1 knows them; bot tree shows the mesh](setup-07.svg)
+
+## 8. Hub2 has the admin, the bot and the channel from the network
+
+hub2 took the admins, bots and channels from the network, so the same admin logs in there and finds #demo.
+
+```
+ssh -i admin/20261226130241_admin_ed25519 -o IdentitiesOnly=yes -p 8002 admin@127.0.0.1
+> channel show #demo
+> quit
+```
+
+![Hub2 has the admin, the bot and the channel from the network](setup-08.svg)
 
 [all walkthroughs](README.md) · [The hub console over SSH](console.md) →
