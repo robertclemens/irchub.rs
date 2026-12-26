@@ -16,6 +16,7 @@
 use crate::consts::*;
 use crate::reply::Reply;
 use crate::state::{ClientType, HubState, Lane};
+use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
 
 /// A stored run: the line as it came, plus what the merge compares.
@@ -324,6 +325,9 @@ pub fn format(v: &UhistView) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub fn keep(state: &HubState) -> usize {
+    if state.uhist_loading {
+        return MAX_UPGRADE_HISTORY;
+    }
     let k = state.uhist_keep_setting;
     if k >= 1 && k as usize <= MAX_UPGRADE_HISTORY {
         k as usize
@@ -413,13 +417,31 @@ fn flood(state: &mut HubState, body: &str, except: Option<usize>) {
     }
 }
 
-pub fn send_digest(state: &mut HubState, ci: usize) {
+fn fingerprint(body: &str) -> String {
+    Sha256::digest(body.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn digest_string(state: &HubState, fingerprints: bool) -> String {
     let list: Vec<String> = state
         .uhist
         .iter()
-        .map(|r| format!("{}:{}:{}", r.id, r.rev, r.started))
+        .map(|r| {
+            let mut entry = format!("{}:{}:{}", r.id, r.rev, r.started);
+            if fingerprints {
+                entry.push(':');
+                entry.push_str(&fingerprint(&r.body));
+            }
+            entry
+        })
         .collect();
-    let d = format!("D|{}|{}", keep(state), list.join(","));
+    format!("D|{}|{}", keep(state), list.join(","))
+}
+
+pub fn send_digest(state: &mut HubState, ci: usize) {
+    let d = digest_string(state, state.clients[ci].p2_h);
     crate::mesh::peer_enqueue_sync(state, ci, CMD_UPGRADE_HISTORY, Lane::Bulk, &d, None);
 }
 
@@ -433,8 +455,8 @@ pub fn digest_all(state: &mut HubState) {
     }
 }
 
-/// A digest's (keep, [(id, rev, started)]).
-type Digest = (usize, Vec<(String, i64, i64)>);
+/// A digest's (keep, [(id, rev, started, fingerprint)]).
+type Digest = (usize, Vec<(String, i64, i64, Option<String>)>);
 
 fn parse_digest(rest: &str) -> Option<Digest> {
     let (keep_s, list) = rest.split_once('|')?;
@@ -444,15 +466,26 @@ fn parse_digest(rest: &str) -> Option<Digest> {
     }
     let mut peer = Vec::new();
     if !list.is_empty() {
-        for e in list.split(',').take(MAX_UPGRADE_HISTORY) {
+        for e in list.split(',') {
+            if peer.len() >= MAX_UPGRADE_HISTORY {
+                return None;
+            }
             let mut p = e.split(':');
             let id = p.next()?;
             let rev = num(p.next()?)?;
             let started = num(p.next()?)?;
-            if !id_ok(id) {
+            let fp = p.next();
+            if fp.is_some_and(|f| {
+                f.len() != 16
+                    || !f
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) || p.next().is_some()
+                || !id_ok(id)
+            {
                 return None;
             }
-            peer.push((id.to_string(), rev, started));
+            peer.push((id.to_string(), rev, started, fp.map(str::to_string)));
         }
     }
     Some((peer_keep, peer))
@@ -474,8 +507,10 @@ fn on_digest(state: &mut HubState, ci: usize, rest: &str) {
         .cloned();
     let mut push = Vec::new();
     for r in &state.uhist {
-        if let Some(p) = peer.iter().find(|p| p.0 == r.id) {
-            if p.1 < r.rev {
+        if let Some(p) = peer.iter().rfind(|p| p.0 == r.id) {
+            if p.1 < r.rev
+                || (p.1 == r.rev && p.3.as_ref().is_some_and(|f| *f != fingerprint(&r.body)))
+            {
                 push.push(r.body.clone());
             }
             continue;
@@ -523,6 +558,12 @@ pub fn process(state: &mut HubState, ci: usize, payload: &str) {
 /// file now: it may be about to replace this process.
 pub fn put_own(state: &mut HubState, v: &mut UhistView) -> bool {
     v.rev = find(state, &v.id).map_or(1, |at| (state.uhist[at].rev + 1).min(UHIST_REV_MAX));
+    // a clock stepped back during the run leaves `started` ahead of now: the parse below
+    // (and every other hub) would refuse the record, and this hub its own upgrade
+    let now = crate::cstr::now();
+    if v.started > now + LWW_MAX_FUTURE {
+        v.started = now;
+    }
     let Some(body) = format(v) else {
         crate::hlog_warning!(
             "[UPGRADE] History record for {} does not fit; not kept\n",
@@ -610,8 +651,13 @@ pub fn boot(state: &mut HubState) {
             }
         }
         if amend {
-            put_own(state, &mut v);
-            changed = true;
+            if put_own(state, &mut v) {
+                changed = true;
+            } else {
+                crate::hlog_warning!(
+                    "[UPGRADE] Could not amend the history of run {id} after the restart\n"
+                );
+            }
         }
     }
     if changed {
@@ -892,11 +938,156 @@ mod tests {
     }
 
     #[test]
+    fn digest_fingerprints_converge() {
+        const A: &str = "run|2|driver|||3|0|0|done||||||0|0|0||alpha|";
+        const B: &str = "run|2|driver|||3|0|0|done||||||0|0|0||beta|";
+        fn hub(body: &str) -> HubState {
+            let mut state = HubState::default();
+            let mut client = crate::state::HubClient::new_detached(1, "peer", 1024);
+            client.typ = ClientType::Hub;
+            client.authenticated = true;
+            state.clients.push(client);
+            state.peers.push(crate::state::PeerConfig {
+                connected: true,
+                fd: 1,
+                uuid: "peer".into(),
+                remote_version: "2.5.7".into(),
+                ..Default::default()
+            });
+            assert!(load_line(&mut state, body));
+            state
+        }
+        fn frames(state: &mut HubState) -> Vec<String> {
+            let result = state.clients[0].out_lanes[Lane::Bulk.index()]
+                .msgs
+                .iter()
+                .map(|m| String::from_utf8(m.payload.to_vec()).unwrap())
+                .collect();
+            state.clients[0].queue_destroy();
+            result
+        }
+        let mut a = hub(A);
+        let mut b = hub(B);
+        send_digest(&mut a, 0);
+        assert_eq!(frames(&mut a), ["D|10|run:2:3"]);
+        process(&mut b, 0, "D|10|run:2:3");
+        assert!(frames(&mut b).is_empty());
+        a.clients[0].p2_h = true;
+        b.clients[0].p2_h = true;
+        digest_all(&mut a);
+        digest_all(&mut b);
+        let da = frames(&mut a).pop().unwrap();
+        let db = frames(&mut b).pop().unwrap();
+        assert_eq!(da, "D|10|run:2:3:91b0775d1ff53b26");
+        assert_eq!(db, "D|10|run:2:3:8897f2e05e40dd91");
+        process(&mut a, 0, &db);
+        process(&mut b, 0, &da);
+        let ra = frames(&mut a).pop().unwrap();
+        let rb = frames(&mut b).pop().unwrap();
+        assert_eq!(ra, format!("R|{A}"));
+        assert_eq!(rb, format!("R|{B}"));
+        process(&mut a, 0, &rb);
+        process(&mut b, 0, &ra);
+        assert_eq!(a.uhist[0].body, B);
+        assert_eq!(b.uhist[0].body, B);
+        process(&mut a, 0, &db);
+        process(&mut b, 0, &db);
+        assert!(frames(&mut a).is_empty());
+        assert!(frames(&mut b).is_empty());
+        for bad in [
+            "10|other:2:3,".to_string(),
+            format!(
+                "20|{}",
+                vec!["other:2:0"; MAX_UPGRADE_HISTORY + 1].join(",")
+            ),
+        ] {
+            assert!(parse_digest(&bad).is_none());
+            process(&mut a, 0, &format!("D|{bad}"));
+            assert!(frames(&mut a).is_empty());
+        }
+        process(&mut a, 0, "D|10|run:1:3,run:2:3");
+        assert!(frames(&mut a).is_empty());
+        process(&mut a, 0, "D|10|run:2:3,run:1:3");
+        assert_eq!(frames(&mut a).len(), 1);
+        for fp in [
+            "",
+            "8897f2e05e40dd9",
+            "8897F2e05e40dd91",
+            "8897f2e05e40dd91:0",
+            "8897f2e05e40dd9z",
+        ] {
+            let bad = format!("10|run:2:3:{fp}");
+            assert!(parse_digest(&bad).is_none());
+            process(&mut a, 0, &format!("D|{bad}"));
+            assert!(frames(&mut a).is_empty());
+        }
+    }
+
+    #[test]
     fn digest_parses_and_refuses() {
         assert_eq!(parse_digest("10|").unwrap().1.len(), 0);
         assert_eq!(parse_digest("10|a-1:2:3,b:1:4").unwrap().1.len(), 2);
         for bad in ["0|", "21|", "x|", "10", "10|a:b:c", "10|a:1", "10|a,b:1:2"] {
             assert!(parse_digest(bad).is_none(), "{bad}");
         }
+    }
+
+    fn fill(s: &mut HubState, n: i64) {
+        for i in 0..n {
+            let v = sample(&format!("run-{i:02}"), 1000 + i, 1);
+            let b = format(&v).unwrap();
+            assert!(load_line(s, &b));
+        }
+    }
+
+    /// 2026-12-22 MEDIUM (hub_uhist.c:311): loading the config cut the history to the
+    /// default 10 because the uhist| lines come before the hs|upgradehistory line
+    /// (the 2.5.6 writer order).  A 20-run round trip must come back whole, in
+    /// either line order.
+    #[test]
+    fn twenty_runs_survive_a_config_round_trip_in_either_order() {
+        // The writer's own order (uhist| first, hs| after): through the real file.
+        let _g = crate::config::TEST_IO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut a = HubState::new();
+        a.set_config_pass(b"pw");
+        a.hub_uuid = "11111111-1111-4111-8111-111111111111".into();
+        a.port = 4000;
+        a.uhist_keep_setting = 20;
+        a.uhist_keep_ts = 5000;
+        fill(&mut a, 20);
+        assert_eq!(a.uhist.len(), 20);
+        assert!(crate::config::write(&mut a));
+        let mut b = HubState::new();
+        b.set_config_pass(b"pw");
+        assert!(crate::config::load(&mut b, b"pw"));
+        assert_eq!(b.uhist_keep_setting, 20);
+        assert_eq!(b.uhist.len(), 20);
+        // a shorter setting still trims, once, after the load
+        a.uhist_keep_setting = 12;
+        a.uhist_keep_ts = 6000;
+        trim(&mut a);
+        assert_eq!(a.uhist.len(), 12);
+        assert!(crate::config::write(&mut a));
+        let mut c = HubState::new();
+        c.set_config_pass(b"pw");
+        assert!(crate::config::load(&mut c, b"pw"));
+        assert_eq!((c.uhist.len(), c.uhist_keep_setting), (12, 12));
+        let _ = std::fs::remove_file(crate::consts::HUB_CONFIG_FILE);
+        assert!(!b.uhist_loading && !c.uhist_loading);
+
+        // The other order: the setting first, then the records.
+        let mut s = HubState::new();
+        assert_eq!(
+            crate::revoke::gsetting_ingest(&mut s, "upgradehistory|20|5000"),
+            Some(true)
+        );
+        fill(&mut s, 20);
+        assert_eq!(s.uhist.len(), 20);
+        // and with no setting at all the default still holds
+        let mut d = HubState::new();
+        fill(&mut d, 20);
+        assert_eq!(d.uhist.len(), UHIST_DEFAULT_KEEP);
     }
 }

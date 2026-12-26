@@ -4,7 +4,8 @@
 //! bit-for-bit compatible with ircbot and the client scripts:
 //!
 //! * AES-256-GCM, 12-byte random IV prepended to the ciphertext, 16-byte tag
-//!   carried alongside, no AAD — the shape every hub frame uses.
+//!   carried alongside. Sequenced link frames authenticate direction and
+//!   counter as AAD; the unsequenced API uses empty AAD.
 //! * Combined identity key: Ed25519 seed (32) || X25519 private (32);
 //!   public half Ed25519 (32) || X25519 (32).
 //! * Sealed box (admin login, peer handshake): eph_pub(32) || iv(12) || ct ||
@@ -113,13 +114,29 @@ pub fn gcm_decrypt_detached(
     if iv.len() != GCM_IV_LEN || tag.len() != GCM_TAG_LEN {
         return None;
     }
-    let c = cipher(key)?;
     let mut buf = Zeroizing::new(ct.to_vec());
+    gcm_decrypt_in_place(key, iv, aad, &mut buf, tag)?;
+    Some(buf)
+}
+
+/// Decrypt an authenticated ciphertext in the caller's zeroizing storage.
+pub fn gcm_decrypt_in_place(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8],
+) -> Option<()> {
+    let c = cipher(key)?;
     let nonce = Nonce::try_from(iv).ok()?;
     let tag = Tag::try_from(tag).ok()?;
-    c.decrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into(), &tag)
-        .ok()?;
-    Some(buf)
+    if c.decrypt_inout_detached(&nonce, aad, buf.into(), &tag)
+        .is_err()
+    {
+        buf.zeroize();
+        return None;
+    }
+    Some(())
 }
 
 /// aes_gcm_encrypt(): iv(12, random) || ciphertext, with the tag returned
@@ -275,18 +292,22 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
-/// base64_decode: tolerant of missing padding like the OpenSSL BIO it
-/// replaces.  None for empty output or invalid characters.
 /// Lowercase hex SHA-256 of a whole file, streamed 4 KB at a time — the
 /// artifact integrity check for the hub's self-update.  Mirrors
 /// ircbot.rs's crypto::sha256_file_hex.
 pub fn sha256_file_hex(path: &str) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    sha256_reader_hex(std::fs::File::open(path).ok()?)
+}
+
+fn sha256_reader_hex(mut f: impl std::io::Read) -> Option<String> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 4096];
     loop {
-        let n = f.read(&mut buf).ok()?;
+        let n = match f.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         if n == 0 {
             break;
         }
@@ -295,6 +316,8 @@ pub fn sha256_file_hex(path: &str) -> Option<String> {
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// base64_decode: tolerant of missing padding like the OpenSSL BIO it
+/// replaces.  None for empty output or invalid characters.
 pub fn b64_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     // HK-1: like C's base64_decode, space, tab, CR and LF are skipped; the
     // stripped copy is wiped on drop.
@@ -485,6 +508,36 @@ pub fn fsync_parent(path: &str) -> bool {
 mod tests {
 
     #[test]
+    fn hash_retries_interrupted_reads() {
+        struct Reader(u8);
+        impl std::io::Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        buf[0] = b'a';
+                        Ok(1)
+                    }
+                    2 => Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => {
+                        buf[..2].copy_from_slice(b"bc");
+                        Ok(2)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        assert_eq!(sha256_reader_hex(Reader(0)), sha256_reader_hex(&b"abc"[..]));
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        assert_eq!(sha256_reader_hex(Broken), None);
+    }
+
+    #[test]
     fn b64_decode_skips_whitespace_and_missing_padding() {
         // HK-1
         let want = b64_decode("aGVsbG8gd29ybGQ=").unwrap();
@@ -582,7 +635,16 @@ mod tests {
         assert_eq!(ed25519_public(&seed), pk);
         let sig = ed25519_sign(&seed, b"");
         assert!(ed25519_verify(&pk, b"", &sig));
-        assert_eq!(sig[..8], [0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72]);
+        assert_eq!(
+            sig,
+            [
+                0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e,
+                0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65,
+                0x22, 0x49, 0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e,
+                0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+                0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+            ]
+        );
     }
 
     fn hex32(s: &str) -> [u8; 32] {

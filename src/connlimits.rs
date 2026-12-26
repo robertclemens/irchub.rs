@@ -206,8 +206,8 @@ static SETS: &[CSet] = &[
     CSet { group: Group::Conn, name: "startups", parts: 3,
            slot: [|c| &mut c.startups_start, |c| &mut c.startups_rate, |c| &mut c.startups_full],
            def: [STARTUPS_DEF_START, STARTUPS_DEF_RATE, STARTUPS_DEF_FULL],
-           lo: [1, 1, 1], hi: [MAX_CLIENTS as i32, 100, MAX_CLIENTS as i32],
-           range: "S:R[:F], S 1 to 100, R 1 to 100 (%), F 1 to 100" },
+           lo: [1, 1, 1], hi: [STARTUPS_MAX, 100, STARTUPS_MAX],
+           range: "S:R[:F], S 1 to 64, R 1 to 100 (%), F 1 to 64" },
 ];
 
 fn find_set(group: Group, name: &str) -> Option<&'static CSet> {
@@ -271,15 +271,29 @@ impl ConnCfg {
 
     /// hub_conn_cfg_set(): `value` None = back to the built-in.
     pub fn set(&mut self, group: Group, name: &str, value: Option<&str>) -> SetResult {
+        self.set_checked(group, name, value, true)
+    }
+
+    /// `strict` also checks preauthip against the current preauth (interactive
+    /// edits); a config load checks each value on its own and the effective
+    /// limit is reconciled by `preauthip()`.
+    fn set_checked(
+        &mut self,
+        group: Group,
+        name: &str,
+        value: Option<&str>,
+        strict: bool,
+    ) -> SetResult {
         let Some(s) = find_set(group, name) else {
             return SetResult::Unknown;
         };
         let cur = values(self, s);
+        let mut clamped = false;
         let nv = match value {
             None => s.def,
             Some("default") => s.def,
             Some(v) => {
-                let Some(nv) = parse_value(s, v, &cur) else {
+                let Some(nv) = parse_value(s, v, &cur, !strict, &mut clamped) else {
                     return SetResult::Bad(format!(
                         "{} {} takes {}",
                         group.name(),
@@ -288,7 +302,7 @@ impl ConnCfg {
                     ));
                 };
                 // preauthip cannot exceed preauth
-                if group == Group::Ssh && s.name == "preauthip" && nv[0] > self.preauth {
+                if strict && group == Group::Ssh && s.name == "preauthip" && nv[0] > self.preauth {
                     return SetResult::Bad(format!(
                         "ssh preauthip takes 1 to {} (the preauth value)",
                         self.preauth
@@ -299,6 +313,13 @@ impl ConnCfg {
         };
         for (k, v) in nv.iter().enumerate().take(s.parts) {
             *(s.slot[k])(self) = *v;
+        }
+        if clamped {
+            crate::hlog_warning!(
+                "[CONFIG] conn {} above its limit (an older setting): loaded as {}\n",
+                s.name,
+                fmt_value(s, &values(self, s))
+            );
         }
         SetResult::Ok
     }
@@ -316,7 +337,7 @@ impl ConnCfg {
         if v == "default" {
             return false;
         }
-        self.set(group, n, Some(v)) == SetResult::Ok
+        self.set_checked(group, n, Some(v), false) == SetResult::Ok
     }
 
     /// hub_conn_cfg_lines(): config lines for everything that differs from
@@ -346,7 +367,17 @@ impl ConnCfg {
 /// Strict "N", "N:S" or "N:S:B": decimal digits only, each part inside its
 /// range.  A two-part value for a three-part setting keeps the current third
 /// part.
-fn parse_value(s: &CSet, input: &str, cur: &[i32; 3]) -> Option<[i32; 3]> {
+///
+/// `load` (a config line, not a typed command): `startups` S and F above
+/// their limit -- an older config held up to 100 -- are lowered to it, with
+/// `clamped` set, rather than the whole setting being refused.
+fn parse_value(
+    s: &CSet,
+    input: &str,
+    cur: &[i32; 3],
+    load: bool,
+    clamped: &mut bool,
+) -> Option<[i32; 3]> {
     if input.is_empty() || input.len() > 40 {
         return None;
     }
@@ -366,7 +397,11 @@ fn parse_value(s: &CSet, input: &str, cur: &[i32; 3]) -> Option<[i32; 3]> {
     if n != s.parts {
         return None;
     }
-    for (k, v) in out.iter().enumerate().take(s.parts) {
+    for (k, v) in out.iter_mut().enumerate().take(s.parts) {
+        if load && k != 1 && s.name == "startups" && *v > s.hi[k] {
+            *v = s.hi[k];
+            *clamped = true;
+        }
         if *v < s.lo[k] || *v > s.hi[k] {
             return None;
         }
@@ -425,7 +460,8 @@ fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
     // Full: recycle an address that is not blocked, longest unseen; failing
     // that, the one whose block ends first.  Never refuses a newcomer.
     // CN-1: entries with no escalation memory go first, so recycling cannot be
-    // used to wipe the doubling of an address that was blocked before.
+    // used to wipe the doubling of an address that was blocked before.  A block
+    // older than SSH_BLOCK_MEMORY is no longer memory (start_block resets it).
     let mut slot: Option<usize> = None;
     for pass in 0..2 {
         if slot.is_some() {
@@ -435,7 +471,11 @@ fn ssh_find(tab: &mut Vec<SshIp>, ip: &str, now: i64) -> usize {
             if e.blocked_until > now {
                 continue;
             }
-            if pass == 0 && (e.level > 0 || e.last_block > 0) {
+            if pass == 0 && e.last_block > 0 && now - e.last_block < SSH_BLOCK_MEMORY {
+                continue;
+            }
+            // a recent console login is memory too: it is the admin's exemption
+            if pass == 0 && e.last_success > 0 && now - e.last_success < SSH_SUCCESS_MEMORY {
                 continue;
             }
             if slot.is_none_or(|s| e.last_seen < tab[s].last_seen) {
@@ -549,6 +589,9 @@ pub fn ssh_table_failed(tab: &mut Vec<SshIp>, cfg: &ConnCfg, ip: &str, now: i64)
         e.conn_n = 0;
         e.fail_n = 0;
     }
+    // Inactivity window by design: every refusal restarts it, so slow guessing
+    // that never pauses for authfail_s seconds still ends in a block.  A gap of
+    // exactly authfail_s keeps the count.
     if e.fail_last > 0 && now - e.fail_last > i64::from(cfg.authfail_s) {
         e.fail_n = 0;
     }
@@ -724,6 +767,41 @@ mod tests {
         assert!(c.is_default(Group::Conn, "churn"));
     }
 
+    /// 2026-12-22: `startups` S and F top out at STARTUPS_MAX (64), not
+    /// MAX_CLIENTS; a stored larger value from an older config loads as 64.
+    #[test]
+    fn startups_range_and_the_older_config_clamp() {
+        let mut c = ConnCfg::default();
+        assert_eq!(c.get(Group::Conn, "startups").as_deref(), Some("20:30:50"));
+        assert_eq!(
+            c.set(Group::Conn, "startups", Some("64:100:64")),
+            SetResult::Ok
+        );
+        for bad in ["65:30:50", "20:30:65", "20:101:50"] {
+            match c.set(Group::Conn, "startups", Some(bad)) {
+                SetResult::Bad(why) => {
+                    assert!(why.contains("S 1 to 64") && why.contains("R 1 to 100"));
+                    assert!(why.contains("F 1 to 64"));
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        assert_eq!(c.get(Group::Conn, "startups").as_deref(), Some("64:100:64"));
+        let mut d = ConnCfg::default();
+        assert!(d.load(Group::Conn, "startups|100:100:100"));
+        assert_eq!(d.get(Group::Conn, "startups").as_deref(), Some("64:100:64"));
+        let mut e = ConnCfg::default();
+        assert!(e.load(Group::Conn, "startups|90:30:80"));
+        assert_eq!(e.get(Group::Conn, "startups").as_deref(), Some("64:30:64"));
+        // nothing else is forgiven
+        let mut f = ConnCfg::default();
+        assert!(!f.load(Group::Conn, "startups|20:101:50"));
+        assert!(!f.load(Group::Conn, "startups|20:30:5x"));
+        assert!(!f.load(Group::Conn, "perip|65"));
+        assert!(f.is_default(Group::Conn, "startups") && f.is_default(Group::Conn, "perip"));
+        assert_eq!(STARTUPS_MAX, 64);
+    }
+
     #[test]
     fn config_lines_round_trip() {
         let mut c = ConnCfg::default();
@@ -737,5 +815,109 @@ mod tests {
         assert!(!d.load(Group::Ssh, "block|5"));
         assert!(!d.load(Group::Ssh, "block|default"));
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn load_is_order_independent_and_keeps_the_stored_preauthip() {
+        // preauthip before its higher preauth: both kept, effective limit clamps
+        let mut c = ConnCfg::default();
+        assert!(c.load(Group::Ssh, "preauthip|20"));
+        assert!(c.load(Group::Ssh, "preauth|30"));
+        assert_eq!((c.preauthip, c.preauthip()), (20, 20));
+        // lowering the total later clamps only the effective value
+        let mut d = ConnCfg::default();
+        assert!(d.load(Group::Ssh, "preauthip|6"));
+        assert!(d.load(Group::Ssh, "preauth|4"));
+        assert_eq!(d.preauthip, 6);
+        assert_eq!(d.preauthip(), 4);
+        // an interactive edit still checks against the current total
+        assert!(matches!(
+            d.set(Group::Ssh, "preauthip", Some("5")),
+            SetResult::Bad(_)
+        ));
+        // a value outside its own range is still refused on load
+        assert!(!d.load(Group::Ssh, "preauthip|0"));
+    }
+
+    #[test]
+    fn authfail_window_is_inactivity_with_exact_boundary() {
+        let cfg = ConnCfg::default(); // 3 refusals, window 3600
+        let w = i64::from(cfg.authfail_s);
+        let mut tab = Vec::new();
+        assert_eq!(ssh_table_failed(&mut tab, &cfg, "1.2.3.4", 1000), 0);
+        // a gap of exactly the window keeps the count
+        assert_eq!(ssh_table_failed(&mut tab, &cfg, "1.2.3.4", 1000 + w), 0);
+        assert_eq!(tab[0].fail_n, 2);
+        // refusals spanning more than the window in total still accumulate
+        assert!(ssh_table_failed(&mut tab, &cfg, "1.2.3.4", 1000 + 2 * w) > 0);
+        // one second past the window resets the count
+        let mut t2 = Vec::new();
+        ssh_table_failed(&mut t2, &cfg, "5.6.7.8", 1000);
+        ssh_table_failed(&mut t2, &cfg, "5.6.7.8", 1000 + w + 1);
+        assert_eq!(t2[0].fail_n, 1);
+    }
+
+    #[test]
+    fn eviction_ignores_blocks_older_than_the_memory() {
+        let mut tab: Vec<SshIp> = (0..MAX_SSH_IPS)
+            .map(|i| SshIp {
+                ip: format!("10.0.{}.{}", i / 250, i % 250),
+                last_seen: 5000 + i as i64,
+                ..Default::default()
+            })
+            .collect();
+        let now = 1_000_000;
+        // slot 0: stale block (older than the memory), the oldest seen
+        tab[0].last_block = now - SSH_BLOCK_MEMORY - 1;
+        tab[0].last_seen = 1;
+        // slot 1: block still remembered, seen even longer ago
+        tab[1].last_block = now - 10;
+        tab[1].last_seen = 0;
+        // slot 2: no block at all, seen recently
+        tab[2].last_seen = 4000;
+        let i = ssh_find(&mut tab, "9.9.9.9", now);
+        assert_eq!(tab[i].ip, "9.9.9.9");
+        // the stale block counts as no memory and is the oldest seen
+        assert_eq!(i, 0);
+        assert_eq!(tab[1].last_block, now - 10);
+    }
+
+    #[test]
+    fn eviction_never_drops_an_active_block_while_others_exist() {
+        let mut tab: Vec<SshIp> = (0..MAX_SSH_IPS)
+            .map(|i| SshIp {
+                ip: format!("10.1.{}.{}", i / 250, i % 250),
+                last_seen: 10 + i as i64,
+                blocked_until: 2_000_000,
+                last_block: 900_000,
+                ..Default::default()
+            })
+            .collect();
+        tab[7].blocked_until = 0;
+        tab[7].last_block = 1; // long expired
+        let i = ssh_find(&mut tab, "9.9.9.9", 1_000_000);
+        assert_eq!(i, 7);
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CH-049: a full table does not recycle the entry of a recent console login.
+    #[test]
+    fn recent_login_survives_recycling() {
+        let now = 1_000_000;
+        let mut tab: Vec<SshIp> = (0..MAX_SSH_IPS)
+            .map(|i| SshIp {
+                ip: format!("10.0.{}.{}", i / 250, i % 250),
+                last_seen: now - 10_000 + i as i64,
+                ..Default::default()
+            })
+            .collect();
+        tab[0].last_success = now - 5; // the oldest by last_seen, but just logged in
+        let i = ssh_find(&mut tab, "192.0.2.1", now);
+        assert_ne!(i, 0);
+        assert_eq!(tab[0].last_success, now - 5);
     }
 }

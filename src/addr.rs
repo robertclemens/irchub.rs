@@ -695,7 +695,7 @@ pub fn ip_acl_remove(state: &mut HubState, list: char, e: &IpAcl) -> bool {
 }
 
 /// reply_acl_size(): how many addresses the entry covers, as the size= text.
-/// A number while it fits in 63 bits (every IPv4 entry, IPv6 /65../128); a
+/// A number while it fits in 64 unsigned bits (every IPv4 entry, IPv6 /65../128); a
 /// wider IPv6 network says "2^N" (N host bits) instead, which the console
 /// renders as is.
 pub fn acl_size_text(e: &IpAcl) -> String {

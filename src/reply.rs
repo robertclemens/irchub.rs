@@ -29,13 +29,28 @@ fn name_key(key: &str) -> bool {
     K.contains(&key)
 }
 
+/// Room for `more` bytes: growth is a new block and a wipe of the old one
+/// (a reply can hold a channel key), as the C builder does.
+fn grow(s: &mut zeroize::Zeroizing<String>, more: usize) {
+    if s.capacity() - s.len() >= more {
+        return;
+    }
+    let mut n = zeroize::Zeroizing::new(String::with_capacity(
+        (s.len() + more).max(1024).next_power_of_two(),
+    ));
+    n.push_str(s);
+    std::mem::swap(s, &mut n); // the old block is wiped as `n` drops
+}
+
 #[derive(Default)]
 pub struct Reply {
     /// Committed records, '\n'-separated.
-    p: String,
+    p: zeroize::Zeroizing<String>,
     /// The record being built.
-    line: String,
+    line: zeroize::Zeroizing<String>,
     in_line: bool,
+    /// The record being built outgrew what the reply can still take.
+    over: bool,
     /// Records that did not fit.
     dropped: usize,
 }
@@ -52,11 +67,12 @@ impl Reply {
         }
         self.in_line = false;
         let need = self.p.len() + usize::from(!self.p.is_empty()) + self.line.len();
-        if self.dropped > 0 || need > CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE {
+        if self.dropped > 0 || self.over || need > CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE {
             self.dropped += 1;
             self.line.clear();
             return;
         }
+        grow(&mut self.p, 1 + self.line.len());
         if !self.p.is_empty() {
             self.p.push('\n');
         }
@@ -67,19 +83,36 @@ impl Reply {
     fn start(&mut self, ty: &str) {
         self.commit();
         self.in_line = true;
+        self.over = false;
         self.line.clear();
-        self.line.push_str(ty);
+        self.add(ty);
+    }
+
+    /// Append to the record being built, unless it already cannot fit: it is
+    /// then dropped whole and nothing more is buffered for it.
+    fn add(&mut self, s: &str) {
+        if self.over {
+            return;
+        }
+        let room = CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE;
+        let used = self.p.len() + usize::from(!self.p.is_empty());
+        if self.dropped > 0 || used > room || self.line.len() + s.len() > room - used {
+            self.over = true;
+            return;
+        }
+        grow(&mut self.line, s.len());
+        self.line.push_str(s);
     }
 
     /// Result line (always the first record).
     pub fn ok(&mut self, code: &str) {
         self.start("ok|");
-        self.line.push_str(code);
+        self.add(code);
     }
 
     pub fn err(&mut self, code: &str, msg: Option<&str>, hint: Option<&str>) {
         self.start("err|");
-        self.line.push_str(code);
+        self.add(code);
         self.kv_opt("msg", msg);
         self.kv_opt("hint", hint);
     }
@@ -106,17 +139,18 @@ impl Reply {
 
     /// reply_kvn_raw(): key=value with the reply escaping only.
     fn kv_raw(&mut self, key: &str, val: &str) {
-        self.line.push('|');
-        self.line.push_str(key);
-        self.line.push('=');
+        self.add("|");
+        self.add(key);
+        self.add("=");
+        let mut buf = [0u8; 4];
         for c in val.chars() {
             match c {
-                '%' => self.line.push_str("%25"),
-                '|' => self.line.push_str("%7C"),
-                '\n' => self.line.push_str("%0A"),
-                '\r' => self.line.push_str("%0D"),
+                '%' => self.add("%25"),
+                '|' => self.add("%7C"),
+                '\n' => self.add("%0A"),
+                '\r' => self.add("%0D"),
                 '\0' => break,
-                _ => self.line.push(c),
+                _ => self.add(c.encode_utf8(&mut buf)),
             }
         }
     }
@@ -149,6 +183,7 @@ impl Reply {
                 self.dropped
             );
             self.dropped = 0;
+            grow(&mut self.p, m.len());
             self.p.push_str(&m);
         }
         &self.p
@@ -183,5 +218,24 @@ mod tests {
         let t = r.text().to_string();
         assert!(t.len() <= CONSOLE_REPLY_MAX);
         assert!(t.ends_with(&format!("more|n={}", 30000 - (t.lines().count() - 2))));
+    }
+
+    #[test]
+    fn oversized_record_is_dropped_without_buffering() {
+        let mut r = Reply::new();
+        r.ok("x");
+        r.rec("a");
+        r.kv("v", &"y".repeat(CONSOLE_REPLY_MAX * 2));
+        assert!(r.line.len() <= CONSOLE_REPLY_MAX);
+        assert!(r.line.capacity() < CONSOLE_REPLY_MAX * 2);
+        r.rec("b");
+        r.kv("v", "1");
+        assert_eq!(r.text(), "ok|x\nmore|n=2");
+        // a record that fits the budget exactly is kept
+        let mut r = Reply::new();
+        r.rec("a");
+        let room = CONSOLE_REPLY_MAX - REPLY_MORE_RESERVE;
+        r.kv("v", &"y".repeat(room - "a|v=".len()));
+        assert_eq!(r.text().len(), room);
     }
 }

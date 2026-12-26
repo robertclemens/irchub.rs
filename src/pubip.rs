@@ -130,22 +130,46 @@ fn build(i: usize, id: u16) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// Skip a (possibly compressed) name at `off`; None when it runs off the end.
-fn skip_name(b: &[u8], mut o: usize) -> Option<usize> {
-    for _ in 0..128 {
-        let l = *b.get(o)?;
+/// Name labels, pointer jumps and decoded bytes a name may take.
+const NAME_MAX: usize = 255;
+const NAME_JUMPS: usize = 16;
+
+/// Decode the (possibly compressed) name at `o` into lowercase dotted text
+/// (no trailing dot) and return it with the offset just past the name where
+/// it started.  Bounded: at most 255 bytes, 63 per label, 16 pointer jumps,
+/// and a pointer must point backward.  None on anything else.
+fn read_name(b: &[u8], mut o: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut next = None;
+    let mut jumps = 0;
+    loop {
+        let l = usize::from(*b.get(o)?);
         if l == 0 {
-            return Some(o + 1);
+            return Some((out, next.unwrap_or(o + 1)));
         }
         if l & 0xc0 == 0xc0 {
-            return (o + 2 <= b.len()).then_some(o + 2);
+            let t = ((l & 0x3f) << 8) | usize::from(*b.get(o + 1)?);
+            if t >= o || jumps >= NAME_JUMPS {
+                return None;
+            }
+            jumps += 1;
+            next.get_or_insert(o + 2);
+            o = t;
+            continue;
         }
-        if l & 0xc0 != 0 {
+        if l > 63 || out.len() + l + 1 > NAME_MAX {
             return None;
         }
-        o += 1 + l as usize;
+        let label = b.get(o + 1..o + 1 + l)?;
+        if label.iter().any(|&c| c == 0 || c == b'.') {
+            return None; // could pass for another name as text
+        }
+        if !out.is_empty() {
+            out.push(b'.');
+        }
+        out.extend(label.iter().map(u8::to_ascii_lowercase));
+        o += 1 + l;
     }
-    None
 }
 
 fn be16(b: &[u8], o: usize) -> usize {
@@ -159,20 +183,28 @@ pub fn parse(i: usize, id: u16, b: &[u8]) -> Option<String> {
     if !(12..=4096).contains(&n) || be16(b, 0) != usize::from(id) {
         return None;
     }
-    if b[2] & 0x80 == 0 || b[2] & 0x78 != 0 || b[3] & 0x0f != 0 {
-        return None; // QR, opcode, rcode
+    if b[2] & 0x80 == 0 || b[2] & 0x78 != 0 || b[3] & 0x0f != 0 || b[2] & 0x02 != 0 {
+        return None; // QR, opcode, rcode, TC
     }
     let (qd, an) = (be16(b, 4), be16(b, 6));
     if qd != 1 || an == 0 || an > PUBIP_MAX_ANSWERS {
         return None;
     }
-    let mut o = skip_name(b, 12)?;
-    if o + 4 > n {
+    // The question must be the one we asked.
+    let (qname, mut o) = read_name(b, 12)?;
+    if o + 4 > n
+        || !qname.eq_ignore_ascii_case(s.qname.as_bytes())
+        || be16(b, o) != usize::from(s.qtype)
+        || be16(b, o + 2) != usize::from(s.qclass)
+    {
         return None;
     }
     o += 4;
+    // The name an answer must be owned by: ours, then each CNAME target.
+    let mut owner_want = qname;
     for _ in 0..an {
-        o = skip_name(b, o)?;
+        let (owner, next) = read_name(b, o)?;
+        o = next;
         if o + 10 > n {
             return None;
         }
@@ -183,13 +215,22 @@ pub fn parse(i: usize, id: u16, b: &[u8]) -> Option<String> {
         }
         let rd = &b[o..o + rdlen];
         let mut ip = None;
-        if ty == usize::from(s.qtype) && cls == usize::from(s.qclass) {
-            if ty == 1 && rdlen == 4 {
-                ip = Some(Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3]).to_string());
-            } else if ty == 16 && rdlen >= 1 {
-                let sl = usize::from(rd[0]); // the first character-string
-                if (7..=15).contains(&sl) && sl < rdlen {
-                    ip = std::str::from_utf8(&rd[1..=sl]).ok().map(str::to_string);
+        if owner == owner_want {
+            if ty == 5 && cls == usize::from(s.qclass) {
+                // CNAME: the answers that follow belong to its target
+                let (target, end) = read_name(b, o)?;
+                if end > o + rdlen {
+                    return None;
+                }
+                owner_want = target;
+            } else if ty == usize::from(s.qtype) && cls == usize::from(s.qclass) {
+                if ty == 1 && rdlen == 4 {
+                    ip = Some(Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3]).to_string());
+                } else if ty == 16 && rdlen >= 1 {
+                    let sl = usize::from(rd[0]); // the first character-string
+                    if (7..=15).contains(&sl) && sl < rdlen {
+                        ip = std::str::from_utf8(&rd[1..=sl]).ok().map(str::to_string);
+                    }
                 }
             }
         }
@@ -431,6 +472,74 @@ mod tests {
     }
 
     #[test]
+    fn hostile_answers_are_refused() {
+        let ip = [149, 76, 112, 174];
+        let good = reply(0, 0x1234, &[&rr(1, 1, &ip)]);
+        assert!(parse(0, 0x1234, &good).is_some());
+        // TC set
+        let mut tc = good.clone();
+        tc[2] |= 0x02;
+        assert!(parse(0, 0x1234, &tc).is_none());
+        // a question we did not ask: other name, other type, other class
+        let mut r = good.clone();
+        r[13] ^= 0x01; // 'm' of the echoed name
+        assert!(parse(0, 0x1234, &r).is_none());
+        let qend = 12 + 1 + "myip.opendns.com".len() + 1;
+        let mut r = good.clone();
+        r[qend + 1] = 16;
+        assert!(parse(0, 0x1234, &r).is_none());
+        let mut r = good.clone();
+        r[qend + 3] = 3;
+        assert!(parse(0, 0x1234, &r).is_none());
+        // an answer owned by an unrelated name
+        let mut other = vec![4];
+        other.extend_from_slice(b"evil");
+        other.push(0);
+        other.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        other.extend_from_slice(&ip);
+        assert!(parse(0, 0x1234, &reply(0, 0x1234, &[&other])).is_none());
+        // a dot or a NUL inside a label of the echoed name
+        for c in [b'.', 0] {
+            let mut r = good.clone();
+            r[12] = 12; // "myip" and "opendns" as one label
+            r[17] = c;
+            assert!(parse(0, 0x1234, &r).is_none());
+        }
+        // a pointer loop and a forward pointer
+        let mut lp = reply(
+            0,
+            0x1234,
+            &[&[0xc0, 0x00, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]],
+        );
+        let at = lp.len() - 16;
+        lp[at + 1] = at as u8;
+        assert!(parse(0, 0x1234, &lp).is_none());
+        let mut fw = reply(0, 0x1234, &[&rr(1, 1, &ip)]);
+        let at = fw.len() - rr(1, 1, &ip).len();
+        fw[at + 1] = (fw.len() - 1) as u8;
+        assert!(parse(0, 0x1234, &fw).is_none());
+    }
+
+    #[test]
+    fn cname_chain_still_works() {
+        let ip = [149, 76, 112, 174];
+        let mut target = vec![4];
+        target.extend_from_slice(b"real");
+        target.push(0);
+        let cn = rr(5, 1, &target);
+        // the A record is owned by the CNAME's target: point at it inside the CNAME rdata
+        let mut a = vec![0xc0, 0]; // fixed below
+        a.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        a.extend_from_slice(&ip);
+        let mut r = reply(0, 0x1234, &[&cn]);
+        let target_at = r.len() - target.len();
+        a[1] = target_at as u8;
+        r.extend_from_slice(&a);
+        r[7] = 2;
+        assert_eq!(parse(0, 0x1234, &r).as_deref(), Some("149.76.112.174"));
+    }
+
+    #[test]
     fn global_ranges() {
         for ip in ["8.8.8.8", "149.76.112.174", "192.0.3.1", "203.0.114.1"] {
             assert!(is_global(ip), "{ip}");
@@ -552,7 +661,8 @@ mod tests {
             assert_eq!(&q[..2], &[0xbe, 0xef]);
             assert_eq!(q[2] & 0x01, 0, "RD clear");
             assert_eq!(&q[4..6], &[0, 1]);
-            let end = skip_name(&q, 12).unwrap();
+            let (name, end) = read_name(&q, 12).unwrap();
+            assert_eq!(name, src.qname.as_bytes());
             assert_eq!(end + 4, q.len());
             assert_eq!(be16(&q, end), usize::from(src.qtype));
             assert_eq!(be16(&q, end + 2), usize::from(src.qclass));

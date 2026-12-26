@@ -8,7 +8,7 @@
 //! so the bulk ceilings in consts.rs stay hard bounds.
 
 use crate::consts::*;
-use crate::cstr::atoll;
+use crate::cstr::strtoll_erange;
 use crate::state::{HubState, UchanRecord, UflagRecord, lww_accepts};
 
 pub(crate) fn uuid_shape(u: &str) -> bool {
@@ -176,6 +176,14 @@ pub fn uflag_put(state: &mut HubState, uuid: &str, flags: &str, ts: i64) -> bool
     true
 }
 
+/// A live (active) user record of this hub.
+fn live_user_here(state: &HubState, uuid: &str) -> bool {
+    state
+        .user_records
+        .iter()
+        .any(|u| u.is_active && u.uuid == uuid)
+}
+
 /// Store a `uc|` if it wins LWW.  true = stored (a change).
 pub fn uchan_put(state: &mut HubState, uuid: &str, chan: &str, active: bool, ts: i64) -> bool {
     if !uuid_shape(uuid) || !uchan_name_ok(chan) || ts <= 0 || crate::state::ts_ahead(ts) {
@@ -183,15 +191,32 @@ pub fn uchan_put(state: &mut HubState, uuid: &str, chan: &str, active: bool, ts:
     }
     let i = match uchan_find(state, uuid, chan) {
         Some(i) => {
-            let r = &state.uchan_records[i];
+            let r = &mut state.uchan_records[i];
             if !lww_accepts(ts, active, r.timestamp, r.is_active) {
-                return false;
+                // The name matches without case, so two hubs can hold the same
+                // binding as #Ops and #ops and repair it for ever.  Same stamp
+                // and state: both keep the byte-wise smaller spelling; a newer
+                // record brings its own (below).  A 2.5.6 hub never changes a
+                // spelling, so against it this only ever moves towards the
+                // smaller one and ends: no worse than before.
+                if ts != r.timestamp || active != r.is_active || chan >= r.chan.as_str() {
+                    return false;
+                }
+                r.chan = chan.to_string();
+                state.config_dirty = true;
+                return true;
             }
+            r.chan = chan.to_string();
             i
         }
         None => {
-            // a tombstone older than the last purge is not re-created
-            if !active && crate::storage::purge_floor_blocks(state, ts) {
+            // A tombstone older than the last purge is not re-created -- except
+            // a "*" del of a live oper, the one `purge` keeps: without it
+            // `migrate` would make that oper global (2026-12-22).
+            if !active
+                && crate::storage::purge_floor_blocks(state, ts)
+                && !(chan == "*" && live_user_here(state, uuid))
+            {
                 return false;
             }
             if state.uchan_records.len() >= MAX_HUB_CHAN_BINDS {
@@ -266,6 +291,15 @@ pub fn format_uchan(r: &UchanRecord) -> String {
     )
 }
 
+/// A stamp field: decimal digits only, in range (never "123junk" read as 123).
+fn ts_field(s: &str) -> Option<i64> {
+    if !s.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let (v, used, range) = strtoll_erange(s);
+    (used == s.len() && !range).then_some(v)
+}
+
 /// One record body (after "uf|" / "uc|").  kind 'f' or 'c'.  Some(changed),
 /// None on a malformed line.  need_user: drop a record whose user this hub
 /// does not hold (peer sync, bot push: the a|/o| lines come first in every
@@ -283,12 +317,14 @@ pub fn ingest(state: &mut HubState, kind: char, body: &str, need_user: bool) -> 
         if f.len() != 3 {
             return None;
         }
-        Some(uflag_put(state, f[0], f[1], atoll(f[2])))
+        let ts = ts_field(f[2])?;
+        Some(uflag_put(state, f[0], f[1], ts))
     } else {
         if f.len() != 4 || (f[2] != "add" && f[2] != "del") {
             return None;
         }
-        Some(uchan_put(state, f[0], f[1], f[2] == "add", atoll(f[3])))
+        let ts = ts_field(f[3])?;
+        Some(uchan_put(state, f[0], f[1], f[2] == "add", ts))
     }
 }
 
@@ -453,7 +489,7 @@ pub fn append(state: &HubState, out: &mut String, keep: Option<&dyn Fn(&str) -> 
 
 /// A user's live bindings as the console shows them: "*" when global, else
 /// the channels comma-joined in table order ("" for none), cut like C's
-/// 512-byte buffer (whole entries only).
+/// 512-byte buffer (whole entries only, then ",...").
 pub fn user_chans(state: &HubState, uuid: &str) -> String {
     if user_chan_count(state, uuid).1 {
         return "*".to_string();
@@ -466,6 +502,14 @@ pub fn user_chans(state: &HubState, uuid: &str) -> String {
     {
         let add = if out.is_empty() { 0 } else { 1 } + r.chan.len();
         if out.len() + add >= 512 {
+            // the rest does not fit: end on ",..." so the list does not look complete
+            while !out.is_empty() && out.len() + 5 > 512 {
+                match out.rfind(',') {
+                    Some(i) => out.truncate(i),
+                    None => out.clear(),
+                }
+            }
+            out.push_str(if out.is_empty() { "..." } else { ",..." });
             break;
         }
         if !out.is_empty() {
@@ -739,4 +783,140 @@ fn floor_defers_before_reviving_deleted_admin() {
             && s.mask_records[0].is_active
             && user_flags(&s, id) == "a"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPER: &str = "d0000000-0000-4000-8000-000000000002";
+
+    fn add_oper(s: &mut HubState, uuid: &str, active: bool) {
+        s.user_records.push(crate::state::UserRecord {
+            uuid: uuid.into(),
+            name: "op".into(),
+            typ: 'o',
+            is_active: active,
+            timestamp: crate::cstr::now() - 5000,
+            ..Default::default()
+        });
+    }
+
+    /// 2026-12-22: during the purge hold a live oper's first sync carries only
+    /// a "*" deletion older than the cutoff.  It is kept (as `purge` keeps
+    /// it), so `migrate` does not grant the oper every channel.
+    #[test]
+    fn wildcard_deletion_below_the_floor_is_kept_for_a_live_oper() {
+        let now = crate::cstr::now();
+        let old = now - 100_000;
+        let mut s = HubState::new();
+        add_oper(&mut s, OPER, true);
+        s.purge_floor = now - 50_000;
+        s.purge_floor_until = now + 600;
+        assert_eq!(
+            ingest(&mut s, 'c', &format!("{OPER}|*|del|{old}"), true),
+            Some(true)
+        );
+        assert_eq!(migrate(&mut s), 0);
+        assert!(!user_chan_ok(&s, OPER, Some("#any")));
+        // every other old tombstone is still refused
+        assert_eq!(
+            ingest(&mut s, 'c', &format!("{OPER}|#chan|del|{old}"), true),
+            Some(false)
+        );
+        let gone = "e0000000-0000-4000-8000-000000000003";
+        add_oper(&mut s, gone, false);
+        assert_eq!(
+            ingest(&mut s, 'c', &format!("{gone}|*|del|{old}"), true),
+            Some(false)
+        );
+        // and purge keeps what ingest kept: the hubs agree, nothing to repair
+        purge(&mut s, now - 50_000);
+        assert!(uchan_find(&s, OPER, "*").is_some());
+    }
+
+    /// 2026-12-22 medium A4: #Ops on one hub and #ops on another end on one
+    /// spelling, whatever the arrival order.
+    #[test]
+    fn channel_spellings_converge_between_hubs() {
+        let t = crate::cstr::now() - 500;
+        let cases: [(&str, i64, bool, &str, i64, bool, &str); 6] = [
+            ("#Ops", t, true, "#ops", t, true, "#Ops"), // tie, same state: the smaller bytes
+            ("#ops", t, true, "#Ops", t, true, "#Ops"),
+            ("#Ops", t, true, "#ops", t + 9, true, "#ops"), // newer wins, spelling too
+            ("#Ops", t + 9, true, "#ops", t, true, "#Ops"),
+            ("#Ops", t, true, "#ops", t, false, "#ops"), // tie: the delete's
+            ("#ops", t, true, "#Ops", t, false, "#Ops"),
+        ];
+        for (sa, ta, aa, sb, tb, ab, want) in cases {
+            let mut a = HubState::new();
+            let mut b = HubState::new();
+            assert!(uchan_put(&mut a, OPER, sa, aa, ta));
+            assert!(uchan_put(&mut b, OPER, sb, ab, tb));
+            for _ in 0..3 {
+                let ra = a.uchan_records[uchan_find(&a, OPER, "#ops").unwrap()].clone();
+                let rb = b.uchan_records[uchan_find(&b, OPER, "#ops").unwrap()].clone();
+                let line = |r: &UchanRecord| {
+                    format!(
+                        "{OPER}|{}|{}|{}",
+                        r.chan,
+                        if r.is_active { "add" } else { "del" },
+                        r.timestamp
+                    )
+                };
+                ingest(&mut b, 'c', &line(&ra), false);
+                ingest(&mut a, 'c', &line(&rb), false);
+            }
+            let ra = &a.uchan_records[uchan_find(&a, OPER, "#ops").unwrap()];
+            let rb = &b.uchan_records[uchan_find(&b, OPER, "#ops").unwrap()];
+            assert_eq!(ra.chan, want, "{sa}@{ta} + {sb}@{tb}");
+            assert_eq!(rb.chan, want, "{sa}@{ta} + {sb}@{tb}");
+            assert_eq!((ra.timestamp, ra.is_active), (rb.timestamp, rb.is_active));
+        }
+        // an older record leaves our spelling alone
+        let mut s = HubState::new();
+        assert!(uchan_put(&mut s, OPER, "#ops", true, t));
+        assert!(!uchan_put(&mut s, OPER, "#Ops", true, t - 5));
+        assert_eq!(s.uchan_records[0].chan, "#ops");
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CH-039: a stamp with trailing junk, a sign or an overflow is refused.
+    #[test]
+    fn stamp_must_be_plain_digits() {
+        let mut s = HubState::new();
+        let u = "d0000000-0000-4000-8000-000000000002";
+        for bad in ["123junk", "-5", "99999999999999999999", "", " 7"] {
+            assert!(
+                ingest(&mut s, 'f', &format!("{u}|a|{bad}"), false).is_none(),
+                "{bad}"
+            );
+            assert!(
+                ingest(&mut s, 'c', &format!("{u}|#c|add|{bad}"), false).is_none(),
+                "{bad}"
+            );
+        }
+        assert!(ingest(&mut s, 'f', &format!("{u}|a|1000"), false).is_some());
+    }
+
+    /// CH-041: a list that does not fit ends on ",...".
+    #[test]
+    fn user_chans_marks_the_cut() {
+        let mut s = HubState::new();
+        let u = "d0000000-0000-4000-8000-000000000002";
+        for i in 0..80 {
+            s.uchan_records.push(crate::state::UchanRecord {
+                uuid: u.into(),
+                chan: format!("#channel-number-{i:03}"),
+                is_active: true,
+                timestamp: 5,
+            });
+        }
+        let out = user_chans(&s, u);
+        assert!(out.len() < 512 && out.ends_with(",..."), "{out}");
+    }
 }

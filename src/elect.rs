@@ -1491,7 +1491,7 @@ fn start_x(
         e.kind = trunc_string(kind, 8);
         e.channel = trunc_string(channel, MAX_CHAN);
         e.requester = trunc_string(requester, 64);
-        e.nick = trunc_string(nick, MAX_NICK);
+        e.nick = trunc_string(nick, ESC_NICK_MAX);
         e.hostmask = trunc_string(hostmask, MAX_MASK_LEN);
         if gather {
             e.phase = ChanElectPhase::Gather;
@@ -1558,7 +1558,7 @@ pub fn batch_join(
     let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
     let t = ChanElectTarget {
         uuid: me.clone(),
-        nick: trunc_string(nick, MAX_NICK),
+        nick: trunc_string(nick, ESC_NICK_MAX),
         hostmask: trunc_string(hostmask, MAX_MASK_LEN),
         rid: trunc_string(rid, USER_CHAN_RID_MAX + 1),
         reply_fd: fd,
@@ -1731,7 +1731,15 @@ pub fn process_elect_fwd(state: &mut HubState, ci: usize, payload: &str) {
         crate::hlog_warning!("[CHANREQ] Malformed CHAN_ELECT_FWD from peer fd={fd}\n");
         return;
     }
-    let nick = f(5, MAX_NICK).unwrap_or_default();
+    // a nick that is there but too long is refused, never read as "none" or cut
+    let nick = f(5, ESC_NICK_MAX);
+    if (nick.is_none() && crate::admin::mf_field_count(payload) > 5)
+        || !nick_fits(nick.as_deref().unwrap_or_default())
+    {
+        crate::hlog_warning!("[CHANREQ] Malformed CHAN_ELECT_FWD from peer fd={fd}\n");
+        return;
+    }
+    let nick = nick.unwrap_or_default();
     let hostmask = f(6, MAX_MASK_LEN).unwrap_or_default();
     let ts = crate::cstr::atoll(&f(7, 24).unwrap_or_default());
     // atoll saturates: age only for a positive stamp
@@ -1745,13 +1753,7 @@ pub fn process_elect_fwd(state: &mut HubState, ci: usize, payload: &str) {
     let own = own_requester(state, &requester);
     let mode = kind == "mode";
     let Some(ei) = alloc(state, own, &kind, &channel) else {
-        if kind == "key" {
-            return;
-        }
-        // logged; the origin hears no answer from us, but the hubs behind us
-        // still get the question
-        send_fwd(state, fd, mode, payload);
-        return;
+        return; // logged; with no route kept, the answers of hubs behind us could not return
     };
     // A key travels home as CHAN_REPLY through the pending table, hop by hop.
     if kind == "key" && !add_pending_chan_request(state, &id, &requester, &kind, &channel, fd) {
@@ -1867,7 +1869,7 @@ pub fn process_elect_do(state: &mut HubState, ci: usize, payload: &str) {
             }
             let nick = state
                 .bot_entry(tok, "n")
-                .map(|v| trunc_string(v, MAX_NICK))
+                .map(|v| trunc_string(v, ESC_NICK_MAX))
                 .unwrap_or_default();
             if nick.is_empty() {
                 continue; // not a bot we know
@@ -1900,7 +1902,7 @@ pub fn process_elect_do(state: &mut HubState, ci: usize, payload: &str) {
 }
 
 /// ELECT_DONE: eid|hub_uuid|hub_name|bot_uuid|bot_nick|status|detail.
-pub fn process_elect_done(state: &mut HubState, _ci: usize, payload: &str) {
+pub fn process_elect_done(state: &mut HubState, ci: usize, payload: &str) {
     let f = |i, cap| wire_field(payload, i, cap).unwrap_or_default();
     let (full, hub, name, bot_uuid, nick, status) = (
         f(0, 64),
@@ -1920,11 +1922,23 @@ pub fn process_elect_done(state: &mut HubState, _ci: usize, payload: &str) {
         return;
     };
     let e = &state.chan_elections[ei];
+    let (fd, serial) = (state.clients[ci].fd, state.clients[ci].conn_serial);
     if !e.origin {
+        if fd == e.from_fd && serial == e.from_serial {
+            return; // wrong way
+        }
         up(state, ei, CMD_CHAN_ELECT_DONE, payload);
         return;
     }
     if e.phase != ChanElectPhase::MeshDo || e.doing != hub {
+        return;
+    }
+    // only the link that leads to the hub being asked
+    if !e
+        .hubs
+        .iter()
+        .any(|h| h.uuid == hub && h.fd == fd && h.serial == serial)
+    {
         return;
     }
     if sub.is_some() && e.tg.is_none() {
@@ -2038,7 +2052,8 @@ pub fn tick(state: &mut HubState, t: i64) {
         }
         match e.phase {
             ChanElectPhase::Probe => {
-                if count(e, b'a') > 0 && t - e.phase_at < CHAN_ELECT_PROBE_WAIT {
+                let silent = count(e, b'a');
+                if silent > 0 && t - e.phase_at < CHAN_ELECT_PROBE_WAIT {
                     continue;
                 }
                 // still silent: a no, with the reason the answer gives
@@ -2059,7 +2074,7 @@ pub fn tick(state: &mut HubState, t: i64) {
                         hub_display_name(state),
                         e.bots.len(),
                         count(e, b'y'),
-                        count(e, b'a'),
+                        silent,
                         mesh_total(state)
                     );
                     up(state, ei, CMD_CHAN_ELECT_ACK, &ack);
@@ -2149,6 +2164,11 @@ pub fn tick(state: &mut HubState, t: i64) {
     }
 }
 
+/// An escaped nick that fits: at most NICK_ESC_MAX_CHARS characters once unescaped.
+fn nick_fits(esc: &str) -> bool {
+    crate::field_codec::unescape(esc).len() <= NICK_ESC_MAX_CHARS
+}
+
 /// A field of a person's request: 1..max-1 bytes, no blank, '|' or control.
 fn uchan_field_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() < max && s.bytes().all(|c| c > 0x20 && c != 0x7f && c != b'|')
@@ -2184,7 +2204,7 @@ pub fn process_user_chan_request(state: &mut HubState, ci: usize, payload: &str)
         f(1, 8),
         f(2, MAX_CHAN),
         f(3, 40),
-        f(4, MAX_NICK),
+        f(4, ESC_NICK_MAX),
         f(5, MAX_MASK_LEN),
     );
     let (Some(mut rid), Some(kind), Some(chan), Some(uuid), Some(nick), Some(mask)) = fields else {
@@ -2214,7 +2234,8 @@ pub fn process_user_chan_request(state: &mut HubState, ci: usize, payload: &str)
     }
     // the mask is the person's live identity, never a pattern: the bot that
     // acts checks the nick against it, and an unban matches bans to it
-    if !uchan_field_ok(&nick, MAX_NICK)
+    if !uchan_field_ok(&nick, ESC_NICK_MAX)
+        || !nick_fits(&nick)
         || !uchan_field_ok(&mask, MAX_MASK_LEN)
         || !mask.contains('!')
         || !mask.contains('@')
@@ -2259,4 +2280,50 @@ pub fn process_user_chan_request(state: &mut HubState, ci: usize, payload: &str)
     e.reply_fd = fd;
     e.reply_serial = serial;
     e.reply_rid = rid;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// CH-096: an escaped nick of 39 characters fits, one of 40 does not.
+    #[test]
+    fn nick_width() {
+        assert!(nick_fits(&"%7C".repeat(39)));
+        assert!(!nick_fits(&"%7C".repeat(40)));
+        assert!(uchan_field_ok(&"%7C".repeat(39), ESC_NICK_MAX));
+        assert!(!uchan_field_ok(&"%7C".repeat(40), ESC_NICK_MAX));
+        assert!(nick_fits("a%7Cb"));
+    }
+
+    #[test]
+    fn election_ack_counts_silent_bots() {
+        let mut state = HubState::new();
+        state.hub_uuid = "hub".into();
+        let mut peer = crate::state::HubClient::new_detached(1, "local", 16);
+        peer.typ = ClientType::Hub;
+        peer.authenticated = true;
+        peer.conn_serial = 1;
+        state.clients.push(peer);
+        let e = &mut state.chan_elections[0];
+        e.active = true;
+        e.id = "e".into();
+        e.from_fd = 1;
+        e.from_serial = 1;
+        e.phase = ChanElectPhase::Probe;
+        e.created = 100;
+        e.phase_at = 100;
+        for st in *b"ayn" {
+            e.bots.push(crate::state::ChanElectBot {
+                st,
+                ..Default::default()
+            });
+        }
+        tick(&mut state, 100 + CHAN_ELECT_PROBE_WAIT);
+        let msg = &state.clients[0].out_lanes[crate::state::Lane::Urgent.index()].msgs[0];
+        assert_eq!(msg.cmd, CMD_CHAN_ELECT_ACK);
+        let ack = std::str::from_utf8(&msg.payload).unwrap();
+        let fields: Vec<_> = ack.split('|').collect();
+        assert_eq!(&fields[3..6], &["3", "1", "1"]);
+        assert_eq!(state.chan_elections[0].bots[0].st, b'n');
+    }
 }

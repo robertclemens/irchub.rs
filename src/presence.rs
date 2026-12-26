@@ -110,9 +110,15 @@ pub fn peer_is_linked(state: &HubState, p: &PeerConfig) -> bool {
             .any(|c| c.typ == ClientType::Hub && c.authenticated && c.fd == p.fd)
 }
 
-/// Upsert one reported bot.  Keyed on (reporting hub, bot) so the same bot
-/// briefly reported by two hubs mid-migration shows up once per hub rather
-/// than flapping — the stale one expires on its own.
+/// A link counter outranks the hub clock when both links carry one.
+fn roster_link_older(since: i64, order: u64, other_since: i64, other_order: u64) -> bool {
+    if order > 0 && other_order > 0 {
+        order < other_order
+    } else {
+        since > 0 && other_since > 0 && since < other_since
+    }
+}
+
 /// A bot has one hub link at a time: entries for it under any other hub than
 /// `keep_hub` that are older than this sighting describe where it was.  `since`
 /// 0 (with link_ord 0) drops them all — an authoritative local link.  Phase 4:
@@ -128,15 +134,10 @@ pub fn roster_evict_moved(
     let mut i = 0;
     while i < state.roster.len() {
         let e = &state.roster[i];
-        let older = if e.bot_uuid != bot_uuid || e.hub_uuid == keep_hub {
-            false
-        } else if since == 0 && link_ord == 0 {
-            true
-        } else if link_ord > 0 && e.link_ord > 0 {
-            e.link_ord < link_ord
-        } else {
-            e.link_since > 0 && since > 0 && e.link_since < since
-        };
+        let older = e.bot_uuid == bot_uuid
+            && e.hub_uuid != keep_hub
+            && ((since == 0 && link_ord == 0)
+                || roster_link_older(e.link_since, e.link_ord, since, link_ord));
         if older {
             crate::hlog_debug!(
                 "[PRESENCE] {} moved off {}\n",
@@ -172,6 +173,19 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
         return;
     }
     if incoming.link_since > 0 || incoming.link_ord > 0 {
+        // A late report from a previous hub must not reinsert the old link.
+        if state.roster.iter().any(|e| {
+            e.bot_uuid == incoming.bot_uuid
+                && e.hub_uuid != incoming.hub_uuid
+                && roster_link_older(
+                    incoming.link_since,
+                    incoming.link_ord,
+                    e.link_since,
+                    e.link_ord,
+                )
+        }) {
+            return;
+        }
         let (b, h) = (incoming.bot_uuid.clone(), incoming.hub_uuid.clone());
         roster_evict_moved(state, &b, &h, incoming.link_since, incoming.link_ord);
     }
@@ -186,6 +200,7 @@ fn roster_upsert(state: &mut HubState, incoming: BotRoster) {
         let changed = e.nick != incoming.nick
             || e.version != incoming.version
             || e.variant != incoming.variant
+            || e.cron != incoming.cron
             || e.server != incoming.server
             || e.connected_at != incoming.connected_at;
         // what the server orders read of a row (ord_src, bot_link)
@@ -503,6 +518,14 @@ fn p2_body_ll(s: &str) -> i64 {
         .map_or(-1, |v| v as i64)
 }
 
+/// A decimal in the full u64 range, or None.
+fn p2_body_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// The h fields of a hub: what a legacy h| v| c| header set.
 struct P2Hdr {
     name: String,
@@ -675,7 +698,6 @@ pub fn p2_detail(
         }
         let started = p2_body_ll(f[3]);
         let since = p2_body_ll(f[5]);
-        let ord = p2_body_ll(f[8]);
         let mut e = BotRoster {
             hub_uuid: rec.origin.clone(),
             hub_name: match mh.map(|i| &state.mesh_hubs[i].name) {
@@ -708,7 +730,7 @@ pub fn p2_detail(
                 String::new()
             },
             cron: roster_clean(f[7], CRON_STATUS_MAX + 1),
-            link_ord: if ord > 0 { ord as u64 } else { 0 },
+            link_ord: p2_body_u64(f[8]).unwrap_or(0),
             // 10th field (2.5.5): the bot's IRC vhost, a literal or nothing
             src: match f.get(9) {
                 Some(v) if !v.is_empty() => {
@@ -744,7 +766,7 @@ pub fn p2_detail(
             && ji.body.len() < CHAN_STATE_MAX
             && crate::pool::chan_state_ok(&ji.body)
         {
-            e.chan_state = ji.body.clone();
+            e.chan_state = crate::pool::chan_state_clean(&ji.body);
         }
         roster_upsert(state, e);
     }
@@ -781,7 +803,7 @@ pub fn process_bot_presence(state: &mut HubState, ci: usize, payload: &str) {
                     cron = roster_clean(more.next().unwrap_or(""), CRON_STATUS_MAX + 1);
                     // The link-order counter rides last; a bad/missing value is 0.
                     if !cut {
-                        link_ord = more.next().unwrap_or("").parse::<u64>().unwrap_or(0);
+                        link_ord = p2_body_u64(more.next().unwrap_or("")).unwrap_or(0);
                     }
                 }
                 &rest[..p2]
@@ -1014,14 +1036,9 @@ pub fn build_tree(state: &HubState) -> String {
         ));
     }
 
-    // Every other hub, breadth-first from here: our configured peers at
-    // depth 1 (linked or not — "configured, down" is worth showing), then
-    // whatever each linked hub reports it is linked to, one level further
-    // out.  A hub is placed once, at the first (so the shortest) path found;
-    // a hub only reported through a DOWN link is hung, unlinked, under the
-    // first hub that reports it once the live mesh has been walked.  Emitted
-    // depth-first below, since pre-order plus depth is what the renderer
-    // reads.
+    // Walk the live mesh from linked direct peers before placing down peers.
+    // A live alternate route takes priority over a down direct link.
+    // Emitted depth-first below, as the renderer expects.
     struct TreeHub {
         uuid: String,
         name: String,
@@ -1030,32 +1047,37 @@ pub fn build_tree(state: &HubState) -> String {
         parent: Option<usize>,
     }
     let cap = MAX_MESH_HUBS + MAX_PEERS + 1;
-    let mut th: Vec<TreeHub> = state
-        .peers
-        .iter()
-        .take(cap)
-        .map(|peer| TreeHub {
-            uuid: if peer.uuid.is_empty() {
-                "-".to_string()
-            } else {
-                peer.uuid.clone()
-            },
-            name: roster_clean(
-                if peer.friendly_name.is_empty() {
-                    &peer.ip
-                } else {
-                    &peer.friendly_name
-                },
-                64,
-            ),
-            online: peer_is_linked(state, peer),
-            depth: 1,
-            parent: None,
-        })
-        .collect();
+    let mut th: Vec<TreeHub> = Vec::new();
     let placed = |th: &[TreeHub], u: &str| u == state.hub_uuid || th.iter().any(|t| t.uuid == u);
-    for pass in 0..2 {
-        // pass 0 walks live links only; pass 1 hangs what is left, unlinked.
+    for live in [true, false] {
+        for peer in &state.peers {
+            if th.len() >= cap {
+                break;
+            }
+            if peer_is_linked(state, peer) != live
+                || (!live && !peer.uuid.is_empty() && placed(&th, &peer.uuid))
+            {
+                continue;
+            }
+            th.push(TreeHub {
+                uuid: if peer.uuid.is_empty() {
+                    "-".to_string()
+                } else {
+                    peer.uuid.clone()
+                },
+                name: roster_clean(
+                    if peer.friendly_name.is_empty() {
+                        &peer.ip
+                    } else {
+                        &peer.friendly_name
+                    },
+                    64,
+                ),
+                online: live,
+                depth: 1,
+                parent: None,
+            });
+        }
         let mut i = 0;
         while i < th.len() && th.len() < cap {
             if th[i].online
@@ -1066,7 +1088,7 @@ pub fn build_tree(state: &HubState) -> String {
                     if th.len() >= cap {
                         break;
                     }
-                    if l.online != (pass == 0) || placed(&th, &l.uuid) {
+                    if l.online != live || placed(&th, &l.uuid) {
                         continue;
                     }
                     let name = match mesh_hub_find(state, &l.uuid) {
@@ -1554,6 +1576,43 @@ pub fn note_seen(state: &mut HubState, uuid: &str, ts: i64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn link_counter_reads_the_full_u64_range() {
+        for v in [0, 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(p2_body_u64(&v.to_string()), Some(v));
+        }
+        for bad in [
+            "",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "18446744073709551616",
+            "0x10",
+            "1e3",
+        ] {
+            assert_eq!(p2_body_u64(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cron_only_change_marks_tree_dirty() {
+        let mut state = HubState::new();
+        let mut row = BotRoster {
+            hub_uuid: "remote".into(),
+            bot_uuid: "bot".into(),
+            cron: "off".into(),
+            ..Default::default()
+        };
+        roster_upsert(&mut state, row.clone());
+        state.tree_dirty = false;
+        roster_upsert(&mut state, row.clone());
+        assert!(!state.tree_dirty);
+        row.cron = "on".into();
+        roster_upsert(&mut state, row);
+        assert!(state.tree_dirty);
+    }
+
+    #[test]
     fn follower_ok_needs_the_right_build() {
         let mut s = HubState::new();
         assert_eq!(follower_presence_ok(&s, "b", "2.4.5", "rs"), None);
@@ -1667,6 +1726,27 @@ mod tests {
         assert!(rows[2].starts_with("H|2|Far|far|1|"), "{tree}");
         assert!(rows[3].starts_with("B|3|farbot|b1|"), "{tree}");
         assert!(rows[4].starts_with("H|3|Gone|gone|0|"), "{tree}");
+
+        // A down direct link to Far must leave the live route through Mid
+        // available. That alternate route also reaches Far's neighbor.
+        s.peers.insert(
+            0,
+            crate::state::PeerConfig {
+                uuid: "far".into(),
+                friendly_name: "Far".into(),
+                fd: -1,
+                ..Default::default()
+            },
+        );
+        s.mesh_hubs[1].links[0].online = true;
+        for _ in 0..2 {
+            let tree = build_tree(&s);
+            let rows: Vec<_> = tree.lines().collect();
+            assert!(rows[2].starts_with("H|2|Far|far|1|"), "{tree}");
+            assert!(rows[3].starts_with("B|3|farbot|b1|"), "{tree}");
+            assert!(rows[4].starts_with("H|3|Gone|gone|1|"), "{tree}");
+            s.peers.reverse();
+        }
     }
 
     #[test]
@@ -1696,9 +1776,10 @@ mod tests {
         roster_upsert(&mut s, row("new", "b", 200));
         assert_eq!(s.roster.len(), 1);
         assert_eq!(s.roster[0].hub_uuid, "new");
-        // A late report from where it was does not evict the newer one.
+        // A late report from where it was does not reinsert the old link.
         roster_upsert(&mut s, row("old", "b", 100));
-        assert!(s.roster.iter().any(|e| e.hub_uuid == "new"));
+        assert_eq!(s.roster.len(), 1);
+        assert_eq!(s.roster[0].hub_uuid, "new");
         // Unknown link times keep today's behaviour.
         roster_upsert(&mut s, row("third", "b", 0));
         assert!(s.roster.iter().any(|e| e.hub_uuid == "third"));
@@ -1707,6 +1788,39 @@ mod tests {
             s.roster.is_empty(),
             "linked here now: every other entry goes"
         );
+    }
+
+    #[test]
+    fn late_report_with_higher_clock_loses_to_link_counter_in_either_tree_order() {
+        let mut s = HubState::new();
+        let mut old = row("old", "b", 300);
+        old.link_ord = 1;
+        let mut new = row("new", "b", 200);
+        new.link_ord = 2;
+        s.hub_uuid = "me".into();
+        for (uuid, fd) in [("old", 7), ("new", 8)] {
+            s.peers.push(crate::state::PeerConfig {
+                uuid: uuid.into(),
+                friendly_name: uuid.into(),
+                fd,
+                ..Default::default()
+            });
+            let mut c = crate::state::HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
+            c.typ = ClientType::Hub;
+            c.authenticated = true;
+            s.clients.push(c);
+        }
+        roster_upsert(&mut s, old.clone());
+        roster_upsert(&mut s, new);
+        roster_upsert(&mut s, old);
+        assert_eq!(s.roster.len(), 1);
+        for _ in 0..2 {
+            let tree = build_tree(&s);
+            let lines: Vec<_> = tree.lines().collect();
+            let bot = lines.iter().position(|row| row.starts_with("B|")).unwrap();
+            assert!(lines[bot - 1].starts_with("H|1|new|new|1|"), "{tree}");
+            s.peers.reverse();
+        }
     }
 
     #[test]

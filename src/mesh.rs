@@ -92,17 +92,39 @@ fn parse_purge_line(line: &str) -> Option<(i64, String)> {
 
 /// hub_broadcast_purge(): send `PURGE|<cutoff>|<id>` to every peer hub under
 /// a fresh random id that this hub records as seen (so the copies peers
-/// forward back are not run again).  False (nothing sent) if no id could be
+/// forward back are not run again).  None (nothing sent) if no id could be
 /// drawn.
-pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> bool {
+pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> Option<PurgeSent> {
     let Some(id) = crypto::random_hex(PURGE_ID_HEX / 2) else {
         crate::hlog_error!("[PURGE] no random bytes for a purge id; purge not broadcast\n");
-        return false;
+        return None;
     };
     record_recent_purge(state, cutoff, &id);
     let msg = format!("PURGE|{cutoff}|{id}\n");
-    broadcast_sync_to_peers(state, &msg, -1);
-    true
+    let queued = sync_send_to_peers(state, &msg, -1, false, Lane::Delta, None).len() as i32;
+    let mut sent = PurgeSent {
+        queued,
+        linked: 0,
+        held: 0,
+    };
+    for ci in state.peer_clients() {
+        sent.linked += 1;
+        if peer_version_level(state, ci) == 0 {
+            sent.held += 1;
+        }
+    }
+    Some(sent)
+}
+
+/// What `broadcast_purge` did: how many linked hubs' queues took the line, how
+/// many hubs are linked, and how many of those wait for their version (they
+/// get the purge when their sync is released, see `peer_sync_release`).  The
+/// rest, linked - queued - held, did not get it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PurgeSent {
+    pub queued: i32,
+    pub linked: i32,
+    pub held: i32,
 }
 
 /// hub_should_initiate_scheduled_purge(): the smallest uuid of the hubs this
@@ -255,7 +277,6 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
     let Some(pi) = state.peers.iter().position(|p| p.connected && p.fd == fd) else {
         return;
     };
-    state.peers[pi].last_mesh_report = now();
 
     // Gossip shape: connected:total:bots:bot_list|ip:port:uuid:friendly_name|...
     let Some(bar) = payload.find('|') else { return };
@@ -269,7 +290,7 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
         Fmt::Lit(":"),
         Fmt::Set(63, b":"),
         Fmt::Lit(":"),
-        Fmt::Set(63, b"|"),
+        Fmt::Set(64, b"|"), // one more than a name may have: a 64-byte name is seen whole
     ];
     let (fields, cv) = if mesh_start.starts_with('[') {
         let rb = mesh_start.find(']');
@@ -283,7 +304,7 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
             _ => (0, Vec::new()),
         }
     } else {
-        // "%255[^:]:%d:%63[^:]:%63[^|]", the address dropped from the list
+        // "%255[^:]:%d:%63[^:]:%64[^|]", the address dropped from the list
         let mut fmt = vec![Fmt::Set(255, b":"), Fmt::Lit(":")];
         fmt.extend_from_slice(&TAIL);
         let mut cv = sscanf(mesh_start, &fmt);
@@ -293,6 +314,10 @@ pub fn process_mesh_state(state: &mut HubState, ci: usize, payload: &str) {
         }
         (n, cv)
     };
+    // A report counts as fresh only with the whole self block read.
+    if fields >= 4 {
+        state.peers[pi].last_mesh_report = now();
+    }
     // cv: port, uuid, name (as many as were read)
     let remote_uuid = if fields >= 3 {
         cv[1].s().to_string()
@@ -401,14 +426,15 @@ pub(crate) fn peer_version_str(state: &HubState, ci: usize) -> String {
         .unwrap_or_default()
 }
 
-fn sd_send(state: &mut HubState, ci: usize, text: &[u8]) {
+fn sd_send(state: &mut HubState, ci: usize, text: &[u8]) -> bool {
     if let Some(m) = QueuedMsg::new(CMD_SYNC_DIGEST, Lane::Bulk, text)
         && queue::enqueue(&mut state.clients[ci], m)
     {
-        return;
+        return true;
     }
     let ip = state.clients[ci].ip.clone();
     crate::hlog_warning!("[MESH] Could not queue a sync digest to {ip}\n");
+    false
 }
 
 /// Our records of `kinds` (all for `all`) to peer `ci` as one CMD_PEER_SYNC.
@@ -473,15 +499,27 @@ pub fn gacl_log_change(state: &HubState, i: usize, ch: crate::gacl::Change, plac
 }
 
 /// 2.5.7: the sync text a peer compares against.  A peer whose presence S
-/// lacks caps g (a hub before 2.5.7) never stores gx| lines, so they are
-/// left out of what it is digested and pushed against: else the gx kind
-/// would differ every round.  None = use `full` as it is.  C `sync_view_for`.
+/// lacks caps g (a hub before 2.5.7) never stores gx| lines, and one that
+/// lacks caps t (before the J| records, 2.5.7) never stores J| lines: they are
+/// left out of what it is digested and pushed against, else those kinds would
+/// differ every round (a 2.5.6 hub ignores a line kind it does not know).
+/// None = use `full` as it is.  C `sync_view_for`.
+fn sync_view_key(state: &HubState, ci: usize) -> usize {
+    usize::from(!state.clients[ci].p2_g) | (usize::from(!state.clients[ci].p2_t) << 1)
+}
+
 fn sync_view_for(state: &HubState, ci: usize, full: &str) -> Option<zeroize::Zeroizing<String>> {
-    if state.clients[ci].p2_g || !full.contains("gx|") {
+    let k = sync_view_key(state, ci);
+    let has_gx = k & 1 != 0 && full.contains("gx|");
+    let has_j = k & 2 != 0 && (full.starts_with("J|") || full.contains("\nJ|"));
+    if !has_gx && !has_j {
         return None;
     }
     let mut v = zeroize::Zeroizing::new(String::with_capacity(full.len()));
-    for l in full.split_inclusive('\n').filter(|l| !l.starts_with("gx|")) {
+    for l in full
+        .split_inclusive('\n')
+        .filter(|l| !((k & 1 != 0 && l.starts_with("gx|")) || (k & 2 != 0 && l.starts_with("J|"))))
+    {
         v.push_str(l);
     }
     Some(v)
@@ -493,8 +531,9 @@ fn sync_view_for(state: &HubState, ci: usize, full: &str) -> Option<zeroize::Zer
 /// digest cannot be built.  C `hub_anti_entropy_round`.
 pub fn anti_entropy_round(state: &mut HubState, full: &str) {
     let dg_all = crate::sync_digest::digest(full.as_bytes());
-    // the digest without gx| for peers before 2.5.7, built on first need
-    let mut dg_old: Option<Option<Vec<u8>>> = None;
+    // the digests a peer before 2.5.7 (no gx|, no J|) or one before the J|
+    // records (no J|) is given, built on first need; index = view key
+    let mut dg_view: [Option<Option<Vec<u8>>>; 4] = [None, None, None, None];
     let lane = if full.len() > 1024 {
         Lane::Bulk
     } else {
@@ -502,14 +541,15 @@ pub fn anti_entropy_round(state: &mut HubState, full: &str) {
     };
     for ci in state.peer_clients() {
         let mut dg = dg_all.clone();
-        if dg.is_some() && !state.clients[ci].p2_g {
-            if dg_old.is_none() {
-                dg_old = Some(match sync_view_for(state, ci, full) {
+        let vk = sync_view_key(state, ci);
+        if dg.is_some() && vk != 0 {
+            if dg_view[vk].is_none() {
+                dg_view[vk] = Some(match sync_view_for(state, ci, full) {
                     Some(v) => crate::sync_digest::digest(v.as_bytes()),
                     None => dg_all.clone(),
                 });
             }
-            dg = dg_old.clone().flatten();
+            dg = dg_view[vk].clone().flatten();
         }
         let digest = dg.is_some() && peer_version_level(state, ci) == 2 && {
             let c = &mut state.clients[ci];
@@ -518,12 +558,13 @@ pub fn anti_entropy_round(state: &mut HubState, full: &str) {
         };
         match (&dg, digest) {
             (Some(d), true) => {
-                sd_send(state, ci, d);
-                crate::stats::sd_tx();
+                if sd_send(state, ci, d) {
+                    crate::stats::sd_tx();
+                }
             }
             _ => {
                 let op = CMD_PEER_BCAST;
-                // HL1-10: a peer before 2.5.7 gets the same gx|-free view as its digest
+                // HL1-10: a peer before 2.5.7 gets the same gx|/J|-free view as its digest
                 let view = sync_view_for(state, ci, full);
                 let body: &str = view.as_ref().map_or(full, |v| v.as_str());
                 peer_enqueue_sync(state, ci, op, lane, body, None);
@@ -571,7 +612,7 @@ fn sd_note_stuck(state: &mut HubState, ci: usize, bad: &[Vec<u8>]) -> bool {
 /// C `process_sync_digest`.
 /// Our sync text as peer `ci` compares against it (C `sd_full_for`).
 fn sd_full_for(state: &HubState, ci: usize) -> zeroize::Zeroizing<String> {
-    let mut full = zeroize::Zeroizing::new(generate_sync_packet(state));
+    let mut full = generate_sync_packet(state);
     if let Some(v) = sync_view_for(state, ci, &full) {
         // 2.5.7: no gx| for a peer before it (the old text wiped first)
         zeroize::Zeroize::zeroize(&mut *full);
@@ -619,7 +660,7 @@ pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
                 pull.extend_from_slice(k);
             }
             pull.push(b'\n');
-            sd_send(state, ci, &pull);
+            let _ = sd_send(state, ci, &pull);
         }
         stuck => {
             // Malformed, unreadable, or stuck: the whole state both ways (G2/G3).
@@ -633,7 +674,7 @@ pub fn process_sync_digest(state: &mut HubState, ci: usize, payload: &str) {
             }
             crate::stats::sd_full();
             sd_push(state, ci, &full, &[], true);
-            sd_send(state, ci, b"r|*\n");
+            let _ = sd_send(state, ci, b"r|*\n");
         }
     }
 }
@@ -649,57 +690,82 @@ pub fn peer_enqueue_sync(
     lane: Lane,
     payload: &str,
     coalesce: Option<(&str, u64)>,
-) {
+) -> bool {
     let level = peer_version_level(state, ci);
     if level < 2 {
         if level == 0 {
             state.clients[ci].sync_held = true;
         }
-        return;
+        return false;
     }
     if payload.is_empty() {
-        return;
+        return true;
     }
     let Some(mut m) = QueuedMsg::new(op, lane, payload.as_bytes()) else {
-        return;
+        return false;
     };
     if let Some((key, seq)) = coalesce {
         let hub_uuid = state.hub_uuid.clone();
         m.set_coalesce(&hub_uuid, seq, key);
     }
-    if !queue::enqueue(&mut state.clients[ci], m) {
-        // Only URGENT can fail here; PEER_SYNC is DELTA/BULK so this is
-        // effectively unreachable, but be safe.
-        crate::hlog_warning!("[MESH] enqueue failed for peer {}\n", state.clients[ci].ip);
+    if queue::enqueue(&mut state.clients[ci], m) {
+        return true;
     }
+    crate::hlog_warning!("[MESH] enqueue failed for peer {}\n", state.clients[ci].ip);
+    false
 }
 
 /// Peer `ci`'s roster just named a current version: everything held while
 /// it was unknown goes now, as one full sync, and a CMD_SYNC_REQUEST fetches
 /// the state it sent meanwhile (dropped unread, see the dispatch).  C
 /// `hub_peer_sync_release`.
-pub fn peer_sync_release(state: &mut HubState, ci: usize) {
+pub fn peer_sync_release(state: &mut HubState, ci: usize) -> bool {
     if !state.clients[ci].sync_held || peer_version_level(state, ci) != 2 {
-        return;
+        return true;
     }
-    state.clients[ci].sync_held = false;
-    let full = zeroize::Zeroizing::new(generate_sync_packet(state));
+    let full = generate_sync_packet(state);
     let seq = state.next_lamport_seq();
-    peer_enqueue_sync(
+    if !peer_enqueue_sync(
         state,
         ci,
         CMD_PEER_SYNC,
         Lane::Bulk,
         &full,
         Some(("handshake_sync", seq)),
-    );
-    queue::send_urgent(&mut state.clients[ci], CMD_SYNC_REQUEST, "");
+    ) || !queue::send_urgent(&mut state.clients[ci], CMD_SYNC_REQUEST, "")
+    {
+        crate::hlog_warning!(
+            "[MESH] Could not release held sync for {}\n",
+            state.clients[ci].ip
+        );
+        return false;
+    }
+    state.clients[ci].sync_held = false;
+    // The purges sent while its version was unknown skipped it: the snapshot
+    // above already lacks the tombstones they removed, but this hub may still
+    // hold them.  Only those since the link came up: older ones replayed at
+    // every link could go round the mesh past their dedup window.
+    let up = state.clients[ci].auth_at;
+    let t = now();
+    let recent: Vec<(i64, String)> = state
+        .recent_purges
+        .iter()
+        .filter(|p| {
+            t - p.received_at < PURGE_DEDUP_WINDOW && p.received_at >= up && !p.id.is_empty()
+        })
+        .map(|p| (p.cutoff, p.id.clone()))
+        .collect();
+    for (cutoff, id) in recent {
+        let m = format!("PURGE|{cutoff}|{id}\n");
+        peer_enqueue_sync(state, ci, CMD_PEER_BCAST, Lane::Delta, &m, None);
+    }
     crate::uhist::send_digest(state, ci);
     crate::upgrade::plan_send_digest(state, ci);
     crate::hlog_debug!(
-        "[MESH] Peer {} is current: held sync sent, its own requested\n",
+        "[MESH] Peer {} is current: held sync queued, its own requested\n",
         state.clients[ci].ip
     );
+    true
 }
 
 /// split_horizon_sender(): the peers the peer on `from_fd` is linked to right
@@ -746,7 +812,6 @@ pub fn split_horizon_links(state: &HubState, from_fd: i32) -> Option<Vec<String>
 // so a lost or leaked record can be followed hub to hub.  Frames longer than
 // SYNC_TRACE_MAX_LINES are full-state syncs and are not traced.
 const SYNC_TRACE_MAX_LINES: usize = 16;
-const SYNC_TRACE_LINE: usize = 120;
 
 /// The payload's line count, or SYNC_TRACE_MAX_LINES + 1 once it is past the
 /// trace limit (HL1-8: a full sync is not walked to its end).
@@ -763,6 +828,29 @@ fn sync_trace_lines(payload: &str) -> usize {
         }
     }
     n
+}
+
+/// Only known record kinds and validated channel metadata enter the trace.
+fn sync_trace_first(payload: &str) -> String {
+    let line = payload.split('\n').next().unwrap_or_default();
+    let (kind, fields) = line.split_once('|').unwrap_or_default();
+    let kind = match kind {
+        "a" | "b" | "c" | "m" | "o" | "p" | "r" | "B" | "C" | "D" | "K" | "S" | "opt" => kind,
+        _ => "other",
+    };
+    if matches!(kind, "c" | "K")
+        && let Some((channel, _)) = fields.split_once('|')
+        && channel.starts_with(['#', '&'])
+        && crate::access::uchan_name_ok(channel)
+        && let Some((values, ts)) = fields.rsplit_once('|')
+        && values.contains('|')
+        && !ts.is_empty()
+        && ts.len() <= 19
+        && ts.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("kind={kind} id={channel} ts={ts}");
+    }
+    format!("kind={kind}")
 }
 
 /// Append peer ci's name to a ", "-separated list (C: a char[256]).
@@ -785,11 +873,12 @@ pub fn sync_send_to_peers(
     split: bool,
     lane: Lane,
     coalesce: Option<(&str, u64)>,
-) {
+) -> Vec<i32> {
+    let mut queued = Vec::new();
     // Change 5: a full-state anti-entropy sync can exceed MAX_BUFFER; bound
     // by the sync-payload ceiling so it is never silently dropped here.
     if payload.len() > MAX_SYNC_PAYLOAD - 10 {
-        return;
+        return queued;
     }
     // The sender's links, if we may trust them: its report is fresh (sent the
     // moment a link changes, refreshed every P2_DOVERLAY_MS).  A peer
@@ -821,7 +910,9 @@ pub fn sync_send_to_peers(
             sync_trace_name(&mut held, state, ci);
         }
         let op = CMD_PEER_BCAST;
-        peer_enqueue_sync(state, ci, op, lane, payload, coalesce);
+        if peer_enqueue_sync(state, ci, op, lane, payload, coalesce) {
+            queued.push(state.clients[ci].fd);
+        }
     }
     if skipped > 0 {
         crate::hlog_debug!("[MESH] Forward skipped {skipped} peer(s) the sender reaches itself\n");
@@ -829,7 +920,7 @@ pub fn sync_send_to_peers(
     // Where a delta went (a full-state sync is too big and too routine).
     let lines = sync_trace_lines(payload);
     if lines <= SYNC_TRACE_MAX_LINES {
-        let first = trunc(payload.split('\n').next().unwrap_or(""), SYNC_TRACE_LINE);
+        let first = sync_trace_first(payload);
         let how = if split {
             "bcast forward"
         } else if exclude_fd != -1 {
@@ -851,6 +942,7 @@ pub fn sync_send_to_peers(
             or_dash(&held)
         );
     }
+    queued
 }
 
 /// Lane heuristic: a single-line payload originating from a delta forward is
@@ -868,6 +960,12 @@ fn sync_lane(payload: &str) -> Lane {
 /// hub_broadcast_sync_to_peers().
 pub fn broadcast_sync_to_peers(state: &mut HubState, payload: &str, exclude_fd: i32) {
     sync_send_to_peers(state, payload, exclude_fd, false, sync_lane(payload), None);
+}
+
+/// As `broadcast_sync_to_peers`; returns the fd of every peer whose queue
+/// took the payload.  C `hub_broadcast_sync_report`.
+pub fn broadcast_sync_report(state: &mut HubState, payload: &str, exclude_fd: i32) -> Vec<i32> {
+    sync_send_to_peers(state, payload, exclude_fd, false, sync_lane(payload), None)
 }
 
 /// A forward of what we accepted from a peer's frame.  `bcast`: that frame
@@ -898,9 +996,10 @@ pub fn request_sync_from_peers(state: &mut HubState) {
 }
 
 /// hub_generate_sync_packet(): this hub's full state, for anti-entropy.
-pub fn generate_sync_packet(state: &HubState) -> String {
+pub fn generate_sync_packet(state: &HubState) -> zeroize::Zeroizing<String> {
     let max_len = MAX_SYNC_PAYLOAD;
-    let mut out = String::with_capacity(4096);
+    // wiped when dropped: c| and K| lines carry join keys
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(4096));
 
     // 1. Global entries (c, m, o, a, p).
     //    h/n/w/x are hub-only local metadata and never belong here:
@@ -1002,16 +1101,16 @@ fn is_global_key(key: &str) -> bool {
         "c" | "m" | "o" | "a" | "p"
         // 2.4.5: channel settings, network defaults, bans
         | "C" | "D" | "B"
-        // 2.5.4: server pool network / server entry
-        | "N" | "S"
+        // 2.5.4: server pool network / server entry; 2.5.7: its TLS setting
+        | "N" | "S" | "J"
     )
 }
 
 /// Store a global entry directly, without re-formatting: the value that
 /// arrived over the wire is already combined.
 fn store_global_entry_raw(state: &mut HubState, key: &str, value: &str, ts: i64) -> bool {
-    // C|, D|, B|, N|, S|: one validator, one LWW, one set of ceilings.
-    if matches!(key, "C" | "D" | "B" | "N" | "S") {
+    // C|, D|, B|, N|, S|, J|: one validator, one LWW, one set of ceilings.
+    if matches!(key, "C" | "D" | "B" | "N" | "S" | "J") {
         return storage::put_record(state, key, value, ts);
     }
 
@@ -1135,13 +1234,63 @@ struct SyncCounters {
     trace: bool,
 }
 
+/// The stamp of a replicated mask row: a whole positive number, so a missing
+/// or zero value cannot reserve a slot it then loses with.
+pub(crate) fn sync_stamp(s: &str) -> Option<i64> {
+    let (v, used) = crate::cstr::strtoll(s);
+    if used == 0 || v <= 0 || v == i64::MAX {
+        return None;
+    }
+    match s.as_bytes().get(used) {
+        None | Some(b'|') | Some(b'\r') => Some(v),
+        _ => None,
+    }
+}
+
+/// Two LIVE records of one uuid with the same stamp (two admins re-keying or
+/// renaming it in the same second on hubs that were apart): the byte-wise
+/// greater name, then key, wins on every hub, so they converge.  A delete
+/// still wins the tie in `lww_accepts`.  A keyed row beats a keyless one of the same name.
+pub(crate) fn user_tie_wins(inc: &UserRecord, cur: &UserRecord) -> bool {
+    if inc.timestamp != cur.timestamp
+        || !inc.is_active
+        || !cur.is_active
+        || crate::state::ts_ahead(inc.timestamp)
+    {
+        return false;
+    }
+    use std::cmp::Ordering;
+    let mut c = inc.name.as_bytes().cmp(cur.name.as_bytes());
+    if c == Ordering::Equal && inc.has_pubkey && cur.has_pubkey {
+        c = inc.pubkey_b64.as_bytes().cmp(cur.pubkey_b64.as_bytes());
+    } else if c == Ordering::Equal && inc.has_pubkey != cur.has_pubkey {
+        // keyed wins over keyless
+        c = if inc.has_pubkey {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if c == Ordering::Greater
+        && inc.has_pubkey
+        && cur.has_pubkey
+        && inc.pubkey_b64 != cur.pubkey_b64
+    {
+        crate::hlog_warning!(
+            "[MESH] Conflicting keys for user {}: changed at once on two hubs, keeping the greater one\n",
+            inc.uuid
+        );
+    }
+    c == std::cmp::Ordering::Greater
+}
+
 /// One `a|`/`o|` record from a peer.
 fn sync_user_record(state: &mut HubState, key: char, vstart: &str, cnt: &mut SyncCounters) {
     // hub_parse_user_record: uuid|name|pubkey|act|seen|ts|
     let Some(incoming) = config::parse_user_record(vstart, key) else {
         return;
     };
-    if crate::state::ts_ahead(incoming.timestamp) {
+    if incoming.timestamp <= 0 || crate::state::ts_ahead(incoming.timestamp) {
         return;
     }
     let mut found = state
@@ -1207,7 +1356,8 @@ fn sync_user_record(state: &mut HubState, key: char, vstart: &str, cnt: &mut Syn
             incoming.is_active,
             u.timestamp,
             u.is_active,
-        ) {
+        ) && !user_tie_wins(&incoming, u)
+        {
             // Activity repair, outside LWW: not an update.
             crate::activity::raise(state, crate::activity::Slot::User(ui), incoming.last_seen);
             return;
@@ -1240,11 +1390,14 @@ fn sync_mask_record(state: &mut HubState, vstart: &str, line: &str, cnt: &mut Sy
     if f.len() < 5 {
         return;
     }
+    if f[1].is_empty() || f[1].len() >= MAX_MASK_LEN {
+        return;
+    }
+    let Some(ts) = sync_stamp(f[4]) else { return };
     let uuid = trunc_string(f[0], 37);
     let mask = trunc_string(f[1], MAX_MASK_LEN);
     let act = trunc_string(f[2], 8);
     let last_used = atoll(f[3]);
-    let ts = atoll(f[4]);
     let is_active = act == "add";
 
     // Reject masks for unknown user UUIDs, and acts that are neither add nor
@@ -1307,6 +1460,15 @@ fn sync_bot_entry(state: &mut HubState, ptr: &str, cnt: &mut SyncCounters) {
     // the value is empty.
     if p3.is_none() && (key == "seen" || key == "t") {
         let ts = atoll(tail);
+        // a peer cannot create bot records under ids that are no uuids; one
+        // already stored is still updated and deleted
+        if !crate::access::uuid_shape(&uuid) && !state.bots.iter().any(|b| b.uuid == uuid) {
+            crate::hlog_warning!(
+                "[MESH] REJECTED a bot record from {}: id is not a uuid\n",
+                cnt.from
+            );
+            return;
+        }
         if storage::update_entry(state, &uuid, &key, "", "", "", ts) {
             cnt.updates += 1;
             let line = format!("b|{uuid}|{key}|{ts}\n");
@@ -1348,6 +1510,18 @@ fn sync_bot_entry(state: &mut HubState, ptr: &str, cnt: &mut SyncCounters) {
     }
     // For other keys (pub, h, n, ...) parsed_val stays empty so the original
     // value is stored as is.
+    if key != "c"
+        && key != "m"
+        && key != "o"
+        && !crate::access::uuid_shape(&uuid)
+        && !state.bots.iter().any(|b| b.uuid == uuid)
+    {
+        crate::hlog_warning!(
+            "[MESH] REJECTED a bot record from {}: id is not a uuid\n",
+            cnt.from
+        );
+        return;
+    }
     let store_val = if parsed_val.is_empty() {
         val.as_str()
     } else {
@@ -1358,15 +1532,17 @@ fn sync_bot_entry(state: &mut HubState, ptr: &str, cnt: &mut SyncCounters) {
         storage::update_entry(state, &uuid, &key, store_val, &parsed_extra, &parsed_op, ts);
     if stored || cnt.trace {
         crate::hlog_debug!(
-            "[MESH] {} from {}: {} {key}|{val}|{ts} -> {}\n",
+            "[MESH] {} from {}: kind=b id={uuid} field={key} ts={ts} -> {}\n",
             cnt.frame,
             cnt.from,
-            state.who('b', &uuid),
             if stored { "applied" } else { "refused" }
         );
     }
     if stored {
         cnt.updates += 1;
+        if key == "n" {
+            crate::presence::roster_mark_dirty(state, false); // the tree shows the stored nick
+        }
         // seen/t are hub-side metadata; bots don't consume them.
         if key != "seen" && key != "t" {
             cnt.bot_push_updates += 1;
@@ -1590,7 +1766,7 @@ pub fn process_peer_sync(state: &mut HubState, payload: &str, origin_fd: i32, bc
                     let stored = store_global_entry_raw(state, key, &val, ts);
                     if stored || cnt.trace {
                         crate::hlog_debug!(
-                            "[MESH] {} from {}: {key}|{val}|{ts} -> {}\n",
+                            "[MESH] {} from {}: kind=global id={key} ts={ts} -> {}\n",
                             cnt.frame,
                             cnt.from,
                             if stored { "applied" } else { "refused" }
@@ -1817,6 +1993,31 @@ pub fn execute_purge(
 
 #[cfg(test)]
 mod tests {
+    /// tls1222_hub_probe peer_views(): a peer without `t` gets no J|, one without `g` no gx|
+    #[test]
+    fn sync_view_drops_what_the_peer_lacks() {
+        let mut state = HubState::new();
+        for (g, t) in [(false, false), (true, true), (true, false)] {
+            let mut c = crate::state::HubClient::new_detached(1, "local", 16);
+            c.p2_g = g;
+            c.p2_t = t;
+            state.clients.push(c);
+        }
+        let full = "c|#a|0|1\nJ|u1|verify|admin|add|5\ngx|m|x|1\nS|s1|2\nJ|u2|off|admin|add|6\n";
+        let v = sync_view_for(&state, 0, full).unwrap();
+        assert!(
+            !v.contains("J|") && !v.contains("gx|") && v.contains("c|#a") && v.contains("S|s1")
+        );
+        assert!(sync_view_for(&state, 1, full).is_none());
+        let v = sync_view_for(&state, 2, full).unwrap();
+        assert!(!v.contains("J|") && v.contains("gx|"));
+        // a J line first in the text is dropped too
+        let v = sync_view_for(&state, 0, "J|u1|verify|admin|add|5\nc|x|1\n").unwrap();
+        assert_eq!(v.as_str(), "c|x|1\n");
+        assert_eq!(crate::presence2::P2_CAPS_SELF, "d,g,v,h,t");
+        assert!(crate::presence2::P2_CAPS_SELF.len() <= 15);
+    }
+
     use super::*;
 
     /// A hub with authenticated peer links s (fd 10), x (fd 11), y (fd 12).
@@ -1844,13 +2045,18 @@ mod tests {
         s.peers[0].remote_version.clear();
         let ci = s.clients.iter().position(|c| c.fd == 10).unwrap();
         // Something for the full sync to carry.
-        process_peer_sync(&mut s, "b|bot|n|nick|4\n", -1, false);
+        process_peer_sync(
+            &mut s,
+            "b|aaaaaaaa-1111-2222-3333-444444444444|n|nick|4\n",
+            -1,
+            false,
+        );
         peer_enqueue_sync(
             &mut s,
             ci,
             CMD_PEER_SYNC,
             Lane::Bulk,
-            "b|bot|n|nick|5\n",
+            "b|aaaaaaaa-1111-2222-3333-444444444444|n|nick|5\n",
             None,
         );
         assert!(queued(&s, 10).is_empty(), "held while unknown");
@@ -1872,12 +2078,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mesh_report_is_fresh_only_with_the_whole_self_block() {
+        let mut s = three_peers();
+        for p in [
+            "2:3:0:-",
+            "2:3:0:-|",
+            "2:3:0:-|1.2.3.4:7000:-",
+            "2:3:0:-|[::1",
+        ] {
+            process_mesh_state(&mut s, 0, p);
+            assert_eq!(s.peers[0].last_mesh_report, 0, "{p}");
+        }
+        process_mesh_state(&mut s, 0, "2:3:0:-|1.2.3.4:7000:-:-|");
+        assert!(s.peers[0].last_mesh_report > 0);
+        process_mesh_state(&mut s, 1, "2:3:0:-|[::1]:7000:-:-|");
+        assert!(s.peers[1].last_mesh_report > 0);
+    }
+
     fn queued(s: &HubState, fd: i32) -> Vec<u8> {
         let c = s.clients.iter().find(|c| c.fd == fd).unwrap();
         c.out_lanes
             .iter()
             .flat_map(|l| l.msgs.iter().map(|m| m.cmd))
             .collect()
+    }
+
+    #[test]
+    fn held_sync_stays_held_when_urgent_request_cannot_queue() {
+        let mut s = three_peers();
+        s.clients[0].sync_held = true;
+        process_peer_sync(&mut s, "c|#room||0|add|4\n", -1, false);
+        for _ in 0..MAX_QUEUE_PER_LANE {
+            assert!(queue::send_urgent(&mut s.clients[0], CMD_PING, ""));
+        }
+
+        assert!(!peer_sync_release(&mut s, 0));
+        assert!(s.clients[0].sync_held);
+        let q = queued(&s, 10);
+        assert!(q.contains(&CMD_PEER_SYNC));
+        assert!(!q.contains(&CMD_SYNC_REQUEST));
+
+        // With room in the queue, the full snapshot is coalesced and the
+        // request is accepted before the hold is cleared.
+        for _ in 0..3 {
+            s.clients[0].out_lanes[Lane::Urgent.index()]
+                .msgs
+                .pop_front();
+        }
+        assert!(peer_sync_release(&mut s, 0));
+        assert!(!s.clients[0].sync_held);
+        let q = queued(&s, 10);
+        assert_eq!(q.iter().filter(|&&op| op == CMD_PEER_SYNC).count(), 1);
+        assert!(q.contains(&CMD_SYNC_REQUEST));
     }
 
     #[test]
@@ -2191,7 +2444,7 @@ mod tests {
             "a|11111111-2222-3333-4444-555555555555|rob|{k}|add|10|20|\n\
              m|11111111-2222-3333-4444-555555555555|rob!*@host|add|0|20\n\
              c|#chan|key|0|add|30\n\
-             b|bot-1|h|rob!u@h|40\n\
+             b|aaaaaaaa-1111-2222-3333-444444444444|h|rob!u@h|40\n\
              opt|h|50\n"
         );
         process_peer_sync(&mut s, &payload, -1, false);
@@ -2199,7 +2452,10 @@ mod tests {
         assert!(s.user_records[0].has_pubkey);
         assert_eq!(s.mask_records.len(), 1);
         assert_eq!(s.opt_flags, "h");
-        assert_eq!(s.bot_entry("bot-1", "h"), Some("rob!u@h"));
+        assert_eq!(
+            s.bot_entry("aaaaaaaa-1111-2222-3333-444444444444", "h"),
+            Some("rob!u@h")
+        );
         assert!(s.global_entries.iter().any(|e| e.key == "c"));
         // A mask whose owner we do not know is refused.
         process_peer_sync(
@@ -2244,10 +2500,18 @@ mod tests {
     /// hop out.
     #[test]
     fn peer_sync_reforwards_bot_values_unsplit() {
-        let mut s = HubState::new();
+        let mut s = three_peers();
         // A channel arrives on the per-bot wire shape; `c` is a global key,
         // so the storage layer routes it to the global table.
-        process_peer_sync(&mut s, "b|bot-1|c|#chan|key|0|del|500\n", -1, false);
+        let body = "b|bot-1|c|#chan|key|0|del|500\n";
+        process_peer_sync(&mut s, body, 10, false);
+        assert!(queued(&s, 10).is_empty());
+        for peer in &s.clients[1..] {
+            let messages: Vec<_> = peer.out_lanes.iter().flat_map(|lane| &lane.msgs).collect();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].cmd, CMD_PEER_BCAST);
+            assert_eq!(messages[0].payload.as_slice(), body.as_bytes());
+        }
         let e = s.global_entries.iter().find(|e| e.key == "c").unwrap();
         // All four fields survived the split, so the op is still read as the
         // last one and the delete stayed a delete.
@@ -2259,6 +2523,22 @@ mod tests {
         assert!(!s.bots.iter().any(|b| b.uuid == "bot-1"));
     }
 
+    /// fix1224 CL-18: a peer's b| line under an id that is no uuid creates no
+    /// bot record; a uuid-shaped id still does.
+    #[test]
+    fn fix1224_peer_sync_refuses_a_non_uuid_bot_id() {
+        let mut s = HubState::new();
+        process_peer_sync(&mut s, "b|phantom|n|x|5\nb|phantom|seen|6\n", -1, false);
+        assert!(s.bots.is_empty());
+        process_peer_sync(
+            &mut s,
+            "b|aaaaaaaa-1111-2222-3333-444444444444|n|x|5\n",
+            -1,
+            false,
+        );
+        assert_eq!(s.bots.len(), 1);
+    }
+
     #[test]
     fn peer_sync_drops_retired_shapes() {
         let mut s = HubState::new();
@@ -2268,5 +2548,197 @@ mod tests {
         process_peer_sync(&mut s, "a|hunter2|100\n", -1, false);
         assert!(s.user_records.is_empty());
         assert!(s.global_entries.is_empty());
+    }
+
+    #[test]
+    fn sync_report_names_only_peers_that_queued() {
+        let mut state = HubState::new();
+        let mut c = crate::state::HubClient::new_detached(50, "127.0.0.1", MAX_BUFFER);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        state.clients.push(c);
+        // An authenticated peer whose version is not known yet is held.
+        assert!(broadcast_sync_report(&mut state, "c|#x|1\n", -1).is_empty());
+        assert!(state.clients[0].sync_held);
+    }
+
+    fn link_peer(state: &mut HubState, uuid: &str, ver: &str, fd: i32) -> usize {
+        state.peers.push(crate::state::PeerConfig {
+            uuid: uuid.into(),
+            remote_version: ver.into(),
+            connected: true,
+            fd,
+            ..Default::default()
+        });
+        let mut c = crate::state::HubClient::new_detached(fd, "192.0.2.7", MAX_BUFFER);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        state.clients.push(c);
+        state.clients.len() - 1
+    }
+
+    fn lane_has(c: &crate::state::HubClient, what: &str) -> bool {
+        c.out_lanes[Lane::Delta.index()]
+            .msgs
+            .iter()
+            .any(|m| String::from_utf8_lossy(&m.payload).contains(what))
+    }
+
+    /// 2026-12-22 medium B3: a purge reports what it queued, and a hub whose
+    /// version was not known yet gets it when its sync is released.
+    #[test]
+    fn purge_reports_what_it_queued_and_replays_to_a_released_hub() {
+        let mut s = HubState::new();
+        let a = link_peer(&mut s, "aaaaaaaa-0000-4000-8000-00000000000a", "2.5.7", 40);
+        let b = link_peer(&mut s, "bbbbbbbb-0000-4000-8000-00000000000b", "", 41);
+        let sent = broadcast_purge(&mut s, 12345).unwrap();
+        assert_eq!(
+            sent,
+            PurgeSent {
+                queued: 1,
+                linked: 2,
+                held: 1
+            }
+        );
+        assert!(lane_has(&s.clients[a], "PURGE|12345|") && !lane_has(&s.clients[b], "PURGE|"));
+        assert!(s.clients[b].sync_held);
+        // its version arrives: the sync goes, and the purge with it
+        s.peers[1].remote_version = "2.5.7".into();
+        assert!(peer_sync_release(&mut s, b));
+        assert!(!s.clients[b].sync_held && lane_has(&s.clients[b], "PURGE|12345|"));
+        // a purge from before this link came up is not replayed
+        let mut o = HubState::new();
+        let i = link_peer(&mut o, "bbbbbbbb-0000-4000-8000-00000000000b", "", 41);
+        broadcast_purge(&mut o, 777).unwrap();
+        o.clients[i].auth_at = now() + 5;
+        o.peers[0].remote_version = "2.5.7".into();
+        assert!(peer_sync_release(&mut o, i));
+        assert!(!lane_has(&o.clients[i], "PURGE|777|"));
+        // a peer known to be older is neither queued nor waiting
+        let mut t = HubState::new();
+        link_peer(&mut t, "aaaaaaaa-0000-4000-8000-00000000000a", "2.4.0", 40);
+        assert_eq!(
+            broadcast_purge(&mut t, 1).unwrap(),
+            PurgeSent {
+                queued: 0,
+                linked: 1,
+                held: 0
+            }
+        );
+    }
+
+    /// Fix pass 2 (2026-12-24), CH-011..014: replicated user and mask rows.
+    #[test]
+    fn peer_sync_user_and_mask_rows_are_checked_before_they_count() {
+        let (_, k1) = crypto::generate_combined_keypair().unwrap();
+        let (_, k2) = crypto::generate_combined_keypair().unwrap();
+        let (k1, k2) = (crypto::b64_encode(&k1), crypto::b64_encode(&k2));
+        let hi = if k1 > k2 { &k1 } else { &k2 };
+        let u1 = "11111111-1111-4111-8111-111111111111";
+        let t = now() - 50;
+        let la = format!("o|{u1}|root|{k1}|add|10|{t}|\n");
+        let lb = format!("o|{u1}|root|{k2}|add|10|{t}|\n");
+        let key_of = |s: &HubState| s.user_records[0].pubkey_b64.clone();
+        // CH-011: either order leaves the greater key; a delete still wins the tie
+        for (x, y) in [(&la, &lb), (&lb, &la)] {
+            let mut s = HubState::new();
+            process_peer_sync(&mut s, x, -1, false);
+            process_peer_sync(&mut s, y, -1, false);
+            assert_eq!(&key_of(&s), hi);
+            process_peer_sync(&mut s, &format!("o|{u1}|root||del|10|{t}|\n"), -1, false);
+            assert!(!s.user_records[0].is_active);
+            process_peer_sync(&mut s, x, -1, false);
+            assert!(!s.user_records[0].is_active);
+        }
+        // CH-012: an unknown operation is no deletion, and a missing stamp no row
+        let mut s = HubState::new();
+        process_peer_sync(&mut s, &la, -1, false);
+        for op in ["ADD", "remove", ""] {
+            let l = format!("o|{u1}|root|{k1}|{op}|10|{}|\n", t + 5);
+            process_peer_sync(&mut s, &l, -1, false);
+            assert!(s.user_records[0].is_active && s.user_records[0].timestamp == t);
+        }
+        let mut z = HubState::new();
+        for i in 0..MAX_HUB_USER_RECORDS + 5 {
+            let ts = if i % 2 == 0 { "0" } else { "" };
+            let l = format!("o|aaaaaaaa-aaaa-4aaa-8aaa-{i:012}|n{i}|{k1}|add|0|{ts}|\n");
+            process_peer_sync(&mut z, &l, -1, false);
+        }
+        assert!(z.user_records.is_empty());
+        // CH-013 / CH-014: a 256-byte mask is not the 255-byte one, an empty stamp holds no slot
+        let (m255, m300) = ("a".repeat(255), "a".repeat(300));
+        process_peer_sync(&mut s, &format!("m|{u1}|{m255}|add|0|{t}\n"), -1, false);
+        process_peer_sync(
+            &mut s,
+            &format!("m|{u1}|{m300}|del|0|{}\n", t + 5),
+            -1,
+            false,
+        );
+        process_peer_sync(
+            &mut s,
+            &format!("m|{u1}|{m300}|add|0|{}\n", t + 5),
+            -1,
+            false,
+        );
+        process_peer_sync(&mut s, &format!("m|{u1}||add|0|{}\n", t + 5), -1, false);
+        assert!(s.mask_records.len() == 1 && s.mask_records[0].is_active);
+        for i in 0..MAX_HUB_USER_MASKS + 5 {
+            let ts = if i % 2 == 0 { "0" } else { "" };
+            process_peer_sync(
+                &mut s,
+                &format!("m|{u1}|*!*@h{i}.x|add|0|{ts}\n"),
+                -1,
+                false,
+            );
+        }
+        process_peer_sync(&mut s, &format!("m|{u1}|*!*@x.x|add|0|12abc\n"), -1, false);
+        assert_eq!(s.mask_records.len(), 1);
+    }
+
+    /// CL-18: a stored bot with an old-style id is still updated and deleted by a peer; an unknown
+    /// one is not created.
+    #[test]
+    fn peer_sync_updates_a_stored_old_style_bot_but_creates_none() {
+        let mut s = HubState::new();
+        assert!(storage::update_entry(
+            &mut s, "phantom", "n", "nick", "", "", 100
+        ));
+        let ts = now() - 10;
+        let text = format!(
+            "b|phantom|d|1|{ts}\nb|ghost|d|1|{ts}\nb|phantom|seen|{ts}\nb|ghost|seen|{ts}\n"
+        );
+        process_peer_sync(&mut s, &text, -1, false);
+        assert!(!s.bots.iter().any(|b| b.uuid == "ghost"));
+        let b = s.bots.iter().find(|b| b.uuid == "phantom").unwrap();
+        assert_eq!(b.entry("d").map(|e| e.timestamp), Some(ts));
+        assert_eq!(b.entry("seen").map(|e| e.timestamp), Some(ts));
+    }
+
+    /// CH-005: a self block with a 64-byte name is refused, not cut to 63 and taken.
+    #[test]
+    fn mesh_state_refuses_a_name_that_was_cut() {
+        let mut s = HubState::new();
+        let i = link_peer(&mut s, "aaaaaaaa-0000-4000-8000-00000000000a", "", 40);
+        let (n63, n64) = ("a".repeat(63), "a".repeat(64));
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        process_mesh_state(&mut s, i, &format!("1:2:3:x|192.0.2.1:7000:{uuid}:{n64}|"));
+        assert!(s.peers[0].friendly_name.is_empty());
+        process_mesh_state(&mut s, i, &format!("1:2:3:x|192.0.2.1:7000:{uuid}:{n63}|"));
+        assert_eq!(s.peers[0].friendly_name, n63);
+    }
+
+    /// CH-007: an accepted nick change from a peer marks the tree dirty.
+    #[test]
+    fn peer_sync_nick_change_marks_the_tree_dirty() {
+        let mut s = HubState::new();
+        let uuid = "33333333-3333-4333-8333-333333333333";
+        s.tree_dirty = false;
+        process_peer_sync(
+            &mut s,
+            &format!("b|{uuid}|n|peernick|{}\n", now() - 5),
+            -1,
+            false,
+        );
+        assert!(s.tree_dirty);
     }
 }

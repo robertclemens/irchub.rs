@@ -81,6 +81,7 @@ pub fn retire_ack_apply(state: &mut HubState, ci: usize, payload: &[u8]) {
 pub fn retire_revoked_bots(state: &mut HubState) -> usize {
     let t = now();
     let mut n = 0;
+    let mut marked = false;
     for i in 0..state.clients.len() {
         let c = &state.clients[i];
         if c.typ != ClientType::Bot
@@ -92,19 +93,27 @@ pub fn retire_revoked_bots(state: &mut HubState) -> usize {
         }
         let who = state.who_client(i);
         let c = &mut state.clients[i];
-        let Some(m) = crate::state::QueuedMsg::new(CMD_BOT_RETIRE, Lane::Urgent, &[]) else {
-            continue;
-        };
-        if !crate::queue::enqueue(c, m) {
-            crate::hlog_warning!("[REVOKE] Could not queue CMD_BOT_RETIRE for {who}\n");
-            continue;
-        }
+        // Retiring first: dispatch and the pool ignore the bot from here on,
+        // whether or not the message gets out.
         c.retiring = true;
         c.retire_sent = t;
+        marked = true;
+        let queued = crate::state::QueuedMsg::new(CMD_BOT_RETIRE, Lane::Urgent, &[])
+            .is_some_and(|m| crate::queue::enqueue(c, m));
+        if !queued {
+            // Not told: it must not keep its access.  The maintenance scan
+            // closes it at the next pass (the table is compacted on removal,
+            // so not here); on reconnect it is quarantined and told again.
+            c.retire_unsent = true;
+            crate::hlog_warning!(
+                "[REVOKE] Could not queue CMD_BOT_RETIRE for {who}; it will be closed\n"
+            );
+            continue;
+        }
         crate::hlog_info!("[REVOKE] Deleted {who} is connected here: told to wipe its config\n");
         n += 1;
     }
-    if n > 0 {
+    if marked {
         crate::pool::order_touch(state); // HP-3: a retiring bot leaves the orders' inputs
     }
     // Its row in the tree goes now, on every hub, rather than when the gossip
@@ -360,6 +369,29 @@ pub fn handle_bot_authentication(state: &mut HubState, ci: usize, data: &[u8]) -
                 id = state.who_client(ci)
             );
             return false;
+        }
+
+        // Phase one's quarantine decision is only a snapshot: a delete or a
+        // mesh tombstone may have landed since the challenge.  Look again
+        // before a key is chosen; a changed answer closes this connection (no
+        // failed login is counted) and the bot's next connect takes the
+        // normal path.
+        {
+            let revoked_now = crate::revoke::is_revoked(state, &id);
+            let active_now = state.bots.iter().any(|b| b.uuid == id && b.is_active);
+            if revoked_now != state.clients[ci].quarantine || (!revoked_now && !active_now) {
+                crate::hlog_info!(
+                    "[HUB] {id} was deleted or revoked during its login — closing the \
+                     connection; its next connect is handled as usual\n",
+                    id = state.who_client(ci)
+                );
+                let c = &mut state.clients[ci];
+                crypto::wipe(c.bot_eph_x25519_priv.as_mut());
+                c.bot_eph_priv_set = false;
+                crypto::wipe(&mut c.challenge);
+                crypto::wipe(c.bot_nonce.as_mut());
+                return false;
+            }
         }
 
         let key = if state.clients[ci].quarantine {
@@ -665,6 +697,61 @@ mod tests {
                 assert_eq!(s.revoked[0].wiped_ts > 0, status == "1");
             }
         }
+    }
+
+    /// 2026-12-22: a delete or tombstone that lands between the challenge and
+    /// the signed answer closes the connection (no failed login, transient
+    /// state wiped); the next connect takes the normal path.
+    #[test]
+    fn login_straddling_a_delete_is_closed() {
+        const BOT: &str = "c0000000-0000-4000-8000-000000000001";
+        for revoke in [false, true] {
+            let mut s = HubState::new();
+            s.bots.push(crate::state::BotConfig {
+                uuid: BOT.into(),
+                is_active: false, // deleted after the challenge went out
+                ..Default::default()
+            });
+            if revoke {
+                s.revoked.push(crate::state::Revoked {
+                    uuid: BOT.into(),
+                    ..Default::default()
+                });
+            }
+            let mut c = crate::state::HubClient::new_detached(7, "192.0.2.7", MAX_BUFFER);
+            c.id = BOT.into();
+            c.bot_auth_state = BotAuthState::ChallengeSent;
+            c.bot_eph_priv_set = true;
+            c.bot_eph_x25519_priv.as_mut().fill(9);
+            c.quarantine = false; // phase one saw an active, unrevoked bot
+            s.clients.push(c);
+            assert!(!handle_bot_authentication(&mut s, 0, &[0u8; 64]));
+            let c = &s.clients[0];
+            assert!(!c.authenticated && !c.bot_eph_priv_set);
+            assert!(c.bot_eph_x25519_priv.iter().all(|&b| b == 0));
+            assert!(s.ip_limits.iter().all(|l| l.failed_auth_count == 0));
+        }
+    }
+
+    /// 2026-12-22: CMD_BOT_RETIRE refused by the queue: the bot is still
+    /// marked retiring (dispatch and the pool ignore it) and flagged to be
+    /// closed at the next maintenance pass; it is not removed here.
+    #[test]
+    fn unsent_retire_still_marks_the_bot_retiring() {
+        let mut s = HubState::new();
+        let mut c = crate::state::HubClient::new_detached(-1, "192.0.2.7", MAX_BUFFER);
+        c.id = "bot".into();
+        c.typ = ClientType::Bot;
+        c.authenticated = true;
+        s.clients.push(c);
+        s.revoked.push(crate::state::Revoked {
+            uuid: "bot".into(),
+            ..Default::default()
+        });
+        assert_eq!(retire_revoked_bots(&mut s), 0);
+        assert_eq!(s.clients.len(), 1);
+        assert!(s.clients[0].retiring && s.clients[0].retire_unsent);
+        assert_eq!(retire_revoked_bots(&mut s), 0); // a second pass leaves it alone
     }
 
     #[test]

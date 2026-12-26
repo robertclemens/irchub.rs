@@ -22,7 +22,8 @@
 //! name of an ip, kept only when it is a valid host name and resolves back to
 //! that ip.  Answers are cached per ip (HUB_FCRDNS_CACHE entries, least
 //! recently asked evicted), a confirmed name for HUB_FCRDNS_TTL, a miss (no
-//! PTR, a bad name, no confirm, a DNS failure) for HUB_FCRDNS_NEG_TTL.  At
+//! PTR, a bad name, no confirm) for HUB_FCRDNS_NEG_TTL.  A DNS failure (no
+//! answer at all) keeps the name held and asks again after HUB_FCRDNS_NEG_TTL.  At
 //! most HUB_FCRDNS_RUNNING lookups run at once, so one thread is always left
 //! for peer dials, which go first.  std has no getnameinfo, so the PTR name
 //! comes from /etc/hosts, then one PTR query of our own to the resolv.conf
@@ -340,6 +341,26 @@ fn ptr_answer(msg: &[u8], id: u16, qname: &str) -> Result<Option<String>, ()> {
     Ok(None)
 }
 
+/// A reply to our own query (id, question) that says the server failed it
+/// (SERVFAIL, REFUSED, ...): worth the next server at once, not the rest of the
+/// wait.  NXDOMAIN is an answer, not a failure.
+fn ptr_failed(msg: &[u8], id: u16, qname: &str) -> bool {
+    if msg.len() < 12 || be16(msg, 0) != Some(usize::from(id)) {
+        return false;
+    }
+    let (f1, f2) = (msg[2], msg[3]);
+    if f1 & 0x80 == 0 || f1 & 0x78 != 0 || be16(msg, 4) != Some(1) {
+        return false;
+    }
+    let Some((q, off)) = dns_name(msg, 12) else {
+        return false;
+    };
+    q == qname && be16(msg, off) == Some(12) && be16(msg, off + 2) == Some(1) && {
+        let rcode = f2 & 0x0f;
+        rcode != 0 && rcode != 3
+    }
+}
+
 /// One query to one server: Some(answer) when it gave a final one.
 fn ptr_ask(
     ns: SocketAddr,
@@ -367,25 +388,31 @@ fn ptr_ask(
         if let Ok(a) = ptr_answer(&buf[..n], id, qname) {
             return Some(a);
         }
-        // not ours (a stale id) or a failure: wait out the rest, then the next
+        if ptr_failed(&buf[..n], id, qname) {
+            return None; // SERVFAIL / REFUSED: the next server now
+        }
+        // not ours (a stale id): wait out the rest, then the next
     }
 }
 
 /// The PTR name of ip: /etc/hosts, then DNS (C getnameinfo, NI_NAMEREQD).
-fn ptr_name(ip: &str) -> Option<String> {
+/// Err when DNS gave no answer at all (a temporary failure).
+fn ptr_name(ip: &str) -> Result<Option<String>, ()> {
     if let Some(n) = hosts_name(ip) {
-        return Some(n);
+        return Ok(Some(n));
     }
-    let sa = addr::sockaddr_from_ip(ip, 0)?;
+    let Some(sa) = addr::sockaddr_from_ip(ip, 0) else {
+        return Ok(None);
+    };
     let qname = ptr_qname(sa.ip());
     let mut idb = [0u8; 2];
-    getrandom::fill(&mut idb).ok()?;
+    getrandom::fill(&mut idb).map_err(|_| ())?;
     let id = u16::from_be_bytes(idb);
     let mut pkt = Vec::with_capacity(qname.len() + 18);
     pkt.extend_from_slice(&id.to_be_bytes());
     pkt.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, 1 question
     for l in qname.split('.') {
-        pkt.push(u8::try_from(l.len()).ok()?);
+        pkt.push(u8::try_from(l.len()).map_err(|_| ())?);
         pkt.extend_from_slice(l.as_bytes());
     }
     pkt.extend_from_slice(&[0, 0, 12, 0, 1]); // root, PTR, IN
@@ -393,19 +420,20 @@ fn ptr_name(ip: &str) -> Option<String> {
     for _ in 0..attempts {
         for &n in &ns {
             if let Some(a) = ptr_ask(n, &pkt, id, &qname, Duration::from_secs(timeout)) {
-                return a;
+                return Ok(a);
             }
         }
     }
-    None
+    Err(())
 }
 
 /// fcrdns(): the PTR name of ip, kept only when it is a valid host name
-/// whose forward lookup holds ip itself; "" otherwise.  Runs on a resolver
-/// thread.
-fn fcrdns(ip: &str) -> String {
-    let Some(mut host) = ptr_name(ip) else {
-        return String::new();
+/// whose forward lookup holds ip itself; "" otherwise.  Err when DNS gave no
+/// answer at all (temporary failure): the caller keeps what it held.  Runs on
+/// a resolver thread.
+fn fcrdns(ip: &str) -> Result<String, ()> {
+    let Some(mut host) = ptr_name(ip)? else {
+        return Ok(String::new());
     };
     if host.ends_with('.') {
         host.pop(); // one root dot
@@ -413,12 +441,35 @@ fn fcrdns(ip: &str) -> String {
     host.make_ascii_lowercase();
     // a DNS answer is hostile too: only a plain LDH name is looked at
     if host.len() >= HUB_ADDR_MAX || !addr::hostname_valid(&host) {
-        return String::new();
+        return Ok(String::new());
     }
-    let ok = (host.as_str(), 0u16)
-        .to_socket_addrs()
-        .is_ok_and(|it| it.take(64).any(|sa| addr::sockaddr_ip(&sa) == ip));
-    if ok { host } else { String::new() }
+    let ok = match (host.as_str(), 0u16).to_socket_addrs() {
+        Ok(it) => it.take(64).any(|sa| addr::sockaddr_ip(&sa) == ip),
+        Err(e) if err_kind(&e) == NOHOST => false,
+        Err(_) => return Err(()),
+    };
+    Ok(if ok { host } else { String::new() })
+}
+
+/// Take a lookup's result into its cache entry (C fc_store): not answered,
+/// the held name stands and `changed` is left alone.
+fn fc_store(f: &mut Fc, answer: Result<String, ()>, now: i64) {
+    let mut at = now;
+    match answer {
+        Ok(name) => {
+            if f.name != name {
+                f.changed = true; // a first "" is no change
+            }
+            f.name = name;
+        }
+        Err(()) => {
+            if !f.name.is_empty() {
+                at -= HUB_FCRDNS_TTL - HUB_FCRDNS_NEG_TTL;
+            }
+        }
+    }
+    f.have = true;
+    f.at = at;
 }
 
 /// What a resolver thread picked up.
@@ -452,17 +503,12 @@ fn resolver_main() {
         };
         match work {
             Work::Fc(i, ip) => {
-                let name = fcrdns(&ip);
+                let answer = fcrdns(&ip);
                 let mut g = mu.lock().unwrap_or_else(|p| p.into_inner());
                 g.fc_running -= 1;
                 // the entry stays this ip's while it runs: eviction takes Done only
                 let f = &mut g.fc[i];
-                if !f.have || f.name != name {
-                    f.changed = true;
-                }
-                f.name = name;
-                f.have = true;
-                f.at = crate::cstr::now();
+                fc_store(f, answer, crate::cstr::now());
                 f.st = St::Done;
                 cv.notify_all(); // a waiting FCrDNS lookup may run now
             }
@@ -598,7 +644,7 @@ pub fn fcrdns_name(ip: &str, now: i64) -> Option<String> {
         } else {
             HUB_FCRDNS_TTL
         };
-        if e.st == St::Done && now - e.at >= ttl && !fc_queue(&mut g, cv, i) {
+        if e.st == St::Done && (now < e.at || now - e.at >= ttl) && !fc_queue(&mut g, cv, i) {
             // stale: refreshed, the old answer stands meanwhile
             g.fc[i].st = St::Done;
         }
@@ -702,6 +748,44 @@ mod tests {
         m
     }
 
+    /// DL-25: a SERVFAIL / REFUSED reply to our query moves on at once instead of
+    /// waiting out the timeout; a stale id still waits.
+    #[test]
+    fn ptr_servfail_goes_to_the_next_server() {
+        let q = ptr_qname("203.0.113.7".parse().unwrap());
+        for rc in [1u8, 2, 4, 5] {
+            assert!(ptr_failed(&reply(1, rc, &q, &[]), 1, &q));
+        }
+        assert!(!ptr_failed(&reply(1, 3, &q, &[]), 1, &q)); // NXDOMAIN is an answer
+        assert!(!ptr_failed(&reply(1, 0, &q, &[]), 1, &q));
+        assert!(!ptr_failed(&reply(2, 2, &q, &[]), 1, &q)); // another id
+        assert!(!ptr_failed(
+            &reply(1, 2, "8.113.0.203.in-addr.arpa", &[]),
+            1,
+            &q
+        ));
+        // the real wait: a server that says SERVFAIL ends ptr_ask long before the timeout
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ns = srv.local_addr().unwrap();
+        let qn = q.clone();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            let (_, from) = srv.recv_from(&mut b).unwrap();
+            let id = u16::from_be_bytes([b[0], b[1]]);
+            srv.send_to(&reply(id, 2, &qn, &[]), from).unwrap();
+        });
+        let mut pkt = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in q.split('.') {
+            pkt.push(l.len() as u8);
+            pkt.extend_from_slice(l.as_bytes());
+        }
+        pkt.extend_from_slice(&[0, 0, 12, 0, 1]);
+        let t0 = Instant::now();
+        assert_eq!(ptr_ask(ns, &pkt, 0x1234, &q, Duration::from_secs(5)), None);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        t.join().unwrap();
+    }
+
     #[test]
     fn ptr_parse() {
         let v4: IpAddr = "203.0.113.7".parse().unwrap();
@@ -795,5 +879,25 @@ mod tests {
             addr::addr_canon("East.Example.org"),
             Some((addr::AddrKind::Name, "east.example.org".into()))
         );
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CH-050 / CH-098: a DNS failure keeps the held name and signals no change.
+    #[test]
+    fn failure_keeps_the_name() {
+        let mut f = Fc::default();
+        fc_store(&mut f, Ok(String::new()), 100);
+        assert!(!f.changed && f.have); // a first "" is no change
+        fc_store(&mut f, Ok("a.example".into()), 200);
+        assert!(f.changed);
+        f.changed = false;
+        fc_store(&mut f, Err(()), 300);
+        assert_eq!(f.name, "a.example");
+        assert!(!f.changed);
+        assert_eq!(f.at, 300 - (HUB_FCRDNS_TTL - HUB_FCRDNS_NEG_TTL));
     }
 }

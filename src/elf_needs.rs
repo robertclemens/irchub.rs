@@ -9,16 +9,18 @@
 //! Each library is looked up where the loader would look ($LD_LIBRARY_PATH,
 //! /etc/ld.so.conf and its includes, the standard and multiarch directories)
 //! and its own ELF version-definition table (SHT_GNU_verdef) read: every
-//! required version must be defined.  Reads only, bounded, fail closed —
-//! anything that cannot be parsed counts as "not provided".
+//! required version must be defined.  Reads only, bounded.  A library that
+//! cannot be read or parsed counts as "not provided"; a needs LIST that cannot
+//! be parsed (or is over 1024 bytes) decides nothing: `check` says yes and the
+//! artifact's -selftest decides.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 pub const EN_NAME_MAX: usize = 63;
 pub const EN_DEFS_MAX: usize = 512;
 const EN_DIRS_MAX: usize = 64;
 const EN_DIR_MAX: usize = 255;
-const EN_CONF_FILES: usize = 32;
+const EN_CONF_FILES: usize = 128;
 const EN_FILE_MAX: u64 = 256 * 1024 * 1024;
 const EN_SECT_MAX: u64 = 4096;
 const EN_TABLE_MAX: u64 = 4 * 1024 * 1024; // verdef section; names are read one at a time
@@ -36,46 +38,167 @@ fn dir_add(ds: &mut Vec<String>, p: &str) {
     }
 }
 
-/// `*` / `?` match of one path component.
-fn wild(pat: &[u8], s: &[u8]) -> bool {
-    match (pat.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => wild(&pat[1..], s) || (!s.is_empty() && wild(pat, &s[1..])),
-        (Some(b'?'), Some(_)) => wild(&pat[1..], &s[1..]),
-        (Some(a), Some(b)) if a == b => wild(&pat[1..], &s[1..]),
-        _ => false,
+/// Matching steps one pattern component may spend, directory entries read
+/// and paths kept for one include pattern.
+const EN_GLOB_STEPS: u32 = 20_000;
+const EN_GLOB_ENTRIES: usize = 8192;
+const EN_GLOB_PATHS: usize = 256;
+
+/// One glob(3) bracket expression at the start of `pat` (`[abc]`, `[a-z]`,
+/// `[!x]`, `[^x]`, `\x` escapes).  None when it is not closed: the `[` is
+/// then an ordinary character, as in glob(3).  Else whether `c` matches and
+/// how many pattern bytes the expression takes.
+fn bracket(pat: &[u8], c: u8) -> Option<(bool, usize)> {
+    let mut i = 1;
+    let neg = matches!(pat.get(i), Some(b'!' | b'^'));
+    if neg {
+        i += 1;
+    }
+    let mut hit = false;
+    let mut first = true;
+    loop {
+        let mut lo = *pat.get(i)?;
+        if lo == b']' && !first {
+            return Some((hit != neg, i + 1));
+        }
+        first = false;
+        if lo == b'\\' {
+            i += 1;
+            lo = *pat.get(i)?;
+        }
+        i += 1;
+        if pat.get(i) == Some(&b'-') && pat.get(i + 1).is_some_and(|&h| h != b']') {
+            let mut hi = pat[i + 1];
+            i += 2;
+            if hi == b'\\' {
+                hi = *pat.get(i)?;
+                i += 1;
+            }
+            hit |= lo <= c && c <= hi;
+        } else {
+            hit |= lo == c;
+        }
     }
 }
 
-/// An ld.so.conf `include` pattern: wildcards in the last component only
-/// (`/etc/ld.so.conf.d/*.conf`), matches in sorted order as glob(3) gives.
-/// C uses glob(3) itself.
-fn glob_last(pat: &str) -> Vec<String> {
-    let Some((dir, base)) = pat.rsplit_once('/') else {
-        return Vec::new();
-    };
-    if !base.contains(['*', '?']) {
-        return if std::path::Path::new(pat).exists() {
-            vec![pat.to_string()]
-        } else {
-            Vec::new()
-        };
+/// Does `pat` hold a wildcard glob(3) would act on?
+fn has_magic(pat: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pat.len() {
+        match pat[i] {
+            b'*' | b'?' => return true,
+            b'[' if bracket(&pat[i..], 0).is_some() => return true,
+            b'\\' => i += 1,
+            _ => {}
+        }
+        i += 1;
     }
-    let dir = if dir.is_empty() { "/" } else { dir };
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| {
-                    wild(base.as_bytes(), n.as_bytes())
-                        && !(n.starts_with('.') && !base.starts_with('.'))
-                })
-                .map(|n| format!("{}/{n}", dir.trim_end_matches('/')))
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
+    false
+}
+
+/// `*` `?` `[..]` match of one path component, with a step budget.
+fn wild(pat: &[u8], s: &[u8], steps: &mut u32) -> bool {
+    if *steps == 0 {
+        return false;
+    }
+    *steps -= 1;
+    match pat.first() {
+        None => s.is_empty(),
+        Some(b'*') => {
+            let rest = &pat[1..];
+            (0..=s.len()).any(|i| wild(rest, &s[i..], steps))
+        }
+        Some(b'?') => !s.is_empty() && wild(&pat[1..], &s[1..], steps),
+        Some(b'[') => match (bracket(pat, s.first().copied().unwrap_or(0)), s.first()) {
+            (Some((hit, n)), Some(_)) => hit && wild(&pat[n..], &s[1..], steps),
+            (Some(_), None) => false,
+            (None, _) => s.first() == Some(&b'[') && wild(&pat[1..], &s[1..], steps),
+        },
+        Some(b'\\') if pat.len() > 1 => {
+            s.first() == Some(&pat[1]) && wild(&pat[2..], &s[1..], steps)
+        }
+        Some(a) => s.first() == Some(a) && wild(&pat[1..], &s[1..], steps),
+    }
+}
+
+/// The literal text of a component without wildcards (backslashes removed).
+fn unescape(c: &str) -> String {
+    let mut out = String::new();
+    let mut it = c.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\\' {
+            if let Some(n) = it.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
     out
+}
+
+/// An ld.so.conf `include` pattern expanded like glob(3) with no flags:
+/// wildcards (`*`, `?`, `[..]`) in any component, a hidden name only when the
+/// pattern starts with a dot, matches in sorted order.  Bounded: component
+/// matching steps, directory entries read and paths kept all have limits, and
+/// a pattern that runs over one yields what was found so far.
+fn glob_bounded(pat: &str) -> Vec<String> {
+    if !pat.starts_with('/') {
+        return Vec::new();
+    }
+    let mut cur = vec![String::new()];
+    let mut read = 0usize;
+    for part in pat.split('/').filter(|p| !p.is_empty()) {
+        let mut next = Vec::new();
+        if !has_magic(part.as_bytes()) {
+            let lit = unescape(part);
+            next.extend(cur.iter().map(|d| format!("{d}/{lit}")));
+        } else {
+            'dirs: for d in &cur {
+                let Ok(rd) = std::fs::read_dir(if d.is_empty() { "/" } else { d }) else {
+                    continue;
+                };
+                let mut names = Vec::new();
+                for e in rd.filter_map(Result::ok) {
+                    read += 1;
+                    if read > EN_GLOB_ENTRIES {
+                        break 'dirs;
+                    }
+                    let Ok(n) = e.file_name().into_string() else {
+                        continue;
+                    };
+                    let mut steps = EN_GLOB_STEPS;
+                    if (!n.starts_with('.') || part.starts_with('.'))
+                        && wild(part.as_bytes(), n.as_bytes(), &mut steps)
+                    {
+                        names.push(n);
+                    }
+                }
+                names.sort();
+                for n in names {
+                    if next.len() >= EN_GLOB_PATHS {
+                        break 'dirs;
+                    }
+                    next.push(format!("{d}/{n}"));
+                }
+            }
+        }
+        next.truncate(EN_GLOB_PATHS);
+        cur = next;
+        if cur.is_empty() {
+            return cur;
+        }
+    }
+    // A literal last component names a path that must exist (lstat).
+    if pat
+        .rsplit('/')
+        .next()
+        .is_some_and(|l| !has_magic(l.as_bytes()))
+    {
+        cur.retain(|p| std::fs::symlink_metadata(p).is_ok());
+    }
+    cur.sort();
+    cur
 }
 
 /// One ld.so.conf file: a directory per line, "include <glob>" one level down
@@ -85,15 +208,44 @@ fn conf_read(ds: &mut Vec<String>, path: &str, depth: u32, files: &mut usize) {
         return;
     }
     *files += 1;
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    for raw in text.lines() {
+    let mut bytes = BufReader::new(file).bytes().fuse();
+    loop {
+        // Match C's 512-byte buffer, including NUL and any newline.
+        let mut raw = [0u8; 512];
+        let mut len = 0;
+        for byte in bytes.by_ref() {
+            let Ok(byte) = byte else {
+                return;
+            };
+            if len < raw.len() {
+                raw[len] = byte;
+                len += 1;
+            }
+            if byte == b'\n' {
+                break;
+            }
+        }
+        if len == 0 {
+            break;
+        }
+        if len >= raw.len() || raw[..len].contains(&0) {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&raw[..len]) else {
+            continue;
+        };
         let line = raw
             .split('#')
             .next()
             .unwrap_or("")
-            .trim_matches([' ', '\t', '\r']);
+            .trim_start_matches([' ', '\t'])
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([' ', '\t']);
         if line.is_empty() {
             continue;
         }
@@ -113,7 +265,7 @@ fn conf_read(ds: &mut Vec<String>, path: &str, depth: u32, files: &mut usize) {
                     .filter(|p| p.len() <= EN_DIR_MAX)
             };
             if let Some(p) = pat {
-                for f in glob_last(&p) {
+                for f in glob_bounded(&p) {
                     conf_read(ds, &f, depth + 1, files);
                 }
             }
@@ -310,7 +462,7 @@ pub fn verdefs(path: &str) -> Option<Vec<String>> {
             // Just this name: up to EN_NAME_MAX + 1 bytes, never past the table.
             let take = (strsize - name).min(EN_NAME_MAX as u64 + 1);
             let s = read_at(&mut f, stroff + name, take, fsize)?;
-            let nm = &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())];
+            let nm = &s[..s.iter().position(|&c| c == 0).unwrap_or(0)];
             if flags & VER_FLG_BASE == 0
                 && !nm.is_empty()
                 && nm.len() <= EN_NAME_MAX
@@ -400,7 +552,132 @@ pub fn glibc() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn include_glob_matches_like_glob3() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("glob-XXXXXX")).unwrap();
+        let r = root.to_str().unwrap();
+        for d in ["a1/conf.d", "a2/conf.d", "b1/conf.d", "a1/.hid"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in [
+            "a1/conf.d/x.conf",
+            "a2/conf.d/y.conf",
+            "b1/conf.d/z.conf",
+            "a1/conf.d/.h.conf",
+        ] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        let got = |p: &str| glob_bounded(&format!("{r}/{p}"));
+        let at = |l: &[&str]| l.iter().map(|x| format!("{r}/{x}")).collect::<Vec<_>>();
+        assert_eq!(
+            got("a?/conf.d/*.conf"),
+            at(&["a1/conf.d/x.conf", "a2/conf.d/y.conf"])
+        );
+        assert_eq!(
+            got("[ab]1/conf.d/*.conf"),
+            at(&["a1/conf.d/x.conf", "b1/conf.d/z.conf"])
+        );
+        assert_eq!(got("[!a]*/conf.d/*.conf"), at(&["b1/conf.d/z.conf"]));
+        assert_eq!(got("a1/conf.d/.*.conf"), at(&["a1/conf.d/.h.conf"]));
+        assert_eq!(got("*/conf.d/x.conf"), at(&["a1/conf.d/x.conf"]));
+        assert_eq!(got("a1/conf.d/x.conf"), at(&["a1/conf.d/x.conf"]));
+        assert!(got("a1/conf.d/nope.conf").is_empty());
+        assert!(glob_bounded("relative/*").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn glob_matcher_is_bounded() {
+        let mut steps = EN_GLOB_STEPS;
+        assert!(wild(b"[a-c]x*", b"bxyz", &mut steps));
+        assert!(wild(b"[", b"[", &mut EN_GLOB_STEPS.clone()));
+        assert!(wild(b"\\*a", b"*a", &mut EN_GLOB_STEPS.clone()));
+        let pat = format!("{}b", "*a".repeat(60));
+        let name = "a".repeat(200);
+        let mut steps = EN_GLOB_STEPS;
+        assert!(!wild(pat.as_bytes(), name.as_bytes(), &mut steps));
+        assert_eq!(steps, 0);
+    }
+
+    #[test]
+    fn version_definition_requires_a_nul() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("verdef-XXXXXX")).unwrap();
+        let file = root.join("lib.so");
+        // Minimal LE ELF64 with a verdef section, one aux record and a string table.
+        let mut elf = vec![0u8; 220];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[40] = 64;
+        elf[58] = 64;
+        elf[60] = 2;
+        elf[68..72].copy_from_slice(&SHT_GNU_VERDEF.to_le_bytes()[..4]);
+        elf[88] = 192;
+        elf[96] = 28;
+        elf[104] = 1;
+        elf[108] = 1;
+        elf[152] = 220;
+        elf[198] = 1;
+        elf[204] = 20;
+        for (name, expected) in [(b"VER".as_slice(), vec![]), (b"VER\0", vec!["VER"])] {
+            elf[160] = name.len() as u8;
+            let mut data = elf.clone();
+            data.extend_from_slice(name);
+            std::fs::write(&file, data).unwrap();
+            assert_eq!(verdefs(file.to_str().unwrap()).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
+
+    #[test]
+    fn bounded_conf_lines() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+            .join("bounded-conf-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let conf = base.join("ld.so.conf");
+        std::fs::write(base.join("tail.conf"), "/included-tail\n").unwrap();
+        let check = |data: &[u8], expected: &[&str]| {
+            std::fs::write(&conf, data).unwrap();
+            let mut ds = Vec::new();
+            let mut files = 0;
+            conf_read(&mut ds, conf.to_str().unwrap(), 0, &mut files);
+            assert_eq!(ds, expected);
+        };
+        for tail in [
+            b"/tail\n/valid\n".as_slice(),
+            b"include tail.conf\n/valid\n",
+        ] {
+            let mut data = vec![b'x'; 511];
+            data.extend_from_slice(tail);
+            check(&data, &["/valid"]);
+        }
+        check(b"/before\n/bad\xff\n/after\n", &["/before", "/after"]);
+        check(b"/before\n/bad\0extra\n/after\n", &["/before", "/after"]);
+        check("/café\n".as_bytes(), &["/café"]);
+        check(b"/valid", &["/valid"]);
+        let mut data = b"/before\n".to_vec();
+        data.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+        check(&data, &["/before"]);
+        for newline in [false, true] {
+            for length in [510, 511, 512] {
+                let mut data = b"/boundary".to_vec();
+                data.resize(length, b' ');
+                if newline {
+                    data.push(b'\n');
+                }
+                let expected: &[&str] = if data.len() <= 511 {
+                    &["/boundary"]
+                } else {
+                    &[]
+                };
+                check(&data, expected);
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     /// EN-2: an `include` with a relative pattern is taken from the including
     /// file's directory, as ldconfig does; an absolute one as written.

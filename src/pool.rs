@@ -11,8 +11,8 @@
 use crate::consts::*;
 use crate::cstr::trunc_string;
 use crate::pool_rec::{
-    self, POOL_DEFAULT_NET, POOL_NET_ID_MAX, POOL_NET_NAME_MAX, POOL_UUID_LEN, PoolNet, PoolSrv,
-    PoolState,
+    self, POOL_AUTO_TS, POOL_DEFAULT_NET, POOL_NET_ID_MAX, POOL_NET_NAME_MAX,
+    POOL_TLS_DEFAULT_PORT, POOL_UUID_LEN, PoolNet, PoolSrv, PoolState, PoolTls, PoolTlsMode,
 };
 use crate::state::{ClientType, HubState, Lane, QueuedMsg, lww_next_ts};
 use crate::{mesh, queue, storage};
@@ -188,7 +188,8 @@ fn strike_live(state: &HubState, uuid: &str, who: &str, now: i64) -> bool {
         })
 }
 
-pub fn strikes_clear(state: &mut HubState, uuid: &str) {
+/// True when there was a strike entry to clear.
+pub fn strikes_clear(state: &mut HubState, uuid: &str) -> bool {
     let mut any = false;
     for p in state.pool_strikes.iter_mut().filter(|p| p.uuid == uuid) {
         *p = PoolStrikes::default();
@@ -197,6 +198,7 @@ pub fn strikes_clear(state: &mut HubState, uuid: &str) {
     if any {
         order_touch(state);
     }
+    any
 }
 
 fn active_bots(state: &HubState) -> usize {
@@ -261,13 +263,21 @@ fn report_apply(
     let Some(mut s) = srv_get(state, uuid).filter(|s| !s.deleted) else {
         return;
     };
+    if pool_rec::tls_kind_ok(kind) {
+        // 2.5.7 certificate-check report: its own path
+        // a bot's own frame has network empty and no id: this hub makes one; a
+        // peer's forward carries the id in the network field
+        let peer_id = if local { None } else { Some(network) };
+        tls_report_apply(state, from_fd, local, bot, who, &s, kind, server, peer_id);
+        return;
+    }
     let (mut net, _) = net_get(state, &s.net_id);
 
     if kind == "ok" {
-        if !local || network.is_empty() {
+        if network.is_empty() {
             return;
         }
-        if net.name.is_empty() {
+        if local && net.name.is_empty() {
             // The first bot to register names the network; then it is
             // locked (plan D6).  A +s admin can change it or add aliases.
             net.name = trunc_string(network, POOL_NET_NAME_MAX + 1);
@@ -280,8 +290,10 @@ fn report_apply(
                 );
             }
         }
-        if pool_rec::net_matches(&net, network) {
-            strikes_clear(state, uuid);
+        // the strikes were flooded to every hub, so the clear is too (a hub with
+        // none left has nothing to pass on: that ends it)
+        if pool_rec::net_matches(&net, network) && strikes_clear(state, uuid) {
+            strike_forward(state, from_fd, bot, uuid, kind, network, server);
         }
         return;
     }
@@ -289,11 +301,13 @@ fn report_apply(
         // NETWORK= is not ours, but a trusted bot on a verified server proved
         // the link (ircbot pool::netproof_*): usable, and the admin is told
         // how to make it plain.  Noted once per name, never a strike.
-        if !local || network.is_empty() || pool_rec::net_matches(&net, network) {
+        if network.is_empty() || pool_rec::net_matches(&net, network) {
             return;
         }
-        strikes_clear(state, uuid);
-        if !linked_noted(state, uuid, network) {
+        if strikes_clear(state, uuid) {
+            strike_forward(state, from_fd, bot, uuid, kind, network, server);
+        }
+        if local && !linked_noted(state, uuid, network) {
             crate::hlog_warning!(
                 "[POOL] Server {} ({uuid}) says NETWORK={network}, but {who} proved it linked to {}; \
                  to accept that name: server network set alias={}{}{network}\n",
@@ -328,16 +342,25 @@ fn report_apply(
     }
     s.state = PoolState::WrongNet;
     s.seen = trunc_string(network, POOL_NET_NAME_MAX + 1);
-    if srv_put(state, &s) {
-        crate::stats::pool_flagged();
-        crate::hlog_warning!(
-            "[POOL] Server {} ({uuid}) flagged wrong network: NETWORK={}, expected {} ({n} bot{}); 'server clear' or a network alias undoes it\n",
-            s.host,
-            if network.is_empty() { "none" } else { network },
-            net.name,
-            if n == 1 { "" } else { "s" }
-        );
+    if !srv_put(state, &s) {
+        // keep the strikes so the next report retries; say so once per new
+        // strike, not on every repeat of a permanent failure
+        if added {
+            crate::hlog_warning!(
+                "[POOL] Could not store the wrong-network flag for server {} ({uuid}); will retry on the next report\n",
+                s.host
+            );
+        }
+        return;
     }
+    crate::stats::pool_flagged();
+    crate::hlog_warning!(
+        "[POOL] Server {} ({uuid}) flagged wrong network: NETWORK={}, expected {} ({n} bot{}); 'server clear' or a network alias undoes it\n",
+        s.host,
+        if network.is_empty() { "none" } else { network },
+        net.name,
+        if n == 1 { "" } else { "s" }
+    );
     strikes_clear(state, uuid);
 }
 
@@ -395,8 +418,12 @@ pub fn peer_report(state: &mut HubState, ci: usize, payload: &str) {
     if c.typ != ClientType::Hub || !c.authenticated {
         return;
     }
-    let Some(f) = report_fields(payload, 64 + POOL_UUID_LEN + POOL_NET_NAME_MAX + 320, 5)
-        .filter(|f| crate::access::uuid_shape(f[0]) && report_shape_ok(f[1], f[3], f[4]))
+    let Some(f) =
+        report_fields(payload, 64 + POOL_UUID_LEN + POOL_NET_NAME_MAX + 320, 5).filter(|f| {
+            crate::access::uuid_shape(f[0])
+                && report_shape_ok(f[1], f[3], f[4])
+                && (!pool_rec::tls_kind_ok(f[2]) || tls_rpt_id_ok(f[3]))
+        })
     else {
         crate::hlog_warning!(
             "[POOL] Ignored a malformed server report forwarded by {}\n",
@@ -425,8 +452,6 @@ pub fn link_word_ok(w: &str) -> bool {
     matches!(w, "connecting" | "up" | "down" | "idle")
 }
 
-/// hub_pool_irc_link(): CMD_BOT_IRC_LINK, `<net_id>|<entry_uuid>|<link>|<vs>`:
-/// store the bot's link state; true when it changed.
 /// hub_pool_irc_src(): CMD_BOT_IRC_SRC -- store the bot's IRC source (its
 /// vhost, canonical; "-" = none); true when it changed.
 pub fn irc_src(state: &mut HubState, ci: usize, payload: &str) -> bool {
@@ -458,6 +483,8 @@ pub fn irc_src(state: &mut HubState, ci: usize, payload: &str) -> bool {
     true
 }
 
+/// hub_pool_irc_link(): CMD_BOT_IRC_LINK, `net|entry|link|network|why`:
+/// store the bot's link state; true when it changed.
 pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let c = &state.clients[ci];
     if c.typ != ClientType::Bot || !c.authenticated {
@@ -504,7 +531,9 @@ pub fn irc_link(state: &mut HubState, ci: usize, payload: &str) -> bool {
     c.bot_irc_entry = ent.to_string();
     c.bot_irc_link = f[2].to_string();
     c.bot_irc_network = net.to_string();
-    if changed && !ent.is_empty() && !net.is_empty() && f[2] == "up" {
+    // every up report, not only a changed one: the entry or the network name may
+    // have been missing the first time
+    if !ent.is_empty() && !net.is_empty() && f[2] == "up" {
         learn_from_link(state, ci, ent, net);
     }
     if changed {
@@ -551,7 +580,15 @@ fn chan_name_ok(s: &[u8]) -> bool {
             .all(|&c| c > 0x20 && c != 0x7f && c != b',' && c != b':')
 }
 
-/// CMD_BOT_CHAN_STATE / j|: every token valid or the list is refused whole.
+/// A payload is read lossily here (bad bytes become U+FFFD); the C hub drops a
+/// name that is ill-formed UTF-8 or holds U+FFFD, so both leave that entry out
+/// (`chan_state_clean`) and never hold different text.
+fn name_utf8_ok(s: &[u8]) -> bool {
+    !s.windows(3).any(|w| w == [0xef, 0xbf, 0xbd])
+}
+
+/// CMD_BOT_CHAN_STATE / j|: every token well formed or the list is refused whole.
+/// A name that is not UTF-8 is well formed here; `chan_state_clean` drops it.
 pub fn chan_state_ok(s: &str) -> bool {
     if s.len() >= CHAN_STATE_MAX {
         return false;
@@ -599,16 +636,40 @@ pub fn chan_state_ok(s: &str) -> bool {
     true
 }
 
+/// hub_chan_state_clean(): a `chan_state_ok` list without the entries whose
+/// channel name is not UTF-8 (CL-12), so C and Rust hubs hold the same text.
+/// "~N" (channels not listed) stays as it is.
+pub fn chan_state_clean(s: &str) -> String {
+    let mut out = String::new();
+    for t in s.split(',') {
+        let tb = t.as_bytes();
+        let name: &[u8] = match tb.first() {
+            Some(b'-') => &tb[1..tb.iter().position(|&c| c == b':').unwrap_or(1).max(1)],
+            Some(b'@' | b'%') => &tb[1..],
+            Some(b'+') if tb.len() > 2 && b"#&+!".contains(&tb[1]) => &tb[1..],
+            _ => tb,
+        };
+        if tb.first() == Some(&b'~') || name_utf8_ok(name) {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(t);
+        }
+    }
+    out
+}
+
 /// hub_bot_chan_state(): keep a bot's channel list; true when it changed.
 pub fn bot_chan_state(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let c = &state.clients[ci];
     if c.typ != ClientType::Bot || !c.authenticated || !chan_state_ok(payload) {
         return false;
     }
-    if c.bot_chan_state == payload {
+    let clean = chan_state_clean(payload);
+    if c.bot_chan_state == clean {
         return false;
     }
-    state.clients[ci].bot_chan_state = payload.to_string();
+    state.clients[ci].bot_chan_state = clean;
     true
 }
 
@@ -667,37 +728,63 @@ fn view_add(
 /// The view text's byte cap (C `text[]`).
 const VIEW_CAP: usize = (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_VIEW_LINE_MAX + 16;
 
+/// One authoritative IRC-link row per bot uuid: this hub's own bot, else the
+/// newest roster row (a later row wins a tie).  Every view of the load (the
+/// console list, the up/idle counts) reads this selection, filtered after.
+struct LinkRow<'a> {
+    uuid: &'a str,
+    link: &'a str,
+    entry: &'a str,
+    server: &'a str,
+    at: i64,
+    local: bool,
+}
+
+fn link_rows(state: &HubState) -> Vec<LinkRow<'_>> {
+    let cap = MAX_BOT_ROSTER + MAX_BOTS;
+    let now = crate::cstr::now();
+    let mut rows: Vec<LinkRow> = Vec::new();
+    for c in &state.clients {
+        if c.typ != ClientType::Bot || !c.authenticated || c.retiring || c.superseded {
+            continue;
+        }
+        if rows.len() < cap && !rows.iter().any(|r| r.uuid == c.id) {
+            rows.push(LinkRow {
+                uuid: &c.id,
+                link: &c.bot_irc_link,
+                entry: &c.bot_irc_entry,
+                server: &c.bot_server,
+                at: now,
+                local: true,
+            });
+        }
+    }
+    for r in &state.roster {
+        let row = LinkRow {
+            uuid: &r.bot_uuid,
+            link: &r.irc_link,
+            entry: &r.irc_entry,
+            server: &r.server,
+            at: r.reported_at,
+            local: false,
+        };
+        if let Some(i) = rows.iter().position(|x| x.uuid == r.bot_uuid) {
+            if !rows[i].local && r.reported_at >= rows[i].at {
+                rows[i] = row;
+            }
+        } else if rows.len() < cap {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 /// The view text; None when it would not fit.
 fn view_build(state: &HubState) -> Option<String> {
     let vcap = MAX_BOT_ROSTER + MAX_BOTS;
     let mut v: Vec<ViewBot> = Vec::new();
-    let now = crate::cstr::now();
-    for c in &state.clients {
-        if c.typ == ClientType::Bot && c.authenticated && !c.retiring && !c.bot_irc_link.is_empty()
-        {
-            view_add(
-                &mut v,
-                vcap,
-                &c.id,
-                &c.bot_irc_entry,
-                &c.bot_irc_link,
-                &c.bot_server,
-                now,
-            );
-        }
-    }
-    for r in &state.roster {
-        if !r.irc_link.is_empty() {
-            view_add(
-                &mut v,
-                vcap,
-                &r.bot_uuid,
-                &r.irc_entry,
-                &r.irc_link,
-                &r.server,
-                r.reported_at,
-            );
-        }
+    for r in link_rows(state).iter().filter(|r| !r.link.is_empty()) {
+        view_add(&mut v, vcap, r.uuid, r.entry, r.link, r.server, r.at);
     }
     // Distinct real servers (the 004 names) with the bots up on each, and
     // the server index of every bot that is up.
@@ -789,9 +876,11 @@ fn view_build(state: &HubState) -> Option<String> {
 
 /// s an input must hold still before a recompute.
 const ORDER_DEBOUNCE: i64 = 2;
+/// s the first unapplied change may wait at most (CL-10).
+const ORDER_MAXWAIT: i64 = 15;
 /// s between full looks with no event at all (HP-3).
 const ORDER_BACKSTOP: i64 = 1800;
-/// s up before an unset maxperhost is written.
+/// s the server and bot set holds still before an unset maxperhost is written.
 const MPH_SETTLE: i64 = 300;
 /// hosts kept for the console / the log.
 const MPH_HOSTS_MAX: usize = 16;
@@ -844,9 +933,21 @@ pub struct OrderState {
     pub orders: Vec<OrderOut>,
     pub caps: Caps,
     input: u64,
-    input_at: i64,
+    /// monotonic ms of the last input change: a wall-clock step must not
+    /// hold a recompute (C `g_order_input_ms`)
+    input_ms: i64,
+    /// false = never: the monotonic clock can be small after boot
+    input_set: bool,
+    /// M-24: when the server set and the bot set last changed, monotonic s
+    /// (0 = not yet seen), and the set's signature
+    set_at: i64,
+    set_sig: u64,
+    /// a unit test sets it: milliseconds standing in for the monotonic clock
+    mono_force_ms: i64,
     /// C `g_order_dirty` inverted (a fresh state is dirty).
     clean: bool,
+    /// monotonic ms of the first change not yet applied (C `g_order_dirty_ms`)
+    dirty_ms: i64,
     last_tick: i64,
     /// HP-3 (C `g_touch` / `g_touch_seen`): bumped by `order_touch`; the
     /// tick looks again while it differs from what it last saw.  `looked`
@@ -867,6 +968,7 @@ struct OrdSrv {
     max: i32,
 }
 
+#[derive(Clone)]
 struct OrdBot {
     uuid: String,
     origin: String,
@@ -945,8 +1047,13 @@ fn ord_siblings(a: &OrdBot, b: &OrdBot) -> bool {
 }
 
 /// An address as maxperhost counts it: IPv6 as its /64, IPv4 as is; "" for
-/// anything else.
-fn ord_addr_key(ip: &str) -> String {
+/// anything else.  A loopback address (a hub that does not know its public
+/// address) names no host across hubs: it is told apart per hub (`hub` is the
+/// uuid of the hub that sees the bot).
+fn ord_addr_key(ip: &str, hub: &str) -> String {
+    if crate::addr::ip_is_loopback(ip) {
+        return format!("loopback@{}", hub.chars().take(8).collect::<String>());
+    }
     if ip.parse::<std::net::Ipv4Addr>().is_ok() {
         return ip.to_string();
     }
@@ -969,11 +1076,14 @@ fn ord_src(state: &HubState, bot_uuid: &str) -> String {
         .iter()
         .find(|c| c.typ == ClientType::Bot && c.authenticated && !c.retiring && c.id == bot_uuid)
     {
-        return ord_addr_key(if c.bot_irc_src.is_empty() {
-            state.bot_addr(c)
-        } else {
-            &c.bot_irc_src
-        });
+        return ord_addr_key(
+            if c.bot_irc_src.is_empty() {
+                state.bot_addr(c)
+            } else {
+                &c.bot_irc_src
+            },
+            &state.hub_uuid,
+        );
     }
     let mut out = String::new();
     let mut at = 0;
@@ -982,9 +1092,13 @@ fn ord_src(state: &HubState, bot_uuid: &str) -> String {
             continue;
         }
         at = r.reported_at;
-        out = ord_addr_key(if r.src.is_empty() { &r.ip } else { &r.src });
+        out = ord_addr_key(if r.src.is_empty() { &r.ip } else { &r.src }, &r.hub_uuid);
     }
     out
+}
+
+fn ord_group_key(bot: &OrdBot, group: usize) -> &str {
+    if group == 0 { &bot.origin } else { &bot.src }
 }
 
 /// The maxperhost an unset network gets: the least that places every bot,
@@ -995,17 +1109,28 @@ fn ord_need(bots: &[OrdBot], ns: usize) -> i32 {
     if ns == 0 {
         return 1;
     }
-    for b in 0..bots.len() {
-        // counted at the first bot of its origin
-        if (0..b).any(|o| ord_siblings(&bots[o], &bots[b])) {
-            continue;
+    for group in 0..2 {
+        for bot in bots {
+            let key = ord_group_key(bot, group);
+            if key.is_empty() {
+                continue;
+            }
+            let count = bots
+                .iter()
+                .filter(|other| ord_group_key(other, group) == key)
+                .count();
+            need = need.max(count.div_ceil(ns));
         }
-        let c = (0..bots.len())
-            .filter(|&o| o == b || ord_siblings(&bots[o], &bots[b]))
-            .count();
-        need = need.max(c.div_ceil(ns));
     }
     need.min(pool_rec::POOL_MAX_MAX as usize) as i32
+}
+
+fn ord_auto(state: &HubState) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("IRCHUB_TEST_POOL_MPH").is_some() {
+        return false;
+    }
+    state.maxperhost_ts == 0
 }
 
 /// The hub's maxperhost: (value, set) - set when hs|maxperhost is stamped;
@@ -1440,31 +1565,45 @@ fn ord_caps(state: &mut HubState, inp: &OrdIn) {
             c.over += load[s] - i64::from(sv.max);
         }
     }
-    for b in 0..bots.len() {
-        if (0..b).any(|o| ord_siblings(&bots[o], &bots[b])) {
-            continue; // counted at its first bot
+    for bot in bots.iter().filter(|b| b.first.is_none()) {
+        c.unplaced += 1;
+        if bot.origin.is_empty() && bot.src.is_empty() {
+            c.unplaced_nohost += 1;
         }
-        let group: Vec<usize> = (0..bots.len())
-            .filter(|&o| o == b || ord_siblings(&bots[o], &bots[b]))
-            .collect();
-        let cnt = group.len() as i64;
-        let unpl = group.iter().filter(|&&o| bots[o].first.is_none()).count() as i64;
-        c.unplaced += unpl;
-        // named by its IRC-visible host, else the address it dials from
-        let label = if bots[b].origin.is_empty() {
-            &bots[b].src
-        } else {
-            &bots[b].origin
-        };
-        if (cnt > ns as i64 || unpl > 0) && c.hosts.len() < MPH_HOSTS_MAX && !label.is_empty() {
-            c.hosts.push(CapHost {
-                origin: label.clone(),
-                bots: cnt,
-                unplaced: unpl,
-                servers: ns as i64,
-            });
-        } else if unpl > 0 && label.is_empty() {
-            c.unplaced_nohost += unpl;
+    }
+    // Host and source groups overlap but are not equivalence classes.
+    for group in 0..2 {
+        for (b, bot) in bots.iter().enumerate() {
+            let label = ord_group_key(bot, group);
+            if label.is_empty()
+                || bots[..b]
+                    .iter()
+                    .any(|other| ord_group_key(other, group) == label)
+            {
+                continue;
+            }
+            let count = bots
+                .iter()
+                .filter(|other| ord_group_key(other, group) == label)
+                .count() as i64;
+            let unpl = bots
+                .iter()
+                .filter(|other| ord_group_key(other, group) == label && other.first.is_none())
+                .count() as i64;
+            if (count > ns as i64 || unpl > 0)
+                && c.hosts.len() < MPH_HOSTS_MAX
+                && !c
+                    .hosts
+                    .iter()
+                    .any(|h| h.origin == label && h.bots == count && h.unplaced == unpl)
+            {
+                c.hosts.push(CapHost {
+                    origin: label.into(),
+                    bots: count,
+                    unplaced: unpl,
+                    servers: ns as i64,
+                });
+            }
         }
     }
     let prev = &state.pool_order.caps;
@@ -1511,19 +1650,77 @@ fn ord_caps(state: &mut HubState, inp: &OrdIn) {
     state.pool_order.caps = c;
 }
 
-/// An unset maxperhost, once this hub has been up MPH_SETTLE (its config has
-/// synced): stamped at the value that places every bot now, so later bots
-/// do not raise it.  Every hub computes the same value from the same input;
-/// a tie keeps the greater.
-fn ord_mph_settle(state: &mut HubState, now: i64, ns: usize, nb: usize, need: i32) {
-    if state.maxperhost_ts > 0 || ns == 0 || nb == 0 || now - state.hub_started < MPH_SETTLE {
+/// The monotonic clock in ms (a test may force it).
+fn ord_mono_ms(state: &HubState) -> i64 {
+    if state.pool_order.mono_force_ms != 0 {
+        state.pool_order.mono_force_ms
+    } else {
+        crate::cstr::mono_ms()
+    }
+}
+
+/// C `ord_mono_s`: the monotonic clock in seconds.
+fn ord_mono_s(state: &HubState) -> i64 {
+    ord_mono_ms(state) / 1000
+}
+
+/// C `ord_set_sig`: servers and bots by uuid only (not seats, strikes,
+/// weights), order independent.
+fn ord_set_sig(srv: &[OrdSrv], bots: &[OrdBot]) -> u64 {
+    let mut x = 0u64;
+    for s in srv {
+        x ^= fnv64(fnv64(14695981039346656037, "s"), &s.uuid);
+    }
+    for b in bots {
+        x ^= fnv64(fnv64(14695981039346656037, "b"), &b.uuid);
+    }
+    x ^ ((srv.len() as u64) << 32) ^ (bots.len() as u64)
+}
+
+/// C `ord_set_note`.
+fn ord_set_note(os: &mut OrderState, sig: u64, mono_s: i64) {
+    if os.set_at == 0 || sig != os.set_sig {
+        os.set_sig = sig;
+        os.set_at = if mono_s != 0 { mono_s } else { 1 };
+    }
+}
+
+/// An unset maxperhost, once the server set and the bot set have held still
+/// for MPH_SETTLE (monotonic): stamped at the value that places every bot,
+/// worked out without the servers a bot has only struck (a reported-wrong
+/// server is a passing state), so later bots do not raise it.  Stamped
+/// POOL_AUTO_TS like the automatic TLS value: an admin's value, set at any
+/// time, is newer and always wins.  Once stored it stays.
+fn ord_mph_settle(state: &mut HubState, mono_s: i64, srv: &[OrdSrv], bots: &[OrdBot]) {
+    let (ns, nb) = (srv.len(), bots.len());
+    if !ord_auto(state)
+        || ns == 0
+        || nb == 0
+        || state.pool_order.caps.unplaced != 0
+        || state.pool_order.set_at == 0
+        || mono_s - state.pool_order.set_at < MPH_SETTLE
+    {
         return;
     }
-    #[cfg(feature = "test-hooks")]
-    if std::env::var_os("IRCHUB_TEST_POOL_MPH").is_some() {
+    let mut clean: Vec<OrdBot> = bots.to_vec();
+    for b in &mut clean {
+        b.struck.iter_mut().for_each(|x| *x = false);
+    }
+    let mut need = ord_need(&clean, ns);
+    loop {
+        ord_compute(srv, &mut clean, need);
+        if clean.iter().all(|b| b.first.is_some()) {
+            break;
+        }
+        if need >= pool_rec::POOL_MAX_MAX {
+            return;
+        }
+        need += 1;
+    }
+    if !crate::revoke::gsetting_set_auto(state, "maxperhost", need) {
         return;
     }
-    crate::revoke::gsetting_set(state, "maxperhost", need);
+    state.pool_order.caps.mph_set = true;
     if let Some(line) = crate::revoke::gsetting_format(state, "maxperhost") {
         crate::mesh::broadcast_sync_to_peers(state, &line, -1);
     }
@@ -1541,14 +1738,31 @@ fn ord_mph_settle(state: &mut HubState, now: i64, ns: usize, nb: usize, need: i3
 /// changed (the caller pushes configs).
 fn ord_refresh(state: &mut HubState, now: i64) -> bool {
     let mut inp = ord_inputs(state, now);
+    let mono_ms = ord_mono_ms(state);
+    let mono_s = mono_ms / 1000;
     let os = &mut state.pool_order;
+    ord_set_note(os, ord_set_sig(&inp.srv, &inp.bots), mono_s);
+    // CL-10: a change that never holds still for ORDER_DEBOUNCE must not keep
+    // the orders stale for ever: ORDER_MAXWAIT s after the first unapplied
+    // change the recompute runs anyway.
+    let force = os.input_set && !os.clean && mono_ms - os.dirty_ms >= ORDER_MAXWAIT * 1000;
     if inp.digest != os.input {
+        if os.clean || !os.input_set {
+            os.dirty_ms = mono_ms;
+        }
         os.input = inp.digest;
-        os.input_at = now;
+        os.input_ms = mono_ms;
+        os.input_set = true;
         os.clean = false;
+        if !force {
+            return false;
+        }
+    } else if os.input_set && !force && mono_ms - os.input_ms < ORDER_DEBOUNCE * 1000 {
         return false;
     }
-    if os.clean || now - os.input_at < ORDER_DEBOUNCE {
+    if os.clean {
+        os.caps.mph_set = inp.mph_set;
+        ord_mph_settle(state, mono_s, &inp.srv, &inp.bots);
         return false;
     }
     os.clean = true;
@@ -1556,6 +1770,15 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
     let mut next: Vec<OrderOut> = Vec::new();
     if ns > 0 {
         ord_compute(&inp.srv, &mut inp.bots, inp.mph);
+        // The independent groups give a lower bound. Verify actual placement
+        // before settling an automatic cap.
+        if ord_auto(state) {
+            while inp.mph < pool_rec::POOL_MAX_MAX && inp.bots.iter().any(|b| b.first.is_none()) {
+                inp.mph += 1;
+                ord_compute(&inp.srv, &mut inp.bots, inp.mph);
+            }
+            inp.need = inp.mph;
+        }
         let (srv, bots) = (&inp.srv, &inp.bots);
         let nb = bots.len();
         for b in 0..nb {
@@ -1598,7 +1821,7 @@ fn ord_refresh(state: &mut HubState, now: i64) -> bool {
             });
         }
         ord_caps(state, &inp);
-        ord_mph_settle(state, now, ns, inp.bots.len(), inp.need);
+        ord_mph_settle(state, mono_s, &inp.srv, &inp.bots);
     } else {
         state.pool_order.caps = Caps::default();
     }
@@ -1631,8 +1854,16 @@ pub fn order_tick(state: &mut HubState, now: i64) {
         return;
     }
     state.pool_order.last_tick = now;
+    tls_tick(state, now); // 2.5.7: the automatic verify, once a run of passes is old enough
     let os = &state.pool_order;
-    let mut look = !os.clean
+    let settle_due = ord_auto(state)
+        && os.caps.servers > 0
+        && os.caps.bots > 0
+        && os.caps.unplaced == 0
+        && os.set_at != 0
+        && ord_mono_s(state) - os.set_at >= MPH_SETTLE;
+    let mut look = settle_due
+        || !os.clean
         || !os.looked
         || os.touch != os.touch_seen
         || now - os.full_at >= ORDER_BACKSTOP
@@ -1730,7 +1961,7 @@ fn order_out<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a OrderOut> {
 }
 
 /// hub_pool_order_line(): the R| value of a bot (the order it keeps to,
-/// empty when unplaced), None when it has none.
+/// empty list when there are no current candidates), None when it has none.
 pub fn order_line<'a>(state: &'a HubState, bot_uuid: &str) -> Option<&'a str> {
     order_out(state, bot_uuid).map(|o| o.line.as_str())
 }
@@ -1921,71 +2152,88 @@ pub fn bot_origin(state: &HubState, bot_uuid: &str) -> String {
 pub struct Rebalance {
     pub active: bool,
     pub waves: i64,
+    pub queued: i64,
     pub moved: i64,
     pub wave: Vec<String>,
     pub wave_at: i64,
+    pub retry_at: i64,
     pub by: String,
-    /// moved once already: never again this run
+    /// requested once: never again this run
     pub done: Vec<String>,
     /// the wave took unplaced bots off IRC (plan §12)
     pub leave_wave: bool,
 }
 
-/// CMD_BOT_MOVE to our bot `uuid` (a pool bot): true when it was ours.
-fn bot_move_local(state: &mut HubState, uuid: &str) -> bool {
+#[derive(PartialEq, Eq)]
+enum LocalMove {
+    Missing,
+    Queued,
+    Failed,
+}
+
+/// A local queue failure must not be mistaken for an absent bot or a queued move.
+fn bot_move_local(state: &mut HubState, uuid: &str) -> LocalMove {
     for ci in state.bot_clients() {
         let c = &state.clients[ci];
         if c.superseded || c.retiring || c.id != uuid {
             continue;
         }
-        // the bot's own uuid: a frame with an empty payload never reaches its
-        // dispatch
         let id = c.id.clone();
-        if let Some(m) = QueuedMsg::new(CMD_BOT_MOVE, Lane::Urgent, id.as_bytes()) {
-            queue::enqueue(&mut state.clients[ci], m);
+        if let Some(m) = QueuedMsg::new(CMD_BOT_MOVE, Lane::Urgent, id.as_bytes())
+            && queue::enqueue(&mut state.clients[ci], m)
+        {
+            return LocalMove::Queued;
         }
-        return true;
+        return LocalMove::Failed;
     }
-    false
+    LocalMove::Missing
 }
 
-fn bot_move_flood(state: &mut HubState, skip: Option<usize>, payload: &str) {
+fn bot_move_flood(state: &mut HubState, skip: Option<usize>, payload: &str) -> bool {
+    let mut sent = false;
     for pi in state.peer_clients() {
-        if Some(pi) != skip && crate::mesh::peer_version_level(state, pi) == 2 {
-            queue::send_urgent(&mut state.clients[pi], CMD_BOT_MOVE, payload);
+        if Some(pi) != skip
+            && crate::mesh::peer_version_level(state, pi) == 2
+            && queue::send_urgent(&mut state.clients[pi], CMD_BOT_MOVE, payload)
+        {
+            sent = true;
         }
     }
+    sent
 }
 
-/// Move one bot, wherever it is linked.
-fn bot_move(state: &mut HubState, uuid: &str) {
-    if bot_move_local(state, uuid) {
-        return;
+/// A queued remote request is not a confirmation that its bot moved.
+fn bot_move(state: &mut HubState, uuid: &str) -> bool {
+    let local = bot_move_local(state, uuid);
+    if local != LocalMove::Missing {
+        return local == LocalMove::Queued;
     }
     let Some(id) = crate::crypto::gen_uuid_v4() else {
-        return;
+        return false;
     };
     let payload = format!("{id}|{}|{uuid}", crate::cstr::now());
     crate::opflow::forward_seen_check_and_add(state, &id);
-    bot_move_flood(state, None, &payload);
+    bot_move_flood(state, None, &payload)
 }
 
 /// CMD_BOT_MOVE from a peer: our bot moves, else it is passed on.
 pub fn peer_bot_move(state: &mut HubState, ci: usize, payload: &str) {
     let f: Vec<&str> = payload.split('|').collect();
-    let ok = f.len() >= 3
+    let ok = f.len() == 3
         && !f[0].is_empty()
         && f[0].len() < 64
         && f[1].len() < 24
         && f[2].len() < 64
         && crate::upgrade::plan_field_ok(f[0])
-        && crate::cstr::is_uuid(f[2]);
-    if !ok {
+        && crate::cstr::is_uuid(f[2])
+        && !f[1].is_empty()
+        && f[1].bytes().all(|b| b.is_ascii_digit());
+    let ts = if ok { f[1].parse::<i64>().ok() } else { None };
+    let Some(ts) = ts else {
         let ip = state.clients[ci].ip.clone();
         crate::hlog_warning!("[HUB] Malformed BOT_MOVE from peer {ip}\n");
         return;
-    }
-    let ts = crate::cstr::atoll(f[1]);
+    };
     let age = if ts > 0 { crate::cstr::now() - ts } else { 0 };
     if ts <= 0 || !(-CFG_RESYNC_TTL..=CFG_RESYNC_TTL).contains(&age) {
         return;
@@ -1993,8 +2241,12 @@ pub fn peer_bot_move(state: &mut HubState, ci: usize, payload: &str) {
     if crate::opflow::forward_seen_check_and_add(state, f[0]) {
         return;
     }
-    if !bot_move_local(state, f[2]) {
-        bot_move_flood(state, Some(ci), payload);
+    match bot_move_local(state, f[2]) {
+        LocalMove::Missing => {
+            bot_move_flood(state, Some(ci), payload);
+        }
+        LocalMove::Failed => crate::hlog_warning!("[POOL] Could not queue move for {}\n", f[2]),
+        LocalMove::Queued => {}
     }
 }
 
@@ -2016,6 +2268,17 @@ fn order_unplaced(state: &HubState, uuid: &str) -> bool {
     order_first(state, uuid).is_some_and(|f| f.0.is_empty())
 }
 
+fn rebalance_confirmed(state: &HubState, uuid: &str) -> bool {
+    let Some((first, _, _)) = order_first(state, uuid) else {
+        return false;
+    };
+    let (link, entry) = bot_link(state, uuid);
+    if first.is_empty() {
+        return !link.is_empty() && link != "up";
+    }
+    link == "up" && entry == first
+}
+
 fn rebalance_up_count(state: &HubState) -> usize {
     order_bots(state)
         .iter()
@@ -2029,16 +2292,17 @@ fn rebalance_up_count(state: &HubState) -> usize {
 /// REBALANCE_WAVE_WAIT) and a pace gap has passed.  Only the hub where it
 /// was typed drives it; it ends there with that hub.
 pub fn rebalance_tick(state: &mut HubState, now: i64) {
-    if !state.rebalance.active {
+    if !state.rebalance.active || now < state.rebalance.retry_at {
         return;
     }
     let gap = net_get(state, POOL_DEFAULT_NET).0.pace_gap;
     if !state.rebalance.wave.is_empty() {
         // back = up on its first server again (an unplaced bot: off IRC)
-        let back = state.rebalance.wave.iter().all(|u| {
-            !rebalance_off_first(state, u)
-                && (bot_link(state, u).0 == "up" || order_unplaced(state, u))
-        });
+        let back = state
+            .rebalance
+            .wave
+            .iter()
+            .all(|u| rebalance_confirmed(state, u));
         let since = now - state.rebalance.wave_at;
         // after bots left, the orders that open up need a recompute and a push
         let settle = if state.rebalance.leave_wave {
@@ -2049,6 +2313,12 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
         if since < i64::from(gap) || since < settle || (!back && since < REBALANCE_WAVE_WAIT) {
             return;
         }
+        state.rebalance.moved += state
+            .rebalance
+            .wave
+            .iter()
+            .filter(|u| rebalance_confirmed(state, u))
+            .count() as i64;
         state.rebalance.wave.clear();
     }
     let ids = order_bots(state);
@@ -2085,17 +2355,22 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
     if wave.is_empty() {
         let rb = &state.rebalance;
         crate::hlog_info!(
-            "[POOL] Rebalance by {} done: {} bot{} moved in {} wave{}\n",
+            "[POOL] Rebalance by {} done: {} of {} queued moves confirmed in {} wave{}\n",
             rb.by,
             rb.moved,
-            if rb.moved == 1 { "" } else { "s" },
+            rb.queued,
             rb.waves,
             if rb.waves == 1 { "" } else { "s" }
         );
         state.rebalance.active = false;
         return;
     }
-    for u in &wave {
+    wave.retain(|u| {
+        if !bot_move(state, u) {
+            crate::hlog_warning!("[POOL] Could not queue move for {u}\n");
+            state.rebalance.retry_at = now + 2;
+            return false;
+        }
         let who = state.who('b', u);
         if state.rebalance.leave_wave {
             crate::hlog_info!(
@@ -2108,15 +2383,17 @@ pub fn rebalance_tick(state: &mut HubState, now: i64) {
                 state.rebalance.waves + 1
             );
         }
-        bot_move(state, u);
         if state.rebalance.done.len() < MAX_BOTS {
             state.rebalance.done.push(u.clone());
         }
+        true
+    });
+    if !wave.is_empty() {
+        state.rebalance.queued += wave.len() as i64;
+        state.rebalance.waves += 1;
+        state.rebalance.wave_at = now;
     }
-    state.rebalance.moved += wave.len() as i64;
-    state.rebalance.waves += 1;
     state.rebalance.wave = wave;
-    state.rebalance.wave_at = now;
 }
 
 /// hub_pool_view_text(): the view text (E| lines) for the console.
@@ -2124,67 +2401,21 @@ pub fn view_text(state: &HubState) -> Option<String> {
     view_build(state)
 }
 
-/// hub_pool_link_counts(): bots up on IRC (local, then roster rows not
-/// already counted), and of those the ones whose link maps to a pool entry
-/// (network show: why no name was learned yet).  Returns (up, on_pool).
+/// hub_pool_link_counts(): bots up on IRC (one row per bot, `link_rows`), and
+/// of those the ones whose link maps to a pool entry (network show: why no
+/// name was learned yet).  Returns (up, on_pool).
 pub fn link_counts(state: &HubState) -> (usize, usize) {
-    let cap = MAX_BOT_ROSTER + MAX_BOTS;
-    let mut seen: Vec<&str> = Vec::new();
     let (mut up, mut on_pool) = (0, 0);
-    for c in &state.clients {
-        if c.typ != ClientType::Bot || !c.authenticated || c.retiring {
-            continue;
-        }
-        if seen.len() < cap {
-            seen.push(&c.id);
-        }
-        if c.bot_irc_link != "up" {
-            continue;
-        }
+    for r in link_rows(state).iter().filter(|r| r.link == "up") {
         up += 1;
-        on_pool += usize::from(!c.bot_irc_entry.is_empty());
-    }
-    for r in &state.roster {
-        if seen.contains(&r.bot_uuid.as_str()) {
-            continue;
-        }
-        if seen.len() < cap {
-            seen.push(&r.bot_uuid);
-        }
-        if r.irc_link != "up" {
-            continue;
-        }
-        up += 1;
-        on_pool += usize::from(!r.irc_entry.is_empty());
+        on_pool += usize::from(!r.entry.is_empty());
     }
     (up, on_pool)
 }
 
-/// hub_pool_idle_bots(): bots idle for want of a server (local bots, then
-/// roster rows of bots not already counted).
+/// hub_pool_idle_bots(): bots idle for want of a server (one row per bot).
 pub fn idle_bots(state: &HubState) -> usize {
-    let cap = MAX_BOT_ROSTER + MAX_BOTS;
-    let mut seen: Vec<&str> = Vec::new();
-    let mut n = 0;
-    for c in &state.clients {
-        if c.typ != ClientType::Bot || !c.authenticated || c.retiring {
-            continue;
-        }
-        if seen.len() < cap {
-            seen.push(&c.id);
-        }
-        n += usize::from(c.bot_irc_link == "idle");
-    }
-    for r in &state.roster {
-        if seen.contains(&r.bot_uuid.as_str()) {
-            continue;
-        }
-        if seen.len() < cap {
-            seen.push(&r.bot_uuid);
-        }
-        n += usize::from(r.irc_link == "idle");
-    }
-    n
+    link_rows(state).iter().filter(|r| r.link == "idle").count()
 }
 
 /// hub_pool_find(): the stored entry an admin names: a uuid, or host[:port]
@@ -2197,16 +2428,22 @@ pub fn find(state: &HubState, what: &str) -> Option<PoolSrv> {
         return Some(s);
     }
     let (host, port) = pool_rec::hostport_parse(what)?;
-    if let Some(uuid) = pool_rec::srv_uuid(POOL_DEFAULT_NET, &host, port)
-        && let Some(s) = srv_get(state, &uuid)
-    {
-        return Some(s);
-    }
     let typed_port = if what.starts_with('[') {
         what.contains("]:")
     } else {
         what.contains(':')
     };
+    let mut dead = None;
+    if let Some(uuid) = pool_rec::srv_uuid(POOL_DEFAULT_NET, &host, port)
+        && let Some(s) = srv_get(state, &uuid)
+    {
+        // CL-09: a tombstone at the default port (a server moved off it) must
+        // not hide the one live entry of that host when no port was typed.
+        if !s.deleted || typed_port {
+            return Some(s);
+        }
+        dead = Some(s);
+    }
     if typed_port {
         return None;
     }
@@ -2216,8 +2453,10 @@ pub fn find(state: &HubState, what: &str) -> Option<PoolSrv> {
         .filter(|e| e.key == "S")
         .filter_map(|e| pool_rec::srv_parse(&e.value))
         .filter(|s| !s.deleted && s.host.eq_ignore_ascii_case(&host));
-    let one = hits.next()?;
-    hits.next().is_none().then_some(one)
+    match (hits.next(), hits.next()) {
+        (Some(one), None) => Some(one),
+        _ => dead,
+    }
 }
 
 /// The stats `pool` record's state counts (hub_logic.c's stats block).
@@ -2238,8 +2477,1106 @@ pub fn counts(state: &HubState) -> crate::stats::PoolCounts {
     c
 }
 
+// ---- 2.5.7: a server's TLS setting (J|) and the bots' certificate-check reports ----
+//
+// J| is its own replicated record keyed by the server's uuid (pool_rec); S| is
+// untouched.  What a bot saw on its last dial of an entry (the certificate
+// verified or not, a plain connect met by a TLS alert) is volatile state here,
+// never stored: it feeds the automatic decision, `server list` and the y/N the
+// console asks before `tls=verify` on a server whose last check failed.
+// C hub_pool.c, rule for rule.
+
+pub const TLS_LAST_NONE: u8 = 0;
+pub const TLS_LAST_OK: u8 = 1;
+pub const TLS_LAST_BAD: u8 = 2;
+pub const TLS_LAST_NOCA: u8 = 3;
+pub const TLS_LAST_ERR: u8 = 4;
+/// s of passes with no failure before verify is written
+const TLS_AUTO_WAIT: i64 = 86400;
+/// s a "this port expects TLS" report is shown
+const TLS_NEEDS_TTL: i64 = 86400;
+const TLS_REPORTS_PER_MIN: i32 = 300;
+/// one bot's share of them per minute (DL-24)
+const TLS_REPORTS_PER_BOT: i32 = 30;
+const TLS_RPT_BOTS: usize = 32;
+
+/// C `tlschk_t`; `HubState::tls_chk` holds MAX_POOL_SERVERS.
+#[derive(Clone, Debug, Default)]
+pub struct TlsChk {
+    uuid: String,
+    last: u8,
+    reason: String,
+    names: String,
+    last_at: i64,
+    /// start of an unbroken run of passes
+    first_ok: i64,
+    bad_seen: bool,
+    /// the newest "no CA list" report: holds back the automatic verify
+    noca_at: i64,
+    /// the newest "expects TLS" report
+    needs_at: i64,
+    /// any report: the eviction order
+    touched: i64,
+    /// id of the last result report applied
+    rpt_id: String,
+}
+
+/// The rate window of tls_report_apply (C function statics).
+#[derive(Clone, Debug, Default)]
+pub struct TlsRate {
+    win: i64,
+    n: i32,
+    /// per local bot (uuid, window start, count): C `per[TLS_RPT_BOTS]`
+    per: Vec<(String, i64, i32)>,
+    tick_last: i64,
+    /// ids of the reports passed on lately (C `g_rpt_ring`, TLS_RPT_RING slots)
+    ring: Vec<String>,
+    head: usize,
+    /// orders this hub's own reports within one second
+    counter: u32,
+}
+
+// ---- ids of certificate-check reports (2.5.7), the same as the C hub ----
+// A hub that takes a report from its own bot gives it an id, "<10 digit
+// seconds><4 hex counter><12 hex random>", and sends it on in the network
+// field (empty in the bot's frame).  Every hub passes a report on once: an id
+// already in the ring is dropped, one outside TLS_RPT_AGE seconds of now is
+// dropped.  The id also orders conflicting reports for one server: the larger
+// id is the later one.
+const TLS_RPT_ID_LEN: usize = 26;
+const TLS_RPT_AGE: i64 = 180;
+const TLS_RPT_RING: usize = 1800; // >= TLS_REPORTS_PER_MIN * 2 * TLS_RPT_AGE / 60: ids are valid -AGE..+AGE
+
+/// tls_rpt_id_ok().
+fn tls_rpt_id_ok(id: &str) -> bool {
+    id.len() == TLS_RPT_ID_LEN
+        && id
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c.is_ascii_digit() || (i >= 10 && (b'a'..=b'f').contains(&c)))
+}
+
+/// tls_rpt_id_new(): the counter is the caller's.
+fn tls_rpt_id_new(now: i64, counter: &mut u32) -> Option<String> {
+    let mut r = [0u8; 6];
+    if !crate::crypto::random_bytes(&mut r) {
+        return None;
+    }
+    *counter = counter.wrapping_add(1);
+    let mut id = format!("{:010}{:04x}", now, *counter & 0xffff);
+    for b in r {
+        id.push_str(&format!("{b:02x}"));
+    }
+    Some(id)
+}
+
+/// tls_rpt_id_after(): an id this hub makes comes after the one it applied last
+/// for that server (its own clock may be some seconds behind the hub that one
+/// came from): what its bot says now is the later word.  Seconds and counter go
+/// one past `prev`.
+fn tls_rpt_id_after(id: &mut String, prev: &str) {
+    if !tls_rpt_id_ok(prev) || id.as_bytes() > prev.as_bytes() {
+        return;
+    }
+    let mut secs = prev[..10].parse::<i64>().unwrap_or(0);
+    let mut n = u32::from_str_radix(&prev[10..14], 16).unwrap_or(0) + 1;
+    if n > 0xffff {
+        n = 0;
+        secs += 1;
+    }
+    *id = format!("{secs:010}{n:04x}{}", &id[14..]);
+}
+
+/// tls_rpt_id_stale(): an applied id further ahead of the clock than any report
+/// may be: this hub's own clock was set back since.  It must not outrank what
+/// comes now.
+fn tls_rpt_id_stale(id: &str, now: i64) -> bool {
+    id.get(..10)
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|s| s - now > TLS_RPT_AGE)
+}
+
+/// tls_bad_decide(): the automatic decision after a failed check: no record yet
+/// and the TLS default port, so the server is set to noverify.
+fn tls_bad_decide(state: &mut HubState, s: &PoolSrv, reason: &str) {
+    if s.port != POOL_TLS_DEFAULT_PORT || tls_find_any(state, &s.uuid).is_some() {
+        return;
+    }
+    if tls_auto_write(state, s, PoolTlsMode::Noverify) {
+        crate::hlog_warning!(
+            "[POOL] {}:{}: certificate NOT verified ({}), tls set to noverify\n",
+            s.host,
+            s.port,
+            if reason.is_empty() {
+                "no reason given"
+            } else {
+                reason
+            }
+        );
+    }
+}
+
+impl TlsRate {
+    fn seen(&self, id: &str) -> bool {
+        self.ring.iter().any(|r| r == id)
+    }
+
+    fn remember(&mut self, id: &str) {
+        if self.ring.len() < TLS_RPT_RING {
+            self.ring.push(id.to_string());
+        } else {
+            self.ring[self.head] = id.to_string();
+        }
+        self.head = (self.head + 1) % TLS_RPT_RING;
+    }
+}
+
+/// What `server list` and the console need of one server's TLS state.
+#[derive(Clone, Debug, Default)]
+pub struct TlsView {
+    /// a live J record
+    pub have: bool,
+    /// the record's (off when none)
+    pub mode: PoolTlsMode,
+    pub by_auto: bool,
+    /// no record, on the TLS default port
+    pub checking: bool,
+    /// "", ok, bad, noca, err: the last check
+    pub last: &'static str,
+    pub reason: String,
+    pub names: String,
+    pub last_at: i64,
+    /// a bot's plain connect got a TLS alert
+    pub needs: bool,
+    /// start of an unbroken run of passes (0 none)
+    pub first_ok: i64,
+    /// a real failure was reported
+    pub bad_seen: bool,
+}
+
+/// hub_pool_tls_reset().
+pub fn tls_reset(state: &mut HubState) {
+    state.tls_chk = vec![TlsChk::default(); MAX_POOL_SERVERS];
+    state.tls_rate.ring.clear();
+    state.tls_rate.head = 0;
+}
+
+fn tlschk_find<'a>(state: &'a HubState, uuid: &str) -> Option<&'a TlsChk> {
+    state
+        .tls_chk
+        .iter()
+        .find(|e| !e.uuid.is_empty() && e.uuid == uuid)
+}
+
+fn tlschk_slot<'a>(state: &'a mut HubState, uuid: &str) -> &'a mut TlsChk {
+    if let Some(i) = state
+        .tls_chk
+        .iter()
+        .position(|e| !e.uuid.is_empty() && e.uuid == uuid)
+    {
+        return &mut state.tls_chk[i];
+    }
+    let mut oldest = 0;
+    for i in 0..state.tls_chk.len() {
+        if state.tls_chk[i].uuid.is_empty() {
+            oldest = i;
+            break;
+        }
+        if state.tls_chk[i].touched < state.tls_chk[oldest].touched {
+            oldest = i;
+        }
+    }
+    state.tls_chk[oldest] = TlsChk {
+        uuid: uuid.to_string(),
+        ..Default::default()
+    };
+    &mut state.tls_chk[oldest]
+}
+
+/// The J| of `uuid` as stored, deleted or not; None when none.
+fn tls_find_any(state: &HubState, uuid: &str) -> Option<(PoolTls, i64)> {
+    let i = storage::global_find(state, "J", uuid)?;
+    let t = pool_rec::tls_parse(&state.global_entries[i].value)?;
+    Some((t, state.global_entries[i].timestamp))
+}
+
+/// hub_pool_tls_get(): the live record of `uuid` and its stamp.
+pub fn tls_get(state: &HubState, uuid: &str) -> Option<(PoolTls, i64)> {
+    tls_find_any(state, uuid).filter(|(t, _)| !t.deleted)
+}
+
+/// hub_pool_tls_put(): store + announce one J| (stamp: lww_next_ts for an
+/// admin record, POOL_AUTO_TS for an automatic one).
+pub fn tls_put(state: &mut HubState, t: &PoolTls, ts: i64) -> bool {
+    let Some(v) = pool_rec::tls_format(t) else {
+        return false;
+    };
+    if !storage::put_record(state, "J", &v, ts) {
+        return false;
+    }
+    announce(state, "J", &v, ts);
+    true
+}
+
+/// hub_pool_tls_admin(): an admin write.
+pub fn tls_admin(state: &mut HubState, uuid: &str, mode: PoolTlsMode) -> bool {
+    let cur_ts = tls_find_any(state, uuid).map_or(0, |(_, ts)| ts);
+    let t = PoolTls {
+        uuid: uuid.to_string(),
+        mode,
+        by_auto: false,
+        deleted: false,
+    };
+    tls_put(state, &t, lww_next_ts(cur_ts))
+}
+
+/// hub_pool_tls_move(): a port move.  The TLS setting of `old_uuid` follows
+/// the entry to `new_uuid`.  The target may already hold a record (a deletion
+/// mark of an earlier entry on that port), which a stamp of POOL_AUTO_TS would
+/// lose to, so the new record is stamped past it; an admin setting is stamped
+/// now (or past it).  `given` is a tls= of the same command and replaces the
+/// moved setting.  False when the store refused (a stamp too far ahead of the
+/// clock): nothing was written.
+pub fn tls_move(
+    state: &mut HubState,
+    old_uuid: &str,
+    new_uuid: &str,
+    given: bool,
+    mode: PoolTlsMode,
+) -> bool {
+    let at_new = tls_find_any(state, new_uuid);
+    if given {
+        return tls_admin(state, new_uuid, mode);
+    }
+    let Some((mut jt, _)) = tls_get(state, old_uuid) else {
+        return true; // nothing to carry
+    };
+    jt.uuid = new_uuid.to_string();
+    let ts = if jt.by_auto {
+        match at_new {
+            Some((_, nts)) => nts.saturating_add(1),
+            None => POOL_AUTO_TS,
+        }
+    } else {
+        lww_next_ts(at_new.map_or(0, |(_, nts)| nts))
+    };
+    tls_put(state, &jt, ts)
+}
+
+/// hub_pool_tls_forget(): delete the record of `uuid`.
+pub fn tls_forget(state: &mut HubState, uuid: &str) -> bool {
+    let Some((mut t, ts)) = tls_find_any(state, uuid).filter(|(t, _)| !t.deleted) else {
+        return false;
+    };
+    t.deleted = true;
+    tls_put(state, &t, lww_next_ts(ts))
+}
+
+/// The automatic write: only while no record exists, always the oldest stamp
+/// (an admin record, stamped now or later, wins everywhere after a split).
+fn tls_auto_write(state: &mut HubState, s: &PoolSrv, mode: PoolTlsMode) -> bool {
+    if tls_find_any(state, &s.uuid).is_some() {
+        return false; // never replaces a record
+    }
+    let t = PoolTls {
+        uuid: s.uuid.clone(),
+        mode,
+        by_auto: true,
+        deleted: false,
+    };
+    tls_put(state, &t, POOL_AUTO_TS)
+}
+
+fn tls_auto_secs() -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(h) = std::env::var("IRCHUB_TEST_TLS_AUTO_SECS")
+        && h.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        let (v, _) = crate::cstr::strtoll(&h);
+        if v <= TLS_AUTO_WAIT {
+            return v;
+        }
+    }
+    TLS_AUTO_WAIT
+}
+
+/// hub_pool_tls_tick().
+pub fn tls_tick(state: &mut HubState, now: i64) {
+    if now - state.tls_rate.tick_last < 5 {
+        return;
+    }
+    state.tls_rate.tick_last = now;
+    for i in 0..state.tls_chk.len() {
+        let e = &state.tls_chk[i];
+        if e.uuid.is_empty() || e.first_ok == 0 || e.bad_seen || now - e.first_ok < tls_auto_secs()
+        {
+            continue;
+        }
+        if e.noca_at != 0 && now - e.noca_at < tls_auto_secs() {
+            continue; // a recent "no CA list"
+        }
+        let uuid = e.uuid.clone();
+        let Some(s) =
+            srv_get(state, &uuid).filter(|s| !s.deleted && s.port == POOL_TLS_DEFAULT_PORT)
+        else {
+            continue;
+        };
+        if tls_auto_write(state, &s, PoolTlsMode::Verify) {
+            crate::hlog_info!(
+                "[POOL] {}:{}: certificate verified, tls set to verify\n",
+                s.host,
+                s.port
+            );
+        }
+    }
+}
+
+/// hub_pool_tls_view().
+pub fn tls_view(state: &HubState, s: &PoolSrv) -> TlsView {
+    let mut v = TlsView::default();
+    let mut jts = 0;
+    if let Some((t, ts)) = tls_get(state, &s.uuid) {
+        v.have = true;
+        v.mode = t.mode;
+        v.by_auto = t.by_auto;
+        jts = ts;
+    } else {
+        v.checking = s.port == POOL_TLS_DEFAULT_PORT;
+        // what bots do: checking = TLS, any certificate
+        v.mode = if v.checking {
+            PoolTlsMode::Noverify
+        } else {
+            PoolTlsMode::Off
+        };
+    }
+    let Some(e) = tlschk_find(state, &s.uuid) else {
+        return v;
+    };
+    v.last = ["", "ok", "bad", "noca", "err"][usize::from(e.last.min(4))];
+    v.reason.clone_from(&e.reason);
+    v.names.clone_from(&e.names);
+    v.last_at = e.last_at;
+    v.first_ok = e.first_ok;
+    v.bad_seen = e.bad_seen;
+    v.needs = e.needs_at != 0
+        && crate::cstr::now() - e.needs_at < TLS_NEEDS_TTL
+        && e.needs_at > jts
+        && (!v.have || v.mode == PoolTlsMode::Off)
+        && !v.checking;
+    v
+}
+
+/// May bot `bot` report on `entry`?  Only one it was told to dial: in its
+/// server order (sent, not held back by maxperhost), or its current link's
+/// entry; a bot with no order was told the whole pool.
+fn tls_report_may_cover(state: &HubState, bot: &str, entry: &str) -> bool {
+    let Some(list) = order_list(state, bot) else {
+        return true;
+    };
+    if list.iter().any(|(id, sent)| *sent && id == entry) {
+        return true;
+    }
+    let (_, cur) = bot_link(state, bot);
+    !cur.is_empty() && cur == entry
+}
+
+/// A bot's certificate-check report (kind tls*) for entry `s`.  Untrusted: the
+/// detail is cut and cleaned, the entry must be one the bot was told to dial,
+/// nothing here writes more than an automatic J| for that entry, and only on
+/// the TLS default port while no record exists.
+#[allow(clippy::too_many_arguments)]
+fn tls_report_apply(
+    state: &mut HubState,
+    from_fd: i32,
+    local: bool,
+    bot: &str,
+    who: &str,
+    s: &PoolSrv,
+    kind: &str,
+    detail: &str,
+    peer_id: Option<&str>,
+) {
+    let now = crate::cstr::now();
+    let from_peer = peer_id.is_some();
+    let mut id = String::new();
+    if let Some(pid) = peer_id {
+        // a forward: well formed, recent, never seen (the ring ends a loop)
+        if !tls_rpt_id_ok(pid) {
+            return;
+        }
+        let secs = pid[..10].parse::<i64>().unwrap_or(0);
+        let age = now - secs;
+        if !(-TLS_RPT_AGE..=TLS_RPT_AGE).contains(&age) {
+            return;
+        }
+        if state.tls_rate.seen(pid) {
+            return;
+        }
+        id = pid.to_string();
+    }
+    // DL-24: a report for an entry the bot was not told to dial spends no budget, one
+    // bot's reports are limited on their own, and the hub total still holds
+    if local && !tls_report_may_cover(state, bot, &s.uuid) {
+        crate::hlog_debug!(
+            "[POOL] Ignored a TLS report from {who} on {}:{}: not an entry it was told to dial\n",
+            s.host,
+            s.port
+        );
+        return;
+    }
+    if now - state.tls_rate.win >= 60 || now < state.tls_rate.win {
+        state.tls_rate.win = now;
+        state.tls_rate.n = 0;
+    }
+    if local {
+        let per = &mut state.tls_rate.per;
+        let k = match per.iter().position(|p| p.0 == bot) {
+            Some(k) => k,
+            None => {
+                if per.len() < TLS_RPT_BOTS {
+                    per.push((String::new(), 0, 0));
+                    per.len() - 1
+                } else {
+                    let mut old = 0;
+                    for (i, p) in per.iter().enumerate() {
+                        if p.1 < per[old].1 {
+                            old = i;
+                        }
+                    }
+                    old
+                }
+            }
+        };
+        if per[k].0 != bot {
+            per[k] = (bot.chars().take(POOL_UUID_LEN).collect(), 0, 0);
+        }
+        if now - per[k].1 >= 60 || now < per[k].1 {
+            per[k].1 = now;
+            per[k].2 = 0;
+        }
+        per[k].2 += 1;
+        if per[k].2 > TLS_REPORTS_PER_BOT {
+            return;
+        }
+    }
+    state.tls_rate.n += 1;
+    if state.tls_rate.n > TLS_REPORTS_PER_MIN {
+        return;
+    }
+    if from_peer {
+        state.tls_rate.remember(&id);
+    }
+    let (reason, names) = pool_rec::tls_detail_parse(detail);
+    let last = match kind {
+        "tlsok" => TLS_LAST_OK,
+        "tlsbad" => TLS_LAST_BAD,
+        "tlsnoca" => TLS_LAST_NOCA,
+        "tlserr" => TLS_LAST_ERR,
+        _ => TLS_LAST_NONE,
+    };
+    let needs = kind == "tlsneeds";
+    let changed;
+    if !from_peer {
+        let mut counter = state.tls_rate.counter;
+        let made = tls_rpt_id_new(now, &mut counter);
+        state.tls_rate.counter = counter;
+        match made {
+            Some(v) => id = v,
+            None => return,
+        }
+    }
+    {
+        let e = tlschk_slot(state, &s.uuid);
+        if tls_rpt_id_stale(&e.rpt_id, now) {
+            e.rpt_id.clear();
+        }
+        if !from_peer {
+            tls_rpt_id_after(&mut id, &e.rpt_id);
+        }
+        // a forward older (by id) than the one already applied does not change
+        // what is shown as the last result, but it still goes on (the other hubs
+        // order it by the same rule), and a failure counts in whatever order it
+        // comes: it must hold back the automatic verify
+        if !needs && !e.rpt_id.is_empty() && id.as_bytes() < e.rpt_id.as_bytes() {
+            e.touched = now;
+            if last == TLS_LAST_NOCA {
+                e.noca_at = now;
+            }
+            if last == TLS_LAST_BAD {
+                e.bad_seen = true;
+                e.first_ok = 0;
+            }
+            strike_forward(state, from_fd, bot, &s.uuid, kind, &id, detail);
+            if last == TLS_LAST_BAD {
+                tls_bad_decide(state, s, &reason);
+            }
+            return;
+        }
+        if needs {
+            changed = e.needs_at == 0 || now - e.needs_at >= TLS_NEEDS_TTL;
+            e.needs_at = now;
+        } else {
+            changed = e.last != last || e.reason != reason || e.names != names;
+            if !changed && now - e.last_at < 30 {
+                // the same word again at once: nothing new
+                e.touched = now;
+                if from_peer {
+                    e.rpt_id.clone_from(&id);
+                    strike_forward(state, from_fd, bot, &s.uuid, kind, &id, detail);
+                }
+                return;
+            }
+            // an id that is not sent on orders nothing on the other hubs, so not here
+            if from_peer || changed {
+                e.rpt_id.clone_from(&id);
+            }
+            e.last = last;
+            e.reason.clone_from(&reason);
+            e.names.clone_from(&names);
+            e.last_at = now;
+            if last == TLS_LAST_OK {
+                if e.first_ok == 0 {
+                    e.first_ok = now;
+                }
+            } else if last == TLS_LAST_BAD {
+                e.bad_seen = true;
+                e.first_ok = 0;
+            } else if last == TLS_LAST_NOCA {
+                e.noca_at = now; // a host without a CA list cannot verify: no automatic verify
+            } // err counts as neither
+        }
+        e.touched = now;
+    }
+    // tell the other hubs: they take the same view of it (a failure seen by a
+    // bot of another hub must hold back our own verify).  A report of our own
+    // bot goes out once per change, with a new id; a peer's goes on once, the
+    // ring having kept its id.
+    if from_peer || changed {
+        if !from_peer {
+            state.tls_rate.remember(&id);
+        }
+        strike_forward(state, from_fd, bot, &s.uuid, kind, &id, detail);
+    }
+    if needs {
+        if changed {
+            crate::hlog_warning!(
+                "[POOL] {h}:{p} expects TLS but tls is off: bots cannot connect (reported by \
+                 {who}); to fix: server set {h}:{p} tls=verify\n",
+                h = s.host,
+                p = s.port
+            );
+        }
+        return;
+    }
+    let why = if reason.is_empty() {
+        "no reason given"
+    } else {
+        &reason
+    };
+    if last == TLS_LAST_BAD && changed {
+        crate::hlog_info!(
+            "[POOL] {who} reports the certificate of {}:{} not verified ({why})\n",
+            s.host,
+            s.port
+        );
+    }
+    if last == TLS_LAST_BAD {
+        tls_bad_decide(state, s, &reason);
+    }
+}
+
+/// Test seam: a certificate-check report applied as if a local bot sent it.
+#[cfg(test)]
+pub fn report_apply_for_test(state: &mut HubState, s: &PoolSrv, kind: &str, detail: &str) {
+    tls_report_apply(state, -1, false, "bot1", "bot x", s, kind, detail, None);
+}
+
+/// hub_pool_tls_bot_write(): a bot's `J|<value>|<ts>` push (bot console
+/// `+server <host> verify`).  Same rules as pool_bot_write: opt h refuses,
+/// never over an existing live record, the server must be live.  On success
+/// the stored value and its stamp.
+pub fn tls_bot_write(
+    state: &mut HubState,
+    who: &str,
+    data: &str,
+    hub_only: bool,
+) -> Option<(String, i64)> {
+    let bar = data.rfind('|')?;
+    if bar >= pool_rec::POOL_J_LINE_MAX {
+        return None;
+    }
+    let value = &data[..bar];
+    let ts_text = &data[bar + 1..];
+    let (mut ts, used) = crate::cstr::strtoll(ts_text);
+    let inp = match pool_rec::tls_parse(value) {
+        Some(p) if used == ts_text.len() && ts >= 0 => p,
+        _ => {
+            crate::hlog_warning!("[POOL] Ignored malformed J| record from {who}\n");
+            return None;
+        }
+    };
+    if hub_only {
+        if ts != 0 {
+            crate::hlog_warning!(
+                "[POOL] opt 'h' active: REJECTED bot-pushed J| record from {who} (the pool is managed on the hub console)\n"
+            );
+        }
+        return None; // the offer's S| line already said how to take the server
+    }
+    // a bot types a setting, never an automatic one, never a delete (S| del
+    // takes the record with it)
+    if inp.by_auto || inp.deleted {
+        return None;
+    }
+    let s = srv_get(state, &inp.uuid).filter(|s| !s.deleted)?;
+    let have = tls_find_any(state, &inp.uuid);
+    if have.as_ref().is_some_and(|(c, _)| !c.deleted) {
+        return None; // the record held stays: the hub console's
+    }
+    if ts == 0 {
+        if have.is_some() {
+            return None; // an offer is never over anything held, a tombstone above all
+        }
+        ts = crate::cstr::now();
+    }
+    let out = pool_rec::tls_format(&inp)?;
+    if !storage::put_record(state, "J", &out, ts) {
+        return None;
+    }
+    crate::hlog_info!(
+        "[POOL] {who} set tls={} on {}:{}\n",
+        pool_rec::tls_mode_name(inp.mode),
+        s.host,
+        s.port
+    );
+    Some((out, ts))
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::pool_rec::{PoolTls, PoolTlsMode};
+
+    fn tls_state() -> HubState {
+        let mut s = HubState::new();
+        tls_reset(&mut s);
+        let net = PoolNet {
+            net_id: POOL_DEFAULT_NET.into(),
+            label: POOL_DEFAULT_NET.into(),
+            name: "Net".into(),
+            ..Default::default()
+        };
+        assert!(net_put(&mut s, &net));
+        s
+    }
+
+    fn addsrv(s: &mut HubState, host: &str, port: i32) -> PoolSrv {
+        let mut srv = PoolSrv {
+            net_id: POOL_DEFAULT_NET.into(),
+            host: host.into(),
+            port,
+            weight: 1,
+            ..Default::default()
+        };
+        srv.uuid = pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port).unwrap();
+        assert!(srv_put(s, &srv));
+        srv
+    }
+
+    fn jget(s: &HubState, srv: &PoolSrv) -> Option<(PoolTls, i64)> {
+        tls_get(s, &srv.uuid)
+    }
+
+    fn jraw(s: &HubState, uuid: &str) -> Option<i64> {
+        storage::global_find(s, "J", uuid).map(|i| s.global_entries[i].timestamp)
+    }
+
+    fn report(s: &mut HubState, srv: &PoolSrv, kind: &str, reason: &str, names: &str) {
+        let d =
+            pool_rec::tls_detail_format(reason, names, pool_rec::POOL_TLS_DETAIL_MAX + 8).unwrap();
+        tls_report_apply(s, -1, false, "bot1", "bot x (u)", srv, kind, &d, None);
+    }
+
+    fn put_j(s: &mut HubState, line: &str, ts: i64) -> bool {
+        storage::put_record(s, "J", line, ts)
+    }
+
+    /// tls1222_hub_probe lww_rules(): last writer wins; admin beats automatic, also after a split
+    #[test]
+    fn tls_lww_admin_beats_automatic_ties_and_deletes() {
+        let mut s = tls_state();
+        let a = addsrv(&mut s, "irc1.example.net", 6697);
+        assert!(jget(&s, &a).is_none());
+        assert!(tls_admin(&mut s, &a.uuid, PoolTlsMode::Off));
+        let (t, ts) = jget(&s, &a).unwrap();
+        assert!(t.mode == PoolTlsMode::Off && !t.by_auto && ts > POOL_AUTO_TS);
+        // an automatic record (stamp 1) arriving from a peer never replaces it
+        put_j(&mut s, &format!("{}|verify|auto|add", a.uuid), POOL_AUTO_TS);
+        let (t, _) = jget(&s, &a).unwrap();
+        assert!(t.mode == PoolTlsMode::Off && !t.by_auto);
+        // the reverse: we hold an automatic one, an admin one (newer) replaces it
+        let b = addsrv(&mut s, "irc2.example.net", 6697);
+        assert!(put_j(
+            &mut s,
+            &format!("{}|noverify|auto|add", b.uuid),
+            POOL_AUTO_TS
+        ));
+        let (t, ts) = jget(&s, &b).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && t.by_auto && ts == POOL_AUTO_TS);
+        assert!(tls_admin(&mut s, &b.uuid, PoolTlsMode::Verify));
+        let (t, _) = jget(&s, &b).unwrap();
+        assert!(t.mode == PoolTlsMode::Verify && !t.by_auto);
+        // an admin record of one hub against an automatic one of another, both orders
+        let c = addsrv(&mut s, "irc3.example.net", 6697);
+        put_j(&mut s, &format!("{}|verify|auto|add", c.uuid), POOL_AUTO_TS);
+        put_j(&mut s, &format!("{}|noverify|admin|add", c.uuid), 1000);
+        let (t, _) = jget(&s, &c).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && !t.by_auto);
+        put_j(&mut s, &format!("{}|verify|auto|add", c.uuid), POOL_AUTO_TS);
+        let (t, _) = jget(&s, &c).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && !t.by_auto);
+        // two automatic records on the tie stamp: verify wins whichever came first
+        for order in 0..2 {
+            let d = addsrv(
+                &mut s,
+                if order == 1 {
+                    "irc5.example.net"
+                } else {
+                    "irc4.example.net"
+                },
+                6697,
+            );
+            let (first, second) = if order == 1 {
+                ("verify", "noverify")
+            } else {
+                ("noverify", "verify")
+            };
+            put_j(
+                &mut s,
+                &format!("{}|{first}|auto|add", d.uuid),
+                POOL_AUTO_TS,
+            );
+            put_j(
+                &mut s,
+                &format!("{}|{second}|auto|add", d.uuid),
+                POOL_AUTO_TS,
+            );
+            assert_eq!(jget(&s, &d).unwrap().0.mode, PoolTlsMode::Verify);
+        }
+        // a delete beats an add of the same stamp, and an older add never revives it
+        assert!(tls_forget(&mut s, &a.uuid));
+        assert!(jget(&s, &a).is_none());
+        put_j(&mut s, &format!("{}|verify|admin|add", a.uuid), 5);
+        assert!(jget(&s, &a).is_none());
+    }
+
+    /// tls1222_hub_probe auto_decision()
+    #[test]
+    fn tls_automatic_decision_from_bot_reports() {
+        let mut s = tls_state();
+        let now = crate::cstr::now();
+        // a real failure on the TLS default port writes noverify at once
+        let a = addsrv(&mut s, "irc1.example.net", 6697);
+        report(
+            &mut s,
+            &a,
+            "tlsbad",
+            "self-signed certificate",
+            "irc1.example.net",
+        );
+        let (t, ts) = jget(&s, &a).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && t.by_auto && ts == POOL_AUTO_TS);
+        // later passes never replace a record, and a tick writes nothing over it
+        report(&mut s, &a, "tlsok", "", "irc1.example.net");
+        tls_tick(&mut s, now + 10);
+        let (t, _) = jget(&s, &a).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && t.by_auto);
+        // a pass writes verify only after the wait, with no failure seen
+        let b = addsrv(&mut s, "irc2.example.net", 6697);
+        report(&mut s, &b, "tlsok", "", "irc2.example.net");
+        assert!(jget(&s, &b).is_none());
+        tls_tick(&mut s, now + 1000);
+        assert!(jget(&s, &b).is_none()); // 24 h not over
+        tls_tick(&mut s, now + TLS_AUTO_WAIT + 100);
+        let (t, ts) = jget(&s, &b).unwrap();
+        assert!(t.mode == PoolTlsMode::Verify && t.by_auto && ts == POOL_AUTO_TS);
+        // a failure inside the wait cancels verify (and writes noverify)
+        let c = addsrv(&mut s, "irc3.example.net", 6697);
+        report(&mut s, &c, "tlsok", "", "irc3.example.net");
+        report(
+            &mut s,
+            &c,
+            "tlsbad",
+            "certificate has expired",
+            "irc3.example.net",
+        );
+        assert_eq!(jget(&s, &c).unwrap().0.mode, PoolTlsMode::Noverify);
+        // no CA on the bot's host counts as neither: no record, no verify later
+        let d = addsrv(&mut s, "irc4.example.net", 6697);
+        report(
+            &mut s,
+            &d,
+            "tlsnoca",
+            "no CA certificates on this host",
+            "irc4.example.net",
+        );
+        assert!(jget(&s, &d).is_none());
+        tls_tick(&mut s, now + 3 * TLS_AUTO_WAIT);
+        assert!(jget(&s, &d).is_none());
+        let v = tls_view(&s, &srv_get(&s, &d.uuid).unwrap());
+        assert!(!v.have && v.checking && v.last == "noca");
+        // a handshake error is neither either
+        let e = addsrv(&mut s, "irc5.example.net", 6697);
+        report(&mut s, &e, "tlserr", "TLS handshake failed", "");
+        tls_tick(&mut s, now + 5 * TLS_AUTO_WAIT);
+        assert!(jget(&s, &e).is_none());
+        // any other port: reports are kept for the console, no automatic record
+        let f = addsrv(&mut s, "irc6.example.net", 9999);
+        report(&mut s, &f, "tlsbad", "self-signed certificate", "");
+        report(&mut s, &f, "tlsok", "", "");
+        tls_tick(&mut s, now + 9 * TLS_AUTO_WAIT);
+        assert!(jget(&s, &f).is_none());
+        let v = tls_view(&s, &srv_get(&s, &f.uuid).unwrap());
+        assert!(!v.have && !v.checking && v.mode == PoolTlsMode::Off);
+        // an admin record already there: a failure writes nothing
+        let g = addsrv(&mut s, "irc7.example.net", 6697);
+        assert!(tls_admin(&mut s, &g.uuid, PoolTlsMode::Verify));
+        report(&mut s, &g, "tlsbad", "self-signed certificate", "");
+        let (t, _) = jget(&s, &g).unwrap();
+        assert!(t.mode == PoolTlsMode::Verify && !t.by_auto);
+        // a deleted record (tombstone) is a record: no automatic write over it
+        let h = addsrv(&mut s, "irc8.example.net", 6697);
+        assert!(tls_admin(&mut s, &h.uuid, PoolTlsMode::Off));
+        assert!(tls_forget(&mut s, &h.uuid));
+        report(&mut s, &h, "tlsbad", "self-signed certificate", "");
+        assert!(jget(&s, &h).is_none());
+        // a report for a server that is not in the pool does nothing at all
+        let ghost = pool_rec::srv_uuid(POOL_DEFAULT_NET, "ghost.example.net", 6697).unwrap();
+        let d2 = pool_rec::tls_detail_format("self-signed certificate", "", 256).unwrap();
+        report_apply(
+            &mut s, -1, false, "bot1", "bot x", &ghost, "tlsbad", "", &d2,
+        );
+        assert!(jraw(&s, &ghost).is_none());
+    }
+
+    /// a recent "no CA list" report holds back the automatic verify (C fix1224b_store_probe tls_noca)
+    #[test]
+    fn tls_noca_holds_back_the_automatic_verify() {
+        let mut s = tls_state();
+        let now = crate::cstr::now();
+        let a = addsrv(&mut s, "irc1.example.net", 6697);
+        report(&mut s, &a, "tlsok", "", "irc1.example.net");
+        tlschk_slot(&mut s, &a.uuid).first_ok -= 3600;
+        report(&mut s, &a, "tlsnoca", "", "irc1.example.net");
+        let b = addsrv(&mut s, "irc2.example.net", 6697);
+        report(&mut s, &b, "tlsnoca", "", "");
+        report(&mut s, &b, "tlsok", "", "");
+        tlschk_slot(&mut s, &b.uuid).first_ok -= 3600;
+        tls_tick(&mut s, now + TLS_AUTO_WAIT - 100);
+        assert!(jget(&s, &a).is_none() && jget(&s, &b).is_none());
+        tls_tick(&mut s, now + TLS_AUTO_WAIT + 100);
+        for x in [&a, &b] {
+            let (t, _) = jget(&s, x).unwrap();
+            assert!(t.mode == PoolTlsMode::Verify && t.by_auto);
+        }
+        // an admin's verify is not touched by a noca report
+        let c = addsrv(&mut s, "irc3.example.net", 6697);
+        assert!(tls_admin(&mut s, &c.uuid, PoolTlsMode::Verify));
+        report(&mut s, &c, "tlsnoca", "", "");
+        let (t, _) = jget(&s, &c).unwrap();
+        assert!(t.mode == PoolTlsMode::Verify && !t.by_auto);
+    }
+
+    /// tls1222_hub_probe hostile_reports()
+    #[test]
+    fn tls_hostile_reports_are_bounded_and_clean() {
+        let mut s = tls_state();
+        let a = addsrv(&mut s, "irc1.example.net", 6697);
+        let big = "A".repeat(2047);
+        let hostile = format!("bad\x1b[31m|\r\n\x01reason {big};names: {big}|x \x7f\u{ff}");
+        tls_report_apply(
+            &mut s, -1, false, "bot1", "bot x", &a, "tlsbad", &hostile, None,
+        );
+        let v = tls_view(&s, &a);
+        assert!(v.reason.len() <= pool_rec::POOL_TLS_REASON_MAX);
+        assert!(v.names.len() <= pool_rec::POOL_TLS_NAMES_MAX);
+        for t in [&v.reason, &v.names] {
+            assert!(t.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'|'));
+        }
+        // a hostile "bad" still only writes the one automatic record
+        assert_eq!(jget(&s, &a).unwrap().0.mode, PoolTlsMode::Noverify);
+        // a flood: the per-minute cap keeps the table and the state bounded
+        for i in 0..2000 {
+            report(
+                &mut s,
+                &a,
+                if i % 2 == 1 { "tlsok" } else { "tlsbad" },
+                "x",
+                "y",
+            );
+        }
+        assert!(s.tls_rate.n <= TLS_REPORTS_PER_MIN + 2000);
+        assert_eq!(s.tls_chk.len(), MAX_POOL_SERVERS);
+    }
+
+    /// The report flood cap: over TLS_REPORTS_PER_MIN in a minute changes nothing more.
+    #[test]
+    fn tls_report_rate_cap() {
+        let mut s = tls_state();
+        let a = addsrv(&mut s, "irc1.example.net", 9999);
+        for i in 0..TLS_REPORTS_PER_MIN {
+            report(&mut s, &a, "tlsok", &format!("r{i}"), "");
+        }
+        report(&mut s, &a, "tlsbad", "over the cap", "");
+        let v = tls_view(&s, &a);
+        assert_eq!(v.last, "ok"); // the 301st report was not applied
+        assert!(!v.bad_seen);
+    }
+
+    /// DL-24: one bot cannot use up the report budget of the others; the total still holds.
+    #[test]
+    fn tls_report_rate_is_per_bot() {
+        let mut s = tls_state();
+        let a = addsrv(&mut s, "irc1.example.net", 9999);
+        let d = pool_rec::tls_detail_format("x", "", pool_rec::POOL_TLS_DETAIL_MAX + 8).unwrap();
+        for _ in 0..TLS_REPORTS_PER_BOT * 3 {
+            tls_report_apply(&mut s, -1, true, "bot1", "bot 1", &a, "tlsok", &d, None);
+        }
+        assert_eq!(s.tls_rate.n, TLS_REPORTS_PER_BOT); // the rest were the one bot's own excess
+        tls_report_apply(&mut s, -1, true, "bot2", "bot 2", &a, "tlsbad", &d, None);
+        assert_eq!(s.tls_rate.n, TLS_REPORTS_PER_BOT + 1); // another bot still gets through
+        // the total still bounds many bots
+        for i in 0..400 {
+            let b = format!("bot-{i}");
+            tls_report_apply(&mut s, -1, true, &b, "b", &a, "tlsok", &d, None);
+        }
+        assert!(s.tls_rate.n > TLS_REPORTS_PER_MIN); // counted past the cap, applied no more
+        assert!(s.tls_rate.per.len() <= TLS_RPT_BOTS);
+    }
+
+    /// The oldest check result goes out when the table is full.
+    #[test]
+    fn tls_check_table_is_bounded_oldest_out() {
+        let mut s = tls_state();
+        let first = addsrv(&mut s, "first.example.net", 9999);
+        report(&mut s, &first, "tlsok", "", "");
+        // fill every slot with newer entries (the pool itself cannot hold more servers
+        // than the table, so the extra entries are slots of servers since deleted)
+        for i in 0..MAX_POOL_SERVERS {
+            let e = tlschk_slot(&mut s, &format!("{i:08x}-0000-4000-8000-000000000000"));
+            e.touched = crate::cstr::now() + 100 + i as i64;
+        }
+        assert_eq!(tls_view(&s, &first).last, ""); // evicted
+    }
+
+    /// tls1222_hub_probe bot_writes(): the bot's offer and push, only where no record is held
+    #[test]
+    fn tls_bot_writes_only_where_no_record_is_held() {
+        let mut s = tls_state();
+        let a = addsrv(&mut s, "irc1.example.net", 6697);
+        // an offer (stamp 0) with no record held is taken, stamped now
+        let (out, ts) = tls_bot_write(
+            &mut s,
+            "bot x",
+            &format!("{}|verify|admin|add|0", a.uuid),
+            false,
+        )
+        .expect("taken");
+        assert!(ts > POOL_AUTO_TS && out.contains("|verify|admin|add"));
+        assert_eq!(jget(&s, &a).unwrap().0.mode, PoolTlsMode::Verify);
+        // never over a live record
+        assert!(
+            tls_bot_write(
+                &mut s,
+                "bot x",
+                &format!("{}|off|admin|add|0", a.uuid),
+                false
+            )
+            .is_none()
+        );
+        let later = crate::cstr::now() + 10;
+        assert!(
+            tls_bot_write(
+                &mut s,
+                "bot x",
+                &format!("{}|off|admin|add|{later}", a.uuid),
+                false
+            )
+            .is_none()
+        );
+        // never automatic, never a delete, never for a server the pool lacks
+        let b = addsrv(&mut s, "irc2.example.net", 6697);
+        for data in [
+            format!("{}|verify|auto|add|0", b.uuid),
+            format!("{}|verify|admin|del|0", b.uuid),
+            format!(
+                "{}|verify|admin|add|0",
+                pool_rec::srv_uuid(POOL_DEFAULT_NET, "nope.example.net", 6697).unwrap()
+            ),
+        ] {
+            assert!(
+                tls_bot_write(&mut s, "bot x", &data, false).is_none(),
+                "{data}"
+            );
+        }
+        // opt h: refused
+        assert!(
+            tls_bot_write(
+                &mut s,
+                "bot x",
+                &format!("{}|verify|admin|add|0", b.uuid),
+                true
+            )
+            .is_none()
+        );
+        // malformed
+        assert!(tls_bot_write(&mut s, "bot x", "garbage", false).is_none());
+        assert!(tls_bot_write(&mut s, "bot x", "a|b|c|d|-5", false).is_none());
+        // a bot deleting the server takes the record with it
+        assert!(jget(&s, &a).is_some());
+        tls_forget(&mut s, &a.uuid);
+        assert!(jget(&s, &a).is_none());
+        // after a tombstone an offer is never over it
+        assert!(
+            tls_bot_write(
+                &mut s,
+                "bot x",
+                &format!("{}|verify|admin|add|0", a.uuid),
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn peer_move_requires_three_fields_and_decimal_time() {
+        let mut state = HubState::new();
+        let mut peer = crate::state::HubClient::new_detached(1, "local", 16);
+        peer.typ = ClientType::Hub;
+        state.clients.push(peer);
+        let mut bot = crate::state::HubClient::new_detached(2, "local", 16);
+        bot.authenticated = true;
+        bot.id = VEC_BOTS[0].0.into();
+        state.clients.push(bot);
+        let t = crate::cstr::now();
+        for payload in [
+            format!("move|{t}|{}|extra", VEC_BOTS[0].0),
+            format!("move|{t}x|{}", VEC_BOTS[0].0),
+            format!("move|+{t}|{}", VEC_BOTS[0].0),
+            format!("move|99999999999999999999999|{}", VEC_BOTS[0].0),
+        ] {
+            peer_bot_move(&mut state, 0, &payload);
+            assert!(
+                state.clients[1].out_lanes[Lane::Urgent.index()]
+                    .msgs
+                    .is_empty()
+            );
+        }
+        peer_bot_move(&mut state, 0, &format!("move|{t}|{}", VEC_BOTS[0].0));
+        let msg = &state.clients[1].out_lanes[Lane::Urgent.index()].msgs[0];
+        assert_eq!(msg.cmd, CMD_BOT_MOVE);
+        assert_eq!(msg.payload.as_slice(), VEC_BOTS[0].0.as_bytes());
+    }
+
     use super::*;
 
     #[test]
@@ -2256,6 +3593,28 @@ mod tests {
         assert_eq!(n.uuid, "new");
         assert!(st.iter().any(|p| p.uuid == "u0"), "freshest record kept");
         assert!(!st.iter().any(|p| p.uuid == "u1"), "oldest record evicted");
+    }
+
+    #[test]
+    fn empty_order_payload_distinguishes_placement() {
+        let mut state = HubState::default();
+        let uuid = VEC_BOTS[0].0;
+        let mut order = pool_rec::PoolOrder {
+            slots: 1,
+            ..Default::default()
+        };
+        let line = pool_rec::order_format(&mut order).unwrap();
+        state.pool_order.orders.push(OrderOut {
+            uuid: uuid.into(),
+            line: line.clone(),
+            first: VEC_SRV[0].0.into(),
+            ..Default::default()
+        });
+        let placed = storage::generate_bot_payload(&state, uuid);
+        assert!(placed.contains(&format!("R|{line}|0\nU|0|0\n")));
+        state.pool_order.orders[0].first.clear();
+        let unplaced = storage::generate_bot_payload(&state, uuid);
+        assert!(unplaced.contains(&format!("R|{line}|0\nU|1|0\n")));
     }
 
     #[test]
@@ -2383,10 +3742,13 @@ mod tests {
                 last_sync_time: 0,
             });
         }
+        s.pool_order.mono_force_ms = 1_000_000; // the debounce runs on the monotonic clock
         order_tick(&mut s, 1000); // input seen
         assert!(s.pool_order.orders.is_empty());
+        s.pool_order.mono_force_ms = 1_001_000;
         order_tick(&mut s, 1001); // still inside the debounce
         assert!(s.pool_order.orders.is_empty());
+        s.pool_order.mono_force_ms = 1_002_000;
         order_tick(&mut s, 1002);
         assert_eq!(s.pool_order.orders.len(), 5);
         assert!(s.bot_config_pending);
@@ -2457,9 +3819,15 @@ mod tests {
         assert_eq!(ord_origin("a!b@Host.Example"), "host.example");
         assert_eq!(ord_origin("a!b"), "");
         // the IRC source: IPv4 as is, IPv6 as its /64, else nothing
-        assert_eq!(ord_addr_key("10.0.0.7"), "10.0.0.7");
-        assert_eq!(ord_addr_key("2001:db8:1:2::77"), "2001:db8:1:2::/64");
-        assert_eq!(ord_addr_key("host.example"), "");
+        assert_eq!(ord_addr_key("10.0.0.7", "h"), "10.0.0.7");
+        assert_eq!(ord_addr_key("2001:db8:1:2::77", "h"), "2001:db8:1:2::/64");
+        assert_eq!(ord_addr_key("host.example", "h"), "");
+        // loopback is per hub (CL-11)
+        let (a, b) = (
+            ord_addr_key("127.0.0.1", "aaaaaaaa-1111"),
+            ord_addr_key("127.0.0.1", "bbbbbbbb-2222"),
+        );
+        assert!(!a.is_empty() && a != b && a == ord_addr_key("::1", "aaaaaaaa-1111"));
         // siblings by the address they dial IRC from, before any h| mask
         let mk = |o: &str, s: &str| OrdBot {
             uuid: String::new(),
@@ -2522,6 +3890,141 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_host_and_source_groups_count_independently() {
+        let srv: Vec<OrdSrv> = VEC_SRV[..2]
+            .iter()
+            .map(|(u, _, _)| OrdSrv {
+                uuid: (*u).into(),
+                weight: 1,
+                max: 0,
+            })
+            .collect();
+        let bots: Vec<OrdBot> = [
+            ("host-a", "src-a", Some(0)),
+            ("host-a", "src-b", Some(1)),
+            ("host-c", "src-b", Some(0)),
+            ("host-d", "src-b", None),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (origin, src, first))| OrdBot {
+            uuid: VEC_BOTS[i].0.into(),
+            origin: origin.into(),
+            src: src.into(),
+            first,
+            seat: None,
+            rk: vec![],
+            pos: vec![],
+            struck: vec![false; 2],
+        })
+        .collect();
+        assert_eq!(ord_need(&bots, 2), 2);
+        let mut state = HubState::new();
+        ord_caps(
+            &mut state,
+            &OrdIn {
+                srv,
+                bots,
+                gap: 0,
+                mph: 1,
+                mph_set: true,
+                need: 2,
+                digest: 0,
+            },
+        );
+        assert_eq!(state.pool_order.caps.unplaced, 1);
+        let src = state
+            .pool_order
+            .caps
+            .hosts
+            .iter()
+            .find(|h| h.origin == "src-b")
+            .unwrap();
+        assert_eq!((src.bots, src.unplaced), (3, 1));
+    }
+
+    #[test]
+    fn clean_orders_settle_at_deadline_and_refresh_caps() {
+        let mut s = HubState::new();
+        s.hub_started = 1000;
+        let u = pool_rec::srv_uuid("main", "irc1.x.net", 6667).unwrap();
+        assert!(storage::put_record(
+            &mut s,
+            "S",
+            &format!("{u}|main|irc1.x.net|6667|1|0|ok||add"),
+            100
+        ));
+        s.bots.push(crate::state::BotConfig {
+            uuid: VEC_BOTS[0].0.into(),
+            is_active: true,
+            ..Default::default()
+        });
+        s.pool_order.mono_force_ms = 1_000_000;
+        order_tick(&mut s, 1000);
+        s.pool_order.mono_force_ms = 1_002_000;
+        order_tick(&mut s, 1002);
+        assert!(s.pool_order.clean);
+        assert_eq!(s.maxperhost_ts, 0);
+        assert!(!s.pool_order.caps.mph_set);
+        // the server set and the bot set have held still MPH_SETTLE s (monotonic)
+        s.pool_order.mono_force_ms = 1_000_000 + MPH_SETTLE * 1000;
+        order_tick(&mut s, 1300);
+        assert!(s.maxperhost_ts > 0);
+        assert_eq!(s.maxperhost_setting, 1);
+        assert!(s.pool_order.caps.mph_set);
+    }
+
+    #[test]
+    fn rebalance_retries_queue_failures_and_counts_only_confirmed_moves() {
+        let mut s = HubState::new();
+        let uuid = VEC_BOTS[0].0;
+        let srv = [OrdSrv {
+            uuid: VEC_SRV[0].0.into(),
+            weight: 1,
+            max: 0,
+        }];
+        let line = ord_line(&srv, &[0], 0, 1, 0).unwrap();
+        s.pool_order.orders.push(OrderOut {
+            uuid: uuid.into(),
+            line: line.clone(),
+            whole: line,
+            first: srv[0].uuid.clone(),
+        });
+        let mut c = crate::state::HubClient::new_detached(10, "127.0.0.1", MAX_BUFFER);
+        c.typ = ClientType::Bot;
+        c.authenticated = true;
+        c.id = uuid.into();
+        c.bot_irc_link = "up".into();
+        c.bot_irc_entry = VEC_SRV[1].0.into();
+        for _ in 0..MAX_QUEUE_PER_LANE {
+            assert!(queue::send_urgent(&mut c, CMD_PING, ""));
+        }
+        s.clients.push(c);
+        s.rebalance.active = true;
+        rebalance_tick(&mut s, 100);
+        assert!(s.rebalance.done.is_empty());
+        assert_eq!(
+            (s.rebalance.queued, s.rebalance.moved, s.rebalance.retry_at),
+            (0, 0, 102)
+        );
+        s.clients[0].out_lanes[Lane::Urgent.index()]
+            .msgs
+            .pop_front();
+        rebalance_tick(&mut s, 101);
+        assert_eq!(s.rebalance.queued, 0);
+        rebalance_tick(&mut s, 102);
+        assert_eq!((s.rebalance.queued, s.rebalance.moved), (1, 0));
+        assert_eq!(s.rebalance.wave, [uuid]);
+        s.clients[0].bot_irc_entry.clear();
+        assert!(!rebalance_confirmed(&s, uuid));
+        s.clients[0].bot_irc_entry = srv[0].uuid.clone();
+        rebalance_tick(&mut s, 102 + REBALANCE_WAVE_WAIT);
+        assert_eq!((s.rebalance.queued, s.rebalance.moved), (1, 1));
+        assert!(!s.rebalance.active);
+        assert!(!bot_move(&mut s, "absent"));
+    }
+
+    #[test]
     fn maxperhost_caps_firsts_and_orders() {
         let srv: Vec<OrdSrv> = VEC_SRV
             .iter()
@@ -2563,7 +4066,7 @@ mod tests {
         );
         // each placed bot's order holds its first only: the others are full
         for b in bots.iter().filter(|b| b.first.is_some()) {
-            assert_eq!(b.pos.len(), 1);
+            assert_eq!(b.pos.as_slice(), &[b.first.unwrap()]);
         }
         assert_eq!(ord_need(&bots, 3), 2);
         // maxperhost 2: everyone placed, no server first of more than two
@@ -2599,6 +4102,14 @@ mod tests {
         assert_eq!(strike(&mut s, "u1", "bot1", 100), (1, true));
         assert_eq!(strike(&mut s, "u1", "bot1", 101), (1, false));
         assert_eq!(strike(&mut s, "u1", "bot2", 102), (2, true));
+        for (age, count) in [(POOL_STRIKE_WINDOW, 2), (POOL_STRIKE_WINDOW + 1, 1)] {
+            let mut boundary = HubState::default();
+            assert_eq!(strike(&mut boundary, "u1", "bot1", 100), (1, true));
+            assert_eq!(
+                strike(&mut boundary, "u1", "bot2", 100 + age),
+                (count, true)
+            );
+        }
         // past the window the old strike is gone
         assert_eq!(
             strike(&mut s, "u1", "bot3", 102 + POOL_STRIKE_WINDOW + 1),
@@ -2606,5 +4117,552 @@ mod tests {
         );
         strikes_clear(&mut s, "u1");
         assert_eq!(strike(&mut s, "u1", "bot1", 5000), (1, true));
+    }
+
+    #[test]
+    fn failed_wrongnet_write_keeps_the_strikes() {
+        let mut s = HubState::default();
+        let bot = VEC_BOTS[0].0;
+        let u = &pool_rec::srv_uuid("n1", "irc.example", 6667).unwrap();
+        let net = PoolNet {
+            net_id: "n1".into(),
+            label: "n1".into(),
+            name: "RealNet".into(),
+            ..Default::default()
+        };
+        assert!(net_put(&mut s, &net));
+        let srv = PoolSrv {
+            uuid: u.clone(),
+            net_id: "n1".into(),
+            host: "irc.example".into(),
+            port: 6667,
+            weight: 1,
+            ..Default::default()
+        };
+        assert!(srv_put(&mut s, &srv));
+        // a name the stored line cannot carry: the S| write fails
+        report_apply(&mut s, -1, true, bot, "b", u, "wrongnet", "bad|name", "");
+        assert_eq!(srv_get(&s, u).unwrap().state, PoolState::Ok);
+        assert_eq!(strike(&mut s, u, bot, crate::cstr::now()), (1, false));
+        // a good name flags it and clears the strikes
+        report_apply(&mut s, -1, true, bot, "b", u, "wrongnet", "OtherNet", "");
+        assert_eq!(srv_get(&s, u).unwrap().state, PoolState::WrongNet);
+        assert_eq!(strike(&mut s, u, bot, crate::cstr::now()), (1, true));
+    }
+
+    #[test]
+    fn one_authoritative_link_row_per_bot() {
+        let mut s = HubState::default();
+        let u = VEC_BOTS[0].0;
+        let row = |link: &str, entry: &str, at: i64| crate::state::BotRoster {
+            bot_uuid: u.into(),
+            irc_link: link.into(),
+            irc_entry: entry.into(),
+            reported_at: at,
+            ..Default::default()
+        };
+        // an older "up" row must not beat the newer "idle" one
+        s.roster.push(row("up", VEC_SRV[0].0, 100));
+        s.roster.push(row("idle", "", 200));
+        assert_eq!(link_counts(&s), (0, 0));
+        assert_eq!(idle_bots(&s), 1);
+        // storage order does not matter
+        s.roster.reverse();
+        assert_eq!(link_counts(&s), (0, 0));
+        assert_eq!(idle_bots(&s), 1);
+        // a newer "up" row is the one counted, once
+        s.roster.push(row("up", VEC_SRV[1].0, 300));
+        assert_eq!(link_counts(&s), (1, 1));
+        assert_eq!(idle_bots(&s), 0);
+    }
+}
+
+/// Fixed vectors of the C hub (merged 2026-12-23 tree, probe `vec_probe.c`):
+/// report ids and their order, the TLS setting on a port move, M-24.  The
+/// expected values are what the C code printed.
+#[cfg(test)]
+mod fix1223_vectors {
+    use super::*;
+    use crate::pool_rec::PoolSrv;
+
+    fn st() -> HubState {
+        HubState::new()
+    }
+
+    #[test]
+    fn report_id_shapes_match_c() {
+        // the C probe's list, in its order
+        let v = [
+            ("00000000000001aaaaaaaaaaaa", true),
+            ("170000000000ff0123456789ab", true),
+            ("170000000000FF0123456789ab", false),
+            ("170000000000ff0123456789a", false),
+            ("170000000000ff0123456789abc", false),
+            ("17000000a000ff0123456789ab", false),
+            ("170000000000fg0123456789ab", false),
+            ("", false),
+            ("1700000000-00ff-0123456789ab", false),
+        ];
+        for (id, want) in v {
+            assert_eq!(tls_rpt_id_ok(id), want, "{id}");
+        }
+        // a fresh id has the C shape
+        let mut c = 0u32;
+        let id = tls_rpt_id_new(1_700_000_000, &mut c).unwrap();
+        assert!(tls_rpt_id_ok(&id));
+        assert!(id.starts_with("17000000000001"));
+        assert_eq!(id.len(), TLS_RPT_ID_LEN);
+    }
+
+    fn mkid(secs: i64, ctr: u32, rnd: &str) -> String {
+        format!("{secs:010}{ctr:04x}{rnd}")
+    }
+
+    /// C tlsseq(): peer reports for one server, the state after each.
+    #[test]
+    fn report_order_and_ring_match_c() {
+        let mut s = st();
+        tls_reset(&mut s);
+        let srv = PoolSrv {
+            net_id: POOL_DEFAULT_NET.into(),
+            host: "t.example.net".into(),
+            port: 6668,
+            weight: 1,
+            uuid: pool_rec::srv_uuid(POOL_DEFAULT_NET, "t.example.net", 6668).unwrap(),
+            ..Default::default()
+        };
+        let base = crate::cstr::now() - 10;
+        let bot = "11111111-1111-4111-8111-111111111111";
+        // (name, id, kind, expected last, expected rpt id without its seconds)
+        let seq: Vec<(&str, String, &str, u8, &str)> = vec![
+            (
+                "bad_a",
+                mkid(base + 1, 1, "aaaaaaaaaaaa"),
+                "tlsbad",
+                2,
+                "0001aaaaaaaaaaaa",
+            ),
+            (
+                "ok_older_second",
+                mkid(base, 2, "bbbbbbbbbbbb"),
+                "tlsok",
+                2,
+                "0001aaaaaaaaaaaa",
+            ),
+            (
+                "ok_newer",
+                mkid(base + 1, 3, "cccccccccccc"),
+                "tlsok",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "ok_replay",
+                mkid(base + 1, 3, "cccccccccccc"),
+                "tlsok",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "bad_smaller_ctr",
+                mkid(base + 1, 2, "dddddddddddd"),
+                "tlsbad",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "bad_malformed",
+                "zzzz".into(),
+                "tlsbad",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "bad_too_old",
+                mkid(base - 400, 9, "eeeeeeeeeeee"),
+                "tlsbad",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "bad_future",
+                mkid(base + 500, 9, "ffffffffffff"),
+                "tlsbad",
+                1,
+                "0003cccccccccccc",
+            ),
+            (
+                "noca_larger_rnd",
+                mkid(base + 1, 3, "cccccccccccd"),
+                "tlsnoca",
+                3,
+                "0003cccccccccccd",
+            ),
+        ];
+        for (name, id, kind, last, rpt) in seq {
+            tls_report_apply(&mut s, -1, false, bot, "bot x", &srv, kind, "", Some(&id));
+            let e = tlschk_find(&s, &srv.uuid).unwrap();
+            assert_eq!(e.last, last, "{name}");
+            assert_eq!(&e.rpt_id[10..], rpt, "{name}");
+        }
+    }
+
+    /// A forward carries the id in the network field, and tls* frames
+    /// without a valid id are dropped; a local report gets one id and goes on
+    /// with it (the peer frame is `bot|entry|kind|id|detail`).
+    /// Final check RS-1 / CH-2: a failure counts in whatever order it comes, an own
+    /// report orders after the applied one, and an id left from a clock that was
+    /// set back outranks nothing.
+    #[test]
+    fn a_failed_check_is_never_thrown_away() {
+        let bot = "11111111-1111-4111-8111-111111111111";
+        for case in 0..3 {
+            let mut s = st();
+            tls_reset(&mut s);
+            let srv = PoolSrv {
+                net_id: POOL_DEFAULT_NET.into(),
+                host: "t.example.net".into(),
+                port: 6697,
+                weight: 1,
+                uuid: pool_rec::srv_uuid(POOL_DEFAULT_NET, "t.example.net", 6697).unwrap(),
+                ..Default::default()
+            };
+            assert!(srv_put(&mut s, &srv));
+            let t = crate::cstr::now();
+            let ahead = if case == 2 { 100 } else { 5 };
+            let ok = mkid(t + ahead, 9, "aaaaaaaaaaaa");
+            tls_report_apply(&mut s, 7, false, bot, "x", &srv, "tlsok", "", Some(&ok));
+            let bad = mkid(t, 1, "bbbbbbbbbbbb");
+            let id = match case {
+                0 => Some(bad.as_str()), // a forward with an older id
+                _ => None,               // this hub's own bot
+            };
+            if case == 2 {
+                tlschk_slot(&mut s, &srv.uuid).rpt_id = mkid(t + 3600, 1, "cccccccccccc");
+            }
+            tls_report_apply(
+                &mut s,
+                7,
+                false,
+                bot,
+                "x",
+                &srv,
+                "tlsbad",
+                "self-signed",
+                id,
+            );
+            let e = tlschk_slot(&mut s, &srv.uuid).clone();
+            assert!(e.bad_seen && e.first_ok == 0, "case {case}");
+            assert!(
+                tls_get(&s, &srv.uuid)
+                    .is_some_and(|(r, _)| r.by_auto && r.mode == PoolTlsMode::Noverify),
+                "case {case}"
+            );
+            if case > 0 {
+                assert_eq!(e.last, TLS_LAST_BAD, "case {case}");
+                assert!(!tls_rpt_id_stale(&e.rpt_id, t), "case {case}");
+            }
+            if case == 1 {
+                assert!(e.rpt_id > ok);
+            }
+        }
+    }
+
+    #[test]
+    fn peer_frame_carries_the_id() {
+        let mut s = st();
+        tls_reset(&mut s);
+        let srv = PoolSrv {
+            net_id: POOL_DEFAULT_NET.into(),
+            host: "t2.example.net".into(),
+            port: 6668,
+            weight: 1,
+            uuid: pool_rec::srv_uuid(POOL_DEFAULT_NET, "t2.example.net", 6668).unwrap(),
+            ..Default::default()
+        };
+        // a report of our own bot: the hub makes the id and keeps it
+        tls_report_apply(&mut s, -1, false, "b", "bot x", &srv, "tlsok", "", None);
+        let id = tlschk_find(&s, &srv.uuid).unwrap().rpt_id.clone();
+        assert!(tls_rpt_id_ok(&id));
+        assert!(
+            s.tls_rate.seen(&id),
+            "the id of our own report is in the ring"
+        );
+        // the same id from a peer is a loop: dropped, nothing changes
+        let before = s.tls_rate.n;
+        tls_report_apply(
+            &mut s,
+            -1,
+            false,
+            "b",
+            "bot x",
+            &srv,
+            "tlsok",
+            "",
+            Some(&id),
+        );
+        assert_eq!(
+            s.tls_rate.n, before,
+            "a replay is dropped before the rate count"
+        );
+        assert_eq!(tlschk_find(&s, &srv.uuid).unwrap().rpt_id, id);
+        // the ring keeps 1024 and forgets the oldest
+        for i in 0..TLS_RPT_RING {
+            let x = mkid(crate::cstr::now(), i as u32, "000000000000");
+            s.tls_rate.remember(&x);
+        }
+        assert!(!s.tls_rate.seen(&id));
+        assert_eq!(s.tls_rate.ring.len(), TLS_RPT_RING);
+    }
+
+    /// C mv(): the TLS setting on a port move.
+    #[test]
+    fn port_move_tls_matches_c() {
+        let m = |kind: u8, old_ts: i64, tomb_ts: i64, given: bool| {
+            let mut s = st();
+            tls_reset(&mut s);
+            let ou = pool_rec::srv_uuid(POOL_DEFAULT_NET, "mv.example.net", 6697).unwrap();
+            let nu = pool_rec::srv_uuid(POOL_DEFAULT_NET, "mv.example.net", 7000).unwrap();
+            let t = PoolTls {
+                uuid: ou.clone(),
+                mode: PoolTlsMode::Noverify,
+                by_auto: kind == 1,
+                deleted: false,
+            };
+            if kind != 0 {
+                assert!(tls_put(&mut s, &t, old_ts));
+            }
+            if tomb_ts != 0 {
+                let d = PoolTls {
+                    uuid: nu.clone(),
+                    deleted: true,
+                    ..t.clone()
+                };
+                assert!(tls_put(&mut s, &d, tomb_ts));
+            }
+            let t0 = crate::cstr::now();
+            let ok = tls_move(&mut s, &ou, &nu, given, PoolTlsMode::Verify);
+            let g = tls_get(&s, &nu);
+            let ts = g.as_ref().map_or("-", |(_, ts)| match *ts {
+                1 => "1",
+                1001 => "1001",
+                x if x >= t0 => "now",
+                _ => "old",
+            });
+            (ok, g.as_ref().map(|(t, _)| (t.mode, t.by_auto)), ts)
+        };
+        use PoolTlsMode::{Noverify, Verify};
+        assert_eq!(m(1, 1, 0, false), (true, Some((Noverify, true)), "1"));
+        assert_eq!(m(1, 1, 1000, false), (true, Some((Noverify, true)), "1001"));
+        assert_eq!(
+            m(2, 500, 1000, false),
+            (true, Some((Noverify, false)), "now")
+        );
+        assert_eq!(m(1, 1, 1000, true), (true, Some((Verify, false)), "now"));
+        assert_eq!(m(0, 0, 1000, false), (true, None, "-"));
+    }
+
+    fn mph_fixture(
+        ns: usize,
+        nb: usize,
+        origin: &dyn Fn(usize) -> String,
+    ) -> (Vec<OrdSrv>, Vec<OrdBot>) {
+        let srv = (0..ns)
+            .map(|i| OrdSrv {
+                uuid: format!("00000000-0000-4000-8000-00000000000{}", i % 10),
+                weight: 1,
+                max: 0,
+            })
+            .collect();
+        let bots = (0..nb)
+            .map(|b| OrdBot {
+                uuid: format!("10000000-0000-4000-8000-00000000000{}", b % 10),
+                origin: origin(b),
+                src: String::new(),
+                seat: None,
+                first: None,
+                rk: Vec::new(),
+                pos: Vec::new(),
+                struck: vec![false; ns],
+            })
+            .collect();
+        (srv, bots)
+    }
+
+    /// C m24_one(): (ts, value) after one settle look `t` s into the quiet time.
+    fn m24(
+        ns: usize,
+        nb: usize,
+        origin: &dyn Fn(usize) -> String,
+        struck0: bool,
+        t: i64,
+    ) -> (i64, i32) {
+        let mut s = st();
+        let (srv, mut bots) = mph_fixture(ns, nb, origin);
+        if struck0 {
+            bots.iter_mut().for_each(|b| b.struck[0] = true);
+        }
+        s.pool_order.set_at = 0;
+        ord_set_note(&mut s.pool_order, ord_set_sig(&srv, &bots), 1000);
+        ord_mph_settle(&mut s, 1000 + t, &srv, &bots);
+        (s.maxperhost_ts, s.maxperhost_setting)
+    }
+
+    #[test]
+    fn maxperhost_settle_matches_c() {
+        let same = |_: usize| "samehost.example.net".to_string();
+        let hosts = |b: usize| format!("host{}.example.net", b / 2);
+        assert_eq!(m24(2, 2, &same, false, MPH_SETTLE), (1, 1));
+        assert_eq!(m24(2, 2, &same, false, MPH_SETTLE - 1), (0, 0));
+        assert_eq!(m24(2, 2, &same, true, MPH_SETTLE), (1, 1));
+        assert_eq!(m24(2, 5, &same, false, MPH_SETTLE), (1, 3));
+        assert_eq!(m24(3, 6, &hosts, false, MPH_SETTLE), (1, 1));
+        assert_eq!(m24(4, 4, &hosts, false, MPH_SETTLE + 50), (1, 1));
+        assert_eq!(m24(2, 6, &same, true, MPH_SETTLE), (1, 3));
+    }
+
+    #[test]
+    fn maxperhost_settle_restarts_and_auto_never_overwrites() {
+        let same = |_: usize| "samehost.example.net".to_string();
+        let mut s = st();
+        let (srv, bots) = mph_fixture(2, 2, &same);
+        ord_set_note(&mut s.pool_order, ord_set_sig(&srv, &bots), 1000);
+        let (more, bots2) = mph_fixture(3, 2, &same);
+        ord_set_note(
+            &mut s.pool_order,
+            ord_set_sig(&more, &bots2),
+            1000 + MPH_SETTLE - 1,
+        );
+        ord_mph_settle(&mut s, 1000 + MPH_SETTLE + 5, &more, &bots2);
+        assert_eq!(s.maxperhost_ts, 0);
+        ord_mph_settle(&mut s, 1000 + 2 * MPH_SETTLE - 1, &more, &bots2);
+        assert_eq!((s.maxperhost_ts, s.maxperhost_setting), (1, 1));
+        // set_auto: first one stamps, a stamped value is never overwritten, range checked
+        let mut s = st();
+        assert!(crate::revoke::gsetting_set_auto(&mut s, "maxperhost", 3));
+        assert!(!crate::revoke::gsetting_set_auto(&mut s, "maxperhost", 4));
+        assert_eq!((s.maxperhost_ts, s.maxperhost_setting), (1, 3));
+        assert!(!crate::revoke::gsetting_set_auto(
+            &mut st(),
+            "maxperhost",
+            9999
+        ));
+        // an admin's value (any stamp past POOL_AUTO_TS) wins over the automatic one
+        let mut s = st();
+        assert!(crate::revoke::gsetting_set_auto(&mut s, "maxperhost", 3));
+        assert_eq!(
+            crate::revoke::gsetting_ingest(&mut s, &format!("maxperhost|1|{}", crate::cstr::now())),
+            Some(true)
+        );
+        assert_eq!(s.maxperhost_setting, 1);
+        assert!(s.maxperhost_ts > POOL_AUTO_TS);
+    }
+
+    /// CL-09: a server moved off port 6667 is found by its name alone.
+    #[test]
+    fn a_moved_server_is_found_by_name() {
+        fn addsrv(s: &mut HubState, host: &str, port: i32) -> PoolSrv {
+            let mut srv = PoolSrv {
+                net_id: POOL_DEFAULT_NET.into(),
+                host: host.into(),
+                port,
+                weight: 1,
+                ..Default::default()
+            };
+            srv.uuid = pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port).unwrap();
+            assert!(srv_put(s, &srv));
+            srv
+        }
+        let mut s = st();
+        let mut old = addsrv(&mut s, "irc.example.net", 6667);
+        old.deleted = true;
+        assert!(srv_put(&mut s, &old));
+        let new = addsrv(&mut s, "irc.example.net", 6697);
+        assert_eq!(
+            find(&s, "irc.example.net").map(|x| x.uuid),
+            Some(new.uuid.clone())
+        );
+        assert_eq!(
+            find(&s, "irc.example.net:6697").map(|x| x.uuid),
+            Some(new.uuid)
+        );
+        // the tombstone is still what the typed old port finds
+        assert!(find(&s, "irc.example.net:6667").unwrap().deleted);
+        // nothing live left: the tombstone answers as before
+        let mut gone = find(&s, "irc.example.net:6697").unwrap();
+        gone.deleted = true;
+        assert!(srv_put(&mut s, &gone));
+        assert!(find(&s, "irc.example.net").unwrap().deleted);
+    }
+
+    /// CL-10: an input that changes every second cannot keep the orders stale
+    /// past ORDER_MAXWAIT.
+    #[test]
+    fn order_wait_has_an_upper_limit() {
+        let mut s = st();
+        s.pool_order.mono_force_ms = 5_000_000;
+        let mut applied_at = None;
+        for i in 0..40i64 {
+            s.pool_order.mono_force_ms = 5_000_000 + i * 1000;
+            s.bots.push(crate::state::BotConfig {
+                uuid: format!("10000000-0000-4000-8000-{i:012}"),
+                entries: Vec::new(),
+                is_active: true,
+                last_sync_time: 0,
+            });
+            let _ = ord_refresh(&mut s, 1_000_000 + i);
+            if s.pool_order.clean && applied_at.is_none() {
+                applied_at = Some(i);
+            }
+        }
+        let at = applied_at.expect("recomputed despite the constant change");
+        assert!((i64::from(15)..=17).contains(&at), "after {at} s");
+    }
+
+    /// The order debounce runs on the monotonic clock: the set the wall clock
+    /// stands on does not matter.
+    #[test]
+    fn order_debounce_ignores_the_wall_clock() {
+        let mut s = st();
+        // a first look notes the input; with `input_set` the recompute waits
+        // ORDER_DEBOUNCE monotonic seconds whatever `now` says
+        s.pool_order.mono_force_ms = 5_000_000;
+        let _ = ord_refresh(&mut s, 1_000_000);
+        assert!(s.pool_order.input_set);
+        let at = s.pool_order.input_ms;
+        let _ = ord_refresh(&mut s, 5); // the wall clock stepped back a year
+        assert_eq!(s.pool_order.input_ms, at);
+        assert!(!s.pool_order.clean, "still waiting, not recomputed");
+        s.pool_order.mono_force_ms = s.pool_order.input_ms + 3000;
+        let _ = ord_refresh(&mut s, 5);
+        assert!(s.pool_order.clean, "3 s of monotonic quiet is enough");
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CL-12: a name that is not UTF-8 (U+FFFD after the lossy read) is left out,
+    /// the rest of the list stays; same table as the C probe.
+    #[test]
+    fn channel_names_must_be_utf8() {
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let t: [(&[u8], &str); 7] = [
+            (b"#abc,#caf\xe9,#def", "#abc,#def"),
+            (b"#abc,#caf\xe9", "#abc"),
+            ("@#caf\u{e9},~5".as_bytes(), "@#caf\u{e9},~5"),
+            (b"-#caf\xe9:kicked,#b", "#b"),
+            (b"#a\xef\xbf\xbd,#b", "#b"),
+            (b"#a\xc0\xaf,#a\xed\xa0\x80", ""),
+            (b"#x,%#y,+#z", "#x,%#y,+#z"),
+        ];
+        for (inp, want) in t {
+            let s = lossy(inp);
+            assert!(chan_state_ok(&s));
+            assert_eq!(chan_state_clean(&s), want);
+        }
+        assert!(!chan_state_ok("#abc,,#d"));
+        assert!(!chan_state_ok("#abc,"));
     }
 }

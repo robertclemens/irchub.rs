@@ -321,6 +321,23 @@ fn push_in_flight(client: &mut HubClient) -> bool {
     true
 }
 
+/// hub_budget_wake_us(): milliseconds until the next whole second (plus one)
+/// when some peer is holding data for its budget (the renewal is the wake-up);
+/// None when none is.  `ms` = the milliseconds past the current second `t`.
+pub fn budget_wake_ms(clients: &[HubClient], t: i64, ms: u32) -> Option<u16> {
+    clients
+        .iter()
+        .any(|c| {
+            c.fd > 0
+                && c.console.is_none()
+                && !c.dialing
+                && !c.sniff_pending
+                && c.has_pending_writes()
+                && !c.wants_write_now(t)
+        })
+        .then(|| (1001 - ms.min(1000)) as u16)
+}
+
 /// peer_drain_writable(): called when poll reports the socket writable.
 pub fn drain_writable(client: &mut HubClient) {
     if let Some(l) = client.console.as_mut() {
@@ -368,6 +385,10 @@ pub fn drain_writable(client: &mut HubClient) {
             if wire_len == 0 {
                 crate::hlog_error!("[MESH] encrypt failed for peer {} lane {li}\n", client.ip);
                 cfg_push_lost(client, &m);
+                // a lost offer / go leaves the sequencing half-agreed: drop the link
+                if m.cmd == CMD_LINK_SEQ {
+                    client.send_dead = true;
+                }
                 continue; // drop and move on
             }
             crate::stats::tx(m.cmd, wire_len);
@@ -506,5 +527,68 @@ mod tests {
         c.queue_destroy();
         assert!(!c.has_pending_writes());
         assert_eq!(c.out_total_bytes, 0);
+    }
+
+    fn peer_with(lane: Lane, msgs: usize) -> HubClient {
+        let mut c = HubClient::new_detached(40, "192.0.2.7", MAX_BUFFER);
+        for _ in 0..msgs {
+            assert!(enqueue(
+                &mut c,
+                QueuedMsg::new(CMD_PING, lane, b"x\n").unwrap()
+            ));
+        }
+        c
+    }
+
+    /// 2026-12-22 medium C1: budget-deferred data is not watched for writability.
+    #[test]
+    fn budget_deferred_data_is_not_watched_for_writability() {
+        let t = now();
+        // a full sync waits in BULK and this second's budget is spent
+        let mut bulk = peer_with(Lane::Bulk, 2);
+        bulk.bw_window_start = t;
+        bulk.bw_bytes_in_window = BULK_SOFT_BUDGET_BPS + 1;
+        assert!(bulk.has_pending_writes());
+        let spins = (0..1000).filter(|_| bulk.wants_write_now(t)).count();
+        assert_eq!(
+            spins, 0,
+            "select would return at once on {spins} of 1000 passes"
+        );
+        // the second turns: writable again, and the wake-up is due then
+        assert!(bulk.wants_write_now(t + 1));
+        assert_eq!(
+            budget_wake_ms(std::slice::from_ref(&bulk), t, 400),
+            Some(601)
+        );
+        assert_eq!(budget_wake_ms(&[peer_with(Lane::Bulk, 1)], t, 400), None);
+        assert_eq!(budget_wake_ms(&[peer_with(Lane::Bulk, 0)], t, 400), None);
+        // DELTA over its hard budget waits too
+        let mut delta = peer_with(Lane::Delta, 1);
+        delta.bw_window_start = t;
+        delta.bw_bytes_in_window = DELTA_HARD_BUDGET_BPS + 1;
+        assert!(!delta.wants_write_now(t) && delta.wants_write_now(t + 1));
+        // urgent data and a part-sent frame are never held back
+        let mut urg = peer_with(Lane::Urgent, 1);
+        urg.bw_window_start = t;
+        urg.bw_bytes_in_window = 1 << 30;
+        assert!(urg.wants_write_now(t));
+        let mut part = peer_with(Lane::Bulk, 1);
+        part.bw_window_start = t;
+        part.bw_bytes_in_window = 1 << 30;
+        *part.writing_buf = vec![0; 100];
+        part.writing_offset = 40;
+        assert!(part.wants_write_now(t));
+        // urgent behind BULK: the drain serves URGENT first
+        let mut both = peer_with(Lane::Bulk, 1);
+        assert!(enqueue(
+            &mut both,
+            QueuedMsg::new(CMD_PING, Lane::Urgent, b"u\n").unwrap()
+        ));
+        both.bw_window_start = t;
+        both.bw_bytes_in_window = 1 << 30;
+        assert!(both.wants_write_now(t));
+        // an idle peer is not watched; with budget room a queued one is
+        assert!(!peer_with(Lane::Bulk, 0).wants_write_now(t));
+        assert!(peer_with(Lane::Bulk, 1).wants_write_now(t));
     }
 }

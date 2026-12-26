@@ -180,17 +180,20 @@ pub fn setting_check(name: &str, value: &str, net_default: bool) -> ModesStatus 
 }
 
 /// Walk "a=b,c d=e": calls `f(name, value)` per token; false from `f` stops.
-/// A token that is empty, has no name or an over-long part is passed as
-/// ("", "") -- unknown to every table.
+/// A token that is empty or has no name is passed as ("", ""); a name no table
+/// has (over-long) is kept and not looked at; a value too long for any setting
+/// is passed as "" (a known name fails on it, an unknown one is kept).
 fn settings_walk(settings: &str, mut f: impl FnMut(&str, &str) -> bool) -> bool {
     for tok in storage::settings_tokens(settings) {
         let keep = match tok.find('=') {
             Some(eq) if !tok.is_empty() && eq > 0 => {
                 let (name, value) = (&tok[..eq], &tok[eq + 1..]);
-                if name.len() < 48 && value.len() < 48 {
+                if name.len() >= 48 {
+                    true
+                } else if value.len() < 48 {
                     f(name, value)
                 } else {
-                    f("", "")
+                    f(name, "")
                 }
             }
             _ => f("", ""),
@@ -588,7 +591,10 @@ pub fn ban_protected(state: &HubState, mask: &str) -> (ModesStatus, String) {
             continue;
         };
         let h = crate::field_codec::unescape(&h);
-        if h.is_empty() || !glob_match(mask, &h) {
+        // h is a literal host, not a pattern; a CIDR ban host may cover it
+        if h.is_empty()
+            || (!glob_match(mask, &h) && !(mask.contains('/') && hostmask_overlap(mask, &h)))
+        {
             continue;
         }
         let n = bot_entry_value(b, "n", MAX_NICK).unwrap_or_default();
@@ -763,7 +769,10 @@ pub fn ban_del(state: &mut HubState, chan: &str, mask: &str) -> ModesStatus {
 }
 
 /// hub_ban_list(): live bans of `chan` ("*" = global only, None = all),
-/// oldest first, up to `max`.
+/// oldest first, up to `max`.  Takes at most `max` bans in storage order, then
+/// sorts that selection: when more match, the result is a sorted prefix, not
+/// the globally oldest.  Callers either size `max` above the per-channel and
+/// global ban limits or only report that the list was cut.
 pub fn ban_list(state: &HubState, chan: Option<&str>, max: usize) -> Vec<Ban> {
     let mut out: Vec<Ban> = Vec::new();
     for e in &state.global_entries {
@@ -856,7 +865,11 @@ pub fn ban_bot_write(state: &mut HubState, bot_uuid: &str, value: &str, ts: i64)
     }
     if let Some(i) = idx {
         let e = &state.global_entries[i];
-        if entry_live(e) && entry_field(e, 4, BAN_SETTER_MAX) != bot_uuid {
+        // another setter's record that has already run out is not a live ban:
+        // the sweep only clears it up to a minute later
+        let sx = atoll(&entry_field(e, 2, 16));
+        if entry_live(e) && entry_field(e, 4, BAN_SETTER_MAX) != bot_uuid && !(sx > 0 && sx <= now)
+        {
             return false;
         }
     }
@@ -1181,7 +1194,7 @@ mod tests {
         storage::update_entry(&mut s, "b1", "h", "bot!u@host.example", "", "", 10);
         let (st, who) = ban_add(&mut s, "#a", "*!*@host.example", 0, false, "adm", "r");
         assert_eq!((st, who.as_str()), (ModesStatus::Protected, "bot b1"));
-        let soon = now() + 1;
+        let soon = now() + 60;
         assert_eq!(
             ban_add(&mut s, "#A", "*!*@evil", soon, true, "ad min", "r").0,
             ModesStatus::Ok
@@ -1193,6 +1206,24 @@ mod tests {
         assert_eq!(ban_list(&s, None, 10).len(), 0);
         assert_eq!(ban_del(&mut s, "#a", "*!*@evil"), ModesStatus::NotFound);
     }
+    #[test]
+    fn ban_list_sorts_only_the_selected_prefix() {
+        let mut s = HubState::new();
+        storage::update_global_entry(&mut s, "c", "#a", "|0", "add", 100);
+        let far = now() + 3600;
+        for (mask, ts) in [("*!*@a", 30), ("*!*@b", 10)] {
+            let v = format!("#a|{mask}|{far}||adm||add");
+            assert!(storage::put_record(&mut s, "B", &v, ts));
+        }
+        let all = ban_list(&s, Some("#a"), 10);
+        assert_eq!(all.iter().map(|b| b.ts).collect::<Vec<_>>(), [10, 30]);
+        // Cut short: one ban out of storage order, not the globally oldest.
+        let one = ban_list(&s, Some("#a"), 1);
+        assert_eq!(one.len(), 1);
+        let first = s.global_entries.iter().find(|e| e.key == "B").unwrap();
+        assert_eq!(one[0].ts, first.timestamp);
+    }
+
     #[test]
     fn bot_ban_protected_and_quota() {
         let mut s = HubState::new();
@@ -1243,5 +1274,30 @@ mod tests {
         let i = storage::global_find(&s, "B", "#a|*!*@x").unwrap();
         assert!(!entry_live(&s.global_entries[i]));
         assert_eq!(s.global_entries[i].timestamp, 101);
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CH-037: an over-long value fails a known name and is kept for an unknown one;
+    /// an over-long name is kept (unknown to every table).
+    #[test]
+    fn long_setting_tokens() {
+        let long = "9".repeat(60);
+        assert_eq!(
+            settings_check(&format!("bitch={long}"), false).0,
+            ModesStatus::BadSetting
+        );
+        assert_eq!(
+            settings_check(&format!("zzfuture={long}"), false).0,
+            ModesStatus::Ok
+        );
+        assert_eq!(
+            settings_check(&format!("{long}=1"), false).0,
+            ModesStatus::Ok
+        );
+        assert_eq!(settings_check("=1", false).0, ModesStatus::BadSetting);
     }
 }

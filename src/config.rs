@@ -73,11 +73,17 @@ pub fn parse_user_record(data: &str, typ: char) -> Option<UserRecord> {
     if f[1].bytes().any(|c| c < 0x20 || c == 0x7f) {
         return None;
     }
+    // only an exact add or del: any other word is not a deletion
+    let is_active = match f[3] {
+        "add" => true,
+        "del" => false,
+        _ => return None,
+    };
     let mut out = UserRecord {
         uuid: f[0].to_string(),
         name: f[1].to_string(),
         typ,
-        is_active: f[3] == "add",
+        is_active,
         last_seen: atoll(f[4]),
         timestamp: atoll(f[5]),
         ..Default::default()
@@ -112,6 +118,31 @@ pub fn format_user_record(u: &UserRecord) -> String {
 /// Set by `-selftest`: nothing may write the config the running build owns,
 /// whatever migration or dedup load() would otherwise do.
 pub static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Tests that save or load the config file take this one at a time.
+#[cfg(test)]
+pub(crate) static TEST_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A test whose code paths save the config but do not care about the file:
+/// saves are skipped (READ_ONLY) while this is held.
+#[cfg(test)]
+pub(crate) struct NoSave(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl NoSave {
+    pub(crate) fn new() -> NoSave {
+        let g = TEST_IO.lock().unwrap_or_else(|e| e.into_inner());
+        READ_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+        NoSave(g)
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoSave {
+    fn drop(&mut self) {
+        READ_ONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// g_hub_config_loading: true while `load` runs.  Stamps on disk are this
 /// hub's own record and are kept whatever the clock says (a box booting with
 /// its clock in the past must not drop its config): `state::ts_ahead` lets
@@ -125,8 +156,26 @@ pub fn saves() -> u64 {
     CONFIG_SAVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A save that fails keeps `config_dirty` set, whoever called: the change lives
+/// only in memory until a write lands.  One log line when saving starts failing
+/// and one when it works again; the maintenance tick retries after its
+/// debounce, not every turn.
+static CONFIG_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// False = not written (HM-3); the previous file is kept.
 pub fn write(state: &mut HubState) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ok = write_once(state);
+    if !ok {
+        state.config_dirty = true;
+        CONFIG_FAILING.store(true, Relaxed);
+    } else if CONFIG_FAILING.swap(false, Relaxed) {
+        crate::hlog_info!("[CONFIG] Saving the config works again\n");
+    }
+    ok
+}
+
+fn write_once(state: &mut HubState) -> bool {
     if READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return true; // nothing to write: not a failure
     }
@@ -431,8 +480,7 @@ pub fn write(state: &mut HubState) -> bool {
         key.copy_from_slice(&sk[SALT_SIZE..]);
         key
     } else {
-        let key =
-            crypto::derive_config_key(state.config_pass_str().as_bytes(), &salt, PBKDF2_ITERATIONS);
+        let key = crypto::derive_config_key(state.config_pass_bytes(), &salt, PBKDF2_ITERATIONS);
         state.config_key_keep(&salt, &key);
         key
     };
@@ -476,7 +524,7 @@ pub fn write(state: &mut HubState) -> bool {
         }
         Err(_) => false,
     };
-    if !ok {
+    if !ok && !CONFIG_FAILING.load(std::sync::atomic::Ordering::Relaxed) {
         crate::hlog_error!("[HUB] Config write failed: the previous config is kept\n");
     }
     ok
@@ -852,9 +900,16 @@ fn dedup_records(state: &mut HubState) -> bool {
             .position(|w| w.uuid == m.uuid && w.mask.eq_ignore_ascii_case(&m.mask))
         {
             Some(j) => {
-                if m.last_used > masks[j].last_used {
+                // CL-19: the newer change wins (LWW; a delete beats an add on a
+                // tie), last_used is the maximum of both; the later last_used
+                // alone must not bring a deleted mask back.
+                let lu = m.last_used.max(masks[j].last_used);
+                if m.timestamp > masks[j].timestamp
+                    || (m.timestamp == masks[j].timestamp && masks[j].is_active && !m.is_active)
+                {
                     masks[j] = m;
                 }
+                masks[j].last_used = lu;
             }
             None => {
                 if masks.len() < MAX_HUB_USER_MASKS {
@@ -1035,9 +1090,14 @@ fn version_check(text: &str) -> bool {
     true
 }
 
-pub fn load(state: &mut HubState, password: &str) -> bool {
+pub fn load(state: &mut HubState, password: &[u8]) -> bool {
     LOADING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The uhist| lines may come before the hs|upgradehistory line (2.5.6 wrote
+    // them in that order): hold up to the hard maximum, trim once at the end.
+    state.uhist_loading = true;
     let ok = load_inner(state, password);
+    state.uhist_loading = false;
+    crate::uhist::trim(state);
     LOADING.store(false, std::sync::atomic::Ordering::Relaxed);
     ok
 }
@@ -1049,7 +1109,18 @@ fn saved_counter(value: &str) -> u64 {
     }
     digits.parse().unwrap_or(0)
 }
-fn load_inner(state: &mut HubState, password: &str) -> bool {
+fn config_read_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        "[HUB] Config file not found\n".into()
+    } else {
+        format!(
+            "[HUB] Failed to read {HUB_CONFIG_FILE}: {}\n",
+            crate::net::strerror(err)
+        )
+    }
+}
+
+fn load_inner(state: &mut HubState, password: &[u8]) -> bool {
     refusal_set(String::new());
     // a|/o| lines that did not parse.
     let mut cfg_bad_users = 0u32;
@@ -1066,9 +1137,12 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
         }
     }
 
-    let Ok(file) = fs::read(HUB_CONFIG_FILE) else {
-        crate::hlog_error!("[HUB] Config file not found\n");
-        return false;
+    let file = match fs::read(HUB_CONFIG_FILE) {
+        Ok(file) => file,
+        Err(err) => {
+            crate::hlog_error!("{}", config_read_error(&err));
+            return false;
+        }
     };
     let hdr = SALT_SIZE + GCM_IV_LEN + GCM_TAG_LEN;
     // HC2-5: a config is far smaller than the 256 MiB cap
@@ -1081,7 +1155,7 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
     let tag = &file[SALT_SIZE + GCM_IV_LEN..hdr];
     let ct = &file[hdr..];
 
-    let key = crypto::derive_config_key(password.as_bytes(), salt, PBKDF2_ITERATIONS);
+    let key = crypto::derive_config_key(password, salt, PBKDF2_ITERATIONS);
     let Some(plain) = crypto::gcm_decrypt_detached(key.as_ref(), iv, &[], ct, tag) else {
         crate::hlog_error!(
             "[HUB] Config decryption failed (wrong password, corrupted file, or written before 2.5.0: run 2.5.0 once)\n"
@@ -1302,7 +1376,7 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
             // so a hand-edited or damaged line is dropped, not trusted.  Case
             // variants of one channel / mask (from an older c|-style store)
             // merge there, newest stamp wins.
-            "C" | "D" | "B" | "N" | "S" => {
+            "C" | "D" | "B" | "N" | "S" | "J" => {
                 if let Some(p) = v.rfind('|') {
                     storage::put_record(state, k, &v[..p], atoll(&v[p + 1..]));
                 }
@@ -1356,27 +1430,25 @@ fn load_inner(state: &mut HubState, password: &str) -> bool {
                         trunc_string(v, 41)
                     );
                 }
-                state.conn_cfg.fix();
             }
             _ => {}
         }
     }
 
-    if dedup_records(state) {
-        write(state);
-    }
+    let dedup_changed = dedup_records(state);
     // Drop flag / binding records with no user, then give every user that
     // has none what they could do before flags (admins +a, opers *).
     let access_before = state.uflag_records.len() + state.uchan_records.len();
     access::prune(state);
     let mut access_changed = state.uflag_records.len() + state.uchan_records.len() != access_before;
     access_changed |= access::migrate(state) > 0;
-    if access_changed {
-        write(state);
-    } else if cfg_bad_users > 0 || cfg_acl_fixed > 0 {
-        // Rewrite once so unparseable user lines and IP-list lines that were
-        // dropped or canonicalised leave the file for good.
-        write(state);
+    // One rewrite for all of it: dedup, access migration, and unparseable
+    // user lines or IP-list lines that were dropped or canonicalised.
+    if (dedup_changed || access_changed || cfg_bad_users > 0 || cfg_acl_fixed > 0) && !write(state)
+    {
+        crate::hlog_warning!(
+            "[HUB] Config was changed while loading but could not be saved; the changes are in memory only and are redone at the next start\n"
+        );
     }
 
     for u in &state.user_records {
@@ -1399,6 +1471,45 @@ pub fn next_record_ts(prev: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// A save that fails keeps `config_dirty` set (and the writer never clears it).
+    /// The save is made to fail before it touches any file (a user record past its
+    /// line bound); the success path is covered by the C probe.
+    #[test]
+    fn failed_save_keeps_config_dirty() {
+        let _g = TEST_IO.lock().unwrap_or_else(|e| e.into_inner()); // no other test turns saving off
+        let mut state = HubState::new();
+        state.user_records.push(crate::state::UserRecord {
+            uuid: "d0000000-0000-4000-8000-000000000002".into(),
+            name: "x".repeat(USER_LINE_MAX),
+            typ: 'o',
+            is_active: true,
+            timestamp: 1,
+            ..Default::default()
+        });
+        state.config_dirty = false;
+        assert!(!write(&mut state));
+        assert!(state.config_dirty);
+        state.config_dirty = false;
+        assert!(!write(&mut state)); // the next failure sets it again
+        assert!(state.config_dirty);
+    }
+
+    #[test]
+    fn config_read_errors_include_actual_cause() {
+        use nix::libc::{EACCES, EISDIR, ENOENT};
+        let msg = |errno| config_read_error(&std::io::Error::from_raw_os_error(errno));
+        assert_eq!(msg(ENOENT), "[HUB] Config file not found\n");
+        assert_eq!(
+            msg(EACCES),
+            format!("[HUB] Failed to read {HUB_CONFIG_FILE}: Permission denied\n")
+        );
+        assert_eq!(
+            msg(EISDIR),
+            format!("[HUB] Failed to read {HUB_CONFIG_FILE}: Is a directory\n")
+        );
+    }
+
     use super::*;
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\
@@ -1407,6 +1518,47 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg=";
     fn real_key() -> String {
         let (_, p) = crypto::generate_combined_keypair().unwrap();
         crypto::b64_encode(&p)
+    }
+
+    /// C `cl19` (fix1223 vec_probe): the newer mask record wins at load, a
+    /// delete beats an add on a tie, last_used is the maximum.
+    #[test]
+    fn mask_merge_matches_c() {
+        let run = |recs: &[(bool, i64, i64)]| {
+            let mut s = HubState::new();
+            s.user_records.push(UserRecord {
+                uuid: "22222222-2222-4222-8222-222222222222".into(),
+                name: "root".into(),
+                typ: 'a',
+                is_active: true,
+                timestamp: 50,
+                last_seen: 50,
+                ..Default::default()
+            });
+            for &(act, ts, lu) in recs {
+                s.mask_records.push(MaskRecord {
+                    uuid: "22222222-2222-4222-8222-222222222222".into(),
+                    mask: "*!*@gone.example.net".into(),
+                    is_active: act,
+                    last_used: lu,
+                    timestamp: ts,
+                });
+            }
+            dedup_records(&mut s);
+            s.mask_records
+                .iter()
+                .map(|m| (m.is_active, m.timestamp, m.last_used))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(&[(true, 100, 900), (false, 200, 0)]),
+            [(false, 200, 900)]
+        );
+        assert_eq!(run(&[(true, 100, 0), (false, 100, 0)]), [(false, 100, 0)]);
+        assert_eq!(run(&[(false, 100, 5), (true, 100, 0)]), [(false, 100, 5)]);
+        assert_eq!(run(&[(false, 200, 0), (true, 300, 50)]), [(true, 300, 50)]);
+        assert_eq!(run(&[(true, 300, 0), (false, 200, 70)]), [(true, 300, 70)]);
+        assert_eq!(run(&[(true, 100, 7), (true, 100, 9)]), [(true, 100, 9)]);
     }
 
     #[test]

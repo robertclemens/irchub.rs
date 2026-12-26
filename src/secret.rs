@@ -20,25 +20,38 @@ pub struct Locked<const N: usize> {
     // Declared first so it drops first: unlock, then the wiped buffer is freed.
     _guard: Option<region::LockGuard>,
     lock_err: Option<String>,
-    buf: Box<[u8; N]>,
+    buf: Box<[u8]>,
+    offset: usize,
 }
 
 impl<const N: usize> Locked<N> {
     pub fn new() -> Self {
-        let buf = Box::new([0u8; N]);
-        // Miri cannot call mlock (a foreign function): unlocked under it
-        #[cfg(not(miri))]
-        let (guard, lock_err) = match region::lock(buf.as_ptr(), N) {
-            Ok(g) => (Some(g), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-        #[cfg(miri)]
-        let (guard, lock_err) = (None, None);
-        Locked {
-            _guard: guard,
-            lock_err,
+        Self::from_buffer(Box::new([0u8; N]), 0)
+    }
+
+    /// Give independently dropped password copies disjoint locked pages.
+    #[cfg(not(miri))]
+    pub fn new_isolated() -> Self {
+        let page = region::page::size();
+        let buf = vec![0; N.next_multiple_of(page) + page - 1].into_boxed_slice();
+        let offset = buf.as_ptr().align_offset(page);
+        Self::from_buffer(buf, offset)
+    }
+
+    #[cfg(miri)]
+    pub fn new_isolated() -> Self {
+        Self::new()
+    }
+
+    fn from_buffer(buf: Box<[u8]>, offset: usize) -> Self {
+        let mut value = Self {
+            _guard: None,
+            lock_err: None,
             buf,
-        }
+            offset,
+        };
+        value.relock();
+        value
     }
 
     /// Why the mlock failed (None when locked, or under Miri).
@@ -51,20 +64,55 @@ impl<const N: usize> Locked<N> {
     }
 
     pub fn get(&self) -> &[u8; N] {
-        &self.buf
+        self.buf[self.offset..self.offset + N]
+            .try_into()
+            .expect("fixed secret length")
     }
 
     pub fn set(&mut self, src: &[u8; N]) {
-        self.buf.copy_from_slice(src);
+        self.as_mut_bytes().copy_from_slice(src);
     }
 
     pub fn wipe(&mut self) {
-        self.buf.zeroize();
+        self.as_mut_bytes().zeroize();
     }
 
     pub fn is_zero(&self) -> bool {
-        self.buf.iter().all(|&b| b == 0)
+        self.get().iter().all(|&b| b == 0)
     }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        let n = self.get().iter().position(|&b| b == 0).unwrap_or(N);
+        &self.get()[..n]
+    }
+
+    pub fn set_bytes(&mut self, src: &[u8]) {
+        self.wipe();
+        let n = src.len().min(N.saturating_sub(1));
+        self.as_mut_bytes()[..n].copy_from_slice(&src[..n]);
+    }
+
+    pub fn as_mut_bytes(&mut self) -> &mut [u8; N] {
+        (&mut self.buf[self.offset..self.offset + N])
+            .try_into()
+            .expect("fixed secret length")
+    }
+
+    /// Memory locks are lost across daemonization.
+    #[cfg(not(miri))]
+    pub fn relock(&mut self) {
+        self._guard = None;
+        match region::lock(self.get().as_ptr(), N) {
+            Ok(guard) => {
+                self._guard = Some(guard);
+                self.lock_err = None;
+            }
+            Err(err) => self.lock_err = Some(err.to_string()),
+        }
+    }
+
+    #[cfg(miri)]
+    pub fn relock(&mut self) {}
 
     /// NUL-terminated text stored in the buffer (the config password), cut at a
     /// character so [`Locked::as_str`] always reads it back whole.
@@ -74,14 +122,14 @@ impl<const N: usize> Locked<N> {
         while n > 0 && !s.is_char_boundary(n) {
             n -= 1;
         }
-        self.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.as_mut_bytes()[..n].copy_from_slice(&s.as_bytes()[..n]);
     }
 
     /// The stored text read in place: no copy of the secret is made (2.5.6;
     /// it was a wiped-on-drop String per use).
     pub fn as_str(&self) -> &str {
-        let n = self.buf.iter().position(|&b| b == 0).unwrap_or(N);
-        std::str::from_utf8(&self.buf[..n]).unwrap_or("")
+        let n = self.get().iter().position(|&b| b == 0).unwrap_or(N);
+        std::str::from_utf8(&self.get()[..n]).unwrap_or("")
     }
 }
 
@@ -93,73 +141,119 @@ impl<const N: usize> Default for Locked<N> {
 
 impl<const N: usize> Drop for Locked<N> {
     fn drop(&mut self) {
-        self.buf.zeroize();
+        self.as_mut_bytes().zeroize();
     }
 }
 
-/// One line from stdin, its line ending dropped, cut to `cap`-1 bytes at a
-/// character (C `fgets` + drain).  None at end of input, or on a line that
-/// is not UTF-8 (what `read_line` treated as an error).
-///
-/// Read a byte at a time straight from fd 0 into a buffer sized up front:
-/// std's `Stdin` keeps an 8 KiB buffer that would hold a typed or piped
-/// password after the read, out of reach of any wipe, and a growing String
-/// frees its old allocation unwiped (2.5.6; C: `setvbuf(stdin, _IONBF)`).
-/// Every prompt reads through here, so no buffered read ever runs ahead of
-/// it on the same stream.
-pub fn stdin_line(cap: usize) -> Option<zeroize::Zeroizing<String>> {
-    stdin_line_fit(cap).map(|(line, _)| line)
+#[derive(Debug)]
+pub enum InputError {
+    Long,
+    Invalid,
+    End,
+    Io(nix::errno::Errno),
 }
 
-/// [`stdin_line`] plus whether the line fit `cap`-1 bytes (CF2-1: a password
-/// prompt refuses an over-long answer instead of using its cut start; C
-/// `read_line` / `flush_stdin_if_needed` return the same).
-pub fn stdin_line_fit(cap: usize) -> Option<(zeroize::Zeroizing<String>, bool)> {
+pub fn valid_input(bytes: &[u8], legacy: bool) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b != 0 && (legacy || (0x20..=0x7e).contains(&b)))
+}
+
+static KEEP_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAS_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While on, an over-long read keeps its cut text (cap - 1 bytes) and returns
+/// Ok, with `take_cut()` true afterwards, instead of Err(Long): for the one
+/// caller that must reproduce 2.5.6's cut password (hub start).  Every other
+/// reader refuses and wipes (C `cli_keep_cut`).
+pub fn keep_cut(on: bool) {
+    KEEP_CUT.store(on, std::sync::atomic::Ordering::Relaxed);
+    WAS_CUT.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the last read under `keep_cut` was cut.
+pub fn take_cut() -> bool {
+    WAS_CUT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Read directly into the caller's buffer, with one byte reserved for NUL.
+/// Every prompt uses unbuffered fd reads so stdin never reads ahead.
+pub(crate) fn read_input(buf: &mut [u8], legacy: bool) -> Result<usize, InputError> {
+    use nix::errno::Errno;
     use std::os::fd::AsFd;
+    use zeroize::Zeroizing;
+
     let stdin = std::io::stdin();
-    let keep = cap.saturating_sub(1);
-    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(keep));
+    let mut used = 0;
     let mut any = false;
-    let mut fit = true;
-    let mut b = [0u8; 1];
+    let mut cr = false;
+    let mut invalid = false;
+    let mut long = false;
+    let mut scratch = Zeroizing::new([0u8; 1]);
+    let mut push = |byte| {
+        if used < buf.len() - 1 {
+            buf[used] = byte;
+            used += 1;
+        } else {
+            long = true;
+        }
+    };
     loop {
-        match nix::unistd::read(stdin.as_fd(), &mut b) {
-            Ok(0) => break,
+        match nix::unistd::read(stdin.as_fd(), &mut scratch[..]) {
+            Ok(0) => {
+                if !any {
+                    return Err(InputError::End);
+                }
+                if cr {
+                    if legacy {
+                        push(b'\r');
+                    } else {
+                        invalid = true;
+                    }
+                }
+                break;
+            }
             Ok(_) => {
                 any = true;
-                if b[0] == b'\n' {
+                if scratch[0] == b'\n' {
                     break;
                 }
-                if buf.len() < keep {
-                    buf.push(b[0]);
-                } else if b[0] != b'\r' {
-                    fit = false;
+                if cr {
+                    if legacy {
+                        push(b'\r');
+                    } else {
+                        invalid = true;
+                    }
+                }
+                cr = scratch[0] == b'\r';
+                if !cr {
+                    invalid |= !valid_input(&scratch[..], legacy);
+                    push(scratch[0]);
                 }
             }
-            Err(nix::errno::Errno::EINTR) => {}
-            Err(_) => break,
+            Err(Errno::EINTR) => {}
+            Err(err) => return Err(InputError::Io(err)),
         }
     }
-    b.zeroize();
-    if !any {
-        return None;
+    if invalid {
+        return Err(InputError::Invalid);
     }
-    if let Some(r) = buf.iter().position(|&c| c == b'\r') {
-        buf[r..].zeroize();
-        buf.truncate(r);
+    if long {
+        if !KEEP_CUT.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(InputError::Long);
+        }
+        WAS_CUT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // A cut inside a character: back off to its start (the C cut does too).
-    let valid = match std::str::from_utf8(&buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => return None,
-    };
-    buf[valid..].zeroize();
-    buf.truncate(valid);
-    // Moves the buffer (no copy); it is valid UTF-8 by now.
-    String::from_utf8(std::mem::take(&mut *buf))
-        .ok()
-        .map(|l| (zeroize::Zeroizing::new(l), fit))
+    buf[used] = 0;
+    Ok(used)
+}
+
+pub(crate) fn stdin_answer(cap: usize) -> Result<zeroize::Zeroizing<String>, InputError> {
+    let mut buf = zeroize::Zeroizing::new(vec![0; cap.max(1)]);
+    let used = read_input(&mut buf, false)?;
+    buf.truncate(used);
+    let line = String::from_utf8(std::mem::take(&mut *buf)).expect("ASCII input");
+    Ok(zeroize::Zeroizing::new(line))
 }
 
 #[cfg(test)]

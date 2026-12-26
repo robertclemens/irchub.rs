@@ -190,7 +190,7 @@ pub fn process_chan_request(state: &mut HubState, ci: usize, payload: &str) {
 
     let nick = state
         .bot_entry(&id, "n")
-        .map(|v| trunc_string(v, MAX_NICK))
+        .map(|v| trunc_string(v, ESC_NICK_MAX))
         .unwrap_or_default();
     let hostmask = requester_hostmask(state, &id);
 
@@ -432,7 +432,7 @@ pub fn process_forward_chan_reply(state: &mut HubState, ci: usize, payload: &str
 }
 
 /// Re-export so the admin handler can stamp a purge without importing `mesh`.
-pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> bool {
+pub fn broadcast_purge(state: &mut HubState, cutoff: i64) -> Option<mesh::PurgeSent> {
     mesh::broadcast_purge(state, cutoff)
 }
 

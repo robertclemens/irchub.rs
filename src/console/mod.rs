@@ -125,6 +125,36 @@ pub struct ConsoleLink {
 }
 
 impl ConsoleLink {
+    #[cfg(test)]
+    pub(crate) fn test_link() -> Self {
+        let (stream, _) = UnixStream::pair().unwrap();
+        Self {
+            stream,
+            admin: "admin".into(),
+            ed_pub: [0; 32],
+            outq: Vec::new(),
+            outq_off: 0,
+            sub_status: false,
+            sub_tree: false,
+            sub_upg: false,
+            log_level: -1,
+            log_next: ring_next(),
+            drops: 0,
+            status_last: String::new(),
+            upg_last: String::new(),
+            tree_hash: None,
+            me_last: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reply(&mut self) -> String {
+        assert_eq!(self.outq[4], CONSOLE_REPLY);
+        let text = String::from_utf8(self.outq[5..].to_vec()).unwrap();
+        self.outq.clear();
+        text
+    }
+
     /// Queue one frame.  A CONSOLE_REPLY never drops: false = the queue is
     /// over its cap and the console must be closed.  Events are dropped (and
     /// counted) instead.
@@ -159,12 +189,25 @@ impl ConsoleLink {
         true
     }
 
-    fn event(&mut self, topic: &str, data: &[u8]) {
+    /// True when the event was queued (not dropped for a full queue).
+    fn event(&mut self, topic: &str, data: &[u8]) -> bool {
+        let drops = self.drops;
         let mut b = Vec::with_capacity(topic.len() + 1 + data.len());
         b.extend_from_slice(topic.as_bytes());
         b.push(b'|');
         b.extend_from_slice(data);
-        self.send(CMD_CONSOLE, &b);
+        self.send(CMD_CONSOLE, &b) && self.drops == drops
+    }
+
+    /// A state snapshot: the next tick sends it again when the queue is full,
+    /// so nothing is lost and it is not counted as dropped.
+    fn snapshot(&mut self, topic: &str, data: &[u8]) -> bool {
+        let drops = self.drops;
+        let queued = self.event(topic, data);
+        if !queued {
+            self.drops = drops;
+        }
+        queued
     }
 
     pub fn has_pending(&self) -> bool {
@@ -259,6 +302,16 @@ pub fn log_ring_init() -> bool {
         r.text = Some(m); // an anonymous mapping: already zero
         true
     })
+}
+
+/// The ring's lock is lost at fork (daemonize): lock it again.  Silent: the
+/// first lock warned already, and stderr is /dev/null by now (M-22).
+pub fn log_ring_relock() {
+    RING.with_borrow(|r| {
+        if let Some(m) = r.text.as_ref() {
+            let _ = m.lock();
+        }
+    });
 }
 
 /// hub_log feeds every line at or under console_log_level in here:
@@ -433,6 +486,11 @@ fn refresh_creds(state: &mut HubState, force: bool) {
     let Some(core) = state.console.as_mut() else {
         return;
     };
+    {
+        // every pass: a rename changes no admin record, and new consoles need it
+        let mut p = core.shared.lock().unwrap_or_else(|e| e.into_inner());
+        p.hubname = name;
+    }
     if !force && core.cred_hash == Some(hash) {
         return;
     }
@@ -440,7 +498,6 @@ fn refresh_creds(state: &mut HubState, force: bool) {
     {
         let mut p = core.shared.lock().unwrap_or_else(|e| e.into_inner());
         p.creds = creds.clone();
-        p.hubname = name;
     }
     // A console whose admin was removed, or whose key changed, ends now.
     let mut i = 0;
@@ -830,10 +887,8 @@ fn subscribe(l: &mut ConsoleLink, topics: &str) -> bool {
         let next = ring_next();
         l.log_next = if !replay {
             next
-        } else if next > CONSOLE_LOG_RING as u64 {
-            next - CONSOLE_LOG_RING as u64 + 1
         } else {
-            1
+            next.saturating_sub(CONSOLE_LOG_RING as u64).max(1)
         };
     }
     l.log_level = want_log;
@@ -922,11 +977,7 @@ fn push_log(l: &mut ConsoleLink) {
         l.log_next = next;
         return;
     }
-    let oldest = if next > CONSOLE_LOG_RING as u64 {
-        next - CONSOLE_LOG_RING as u64 + 1
-    } else {
-        1
-    };
+    let oldest = next.saturating_sub(CONSOLE_LOG_RING as u64).max(1);
     if l.log_next < oldest {
         l.drops += oldest - l.log_next;
         l.log_next = oldest;
@@ -1023,20 +1074,26 @@ pub fn tick(state: &mut HubState) {
             continue;
         };
         if due {
-            if l.sub_status && !status.is_empty() && status != l.status_last {
+            if l.sub_status
+                && !status.is_empty()
+                && status != l.status_last
+                && l.snapshot("status", status.as_bytes())
+            {
                 l.status_last = status.clone();
-                l.event("status", status.as_bytes());
             }
             if l.sub_tree
                 && let (Some(rows), Some(h)) = (&rows, tree_hash)
                 && l.tree_hash != Some(h)
+                && l.snapshot("tree", rows.as_bytes())
             {
                 l.tree_hash = Some(h);
-                l.event("tree", rows.as_bytes());
             }
-            if l.sub_upg && !upg.is_empty() && upg != l.upg_last {
+            if l.sub_upg
+                && !upg.is_empty()
+                && upg != l.upg_last
+                && l.snapshot("upg", upg.as_bytes())
+            {
                 l.upg_last = upg.clone();
-                l.event("upg", upg.as_bytes());
             }
         }
         // "me|flags=<letters>": this admin's flags, once a subscription is in
@@ -1044,8 +1101,8 @@ pub fn tick(state: &mut HubState) {
         if (l.sub_status || l.sub_tree || l.sub_upg)
             && let Some(Some(f)) = flags_of.get(ci)
             && l.me_last.as_deref() != Some(f.as_str())
+            && l.snapshot("me", format!("flags={f}").as_bytes())
         {
-            l.event("me", format!("flags={f}").as_bytes());
             l.me_last = Some(f.clone());
         }
         push_log(l);
@@ -1064,7 +1121,143 @@ pub fn tick(state: &mut HubState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_ring_replay_and_catch_up() {
+        assert!(log_ring_init());
+        for _ in 0..CONSOLE_LOG_RING {
+            log_append(LOG_INFO, b"x");
+        }
+        let mut link = ConsoleLink::test_link();
+        subscribe(&mut link, "log=4,logreplay");
+        assert_eq!(link.log_next, 1);
+        push_log(&mut link);
+        assert_eq!(link.log_next, CONSOLE_LOG_RING as u64 + 1);
+        assert_eq!(link.drops, 0);
+        log_append(LOG_INFO, b"y");
+        link.log_next = 1;
+        push_log(&mut link);
+        assert_eq!(link.drops, 1);
+        assert_eq!(link.log_next, CONSOLE_LOG_RING as u64 + 2);
+    }
+
     use super::*;
+
+    /// 2026-12-22: the client table holds MAX_CLIENTS (192); the next console
+    /// is refused cleanly (its socket dropped, the table untouched).
+    #[test]
+    fn client_table_holds_192_and_refuses_the_193rd() {
+        assert_eq!(MAX_CLIENTS, 192);
+        let (_priv_key, pub_key) = crypto::generate_combined_keypair().unwrap();
+        let mut s = HubState::new();
+        s.user_records.push(crate::state::UserRecord {
+            uuid: "a0000000-0000-4000-8000-000000000009".into(),
+            name: "root".into(),
+            pubkey_b64: crypto::b64_encode(&pub_key),
+            has_pubkey: true,
+            typ: 'a',
+            is_active: true,
+            ..Default::default()
+        });
+        for i in 0..MAX_CLIENTS - 1 {
+            s.clients.push(HubClient::new_detached(
+                -1,
+                &format!("10.0.0.{}", i % 250),
+                MAX_BUFFER,
+            ));
+        }
+        let mut ed = [0u8; 32];
+        ed.copy_from_slice(&pub_key[..32]);
+        let (a, _a2) = UnixStream::pair().unwrap();
+        open_console(&mut s, a, "root".into(), "192.0.2.9".into(), &ed);
+        assert_eq!(s.clients.len(), MAX_CLIENTS); // the 192nd is taken
+        let (b, mut b2) = UnixStream::pair().unwrap();
+        open_console(&mut s, b, "root".into(), "192.0.2.9".into(), &ed);
+        assert_eq!(s.clients.len(), MAX_CLIENTS); // the 193rd is refused
+        let mut byte = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut b2, &mut byte).unwrap(), 0); // its end is closed
+    }
+
+    #[test]
+    fn refused_snapshot_is_not_counted_as_dropped() {
+        let mut link = ConsoleLink::test_link();
+        assert!(link.snapshot("status", b"x"));
+        let big = vec![b'x'; CONSOLE_CORE_OUTQ_MAX];
+        assert!(!link.snapshot("status", &big));
+        assert_eq!(link.drops, 0);
+        assert!(!link.event("log", &big));
+        assert_eq!(link.drops, 1);
+    }
+
+    #[test]
+    fn mesh_sync_logs_exclude_channel_keys() {
+        assert!(log_ring_init());
+        crate::logging::attach(LOG_NONE, LOG_DEBUG, HUB_LOG_FILE_SIZE);
+        let mut state = HubState::new();
+        let channel = "c|#room|dummy-join-key|0|add|4\n";
+        let learned = "K|#room|dummy-learned-key|0|5\n";
+        let bot = "b|bot|c|#room|dummy-bot-key|0|add|6\n";
+        for payload in [channel, learned, bot] {
+            crate::mesh::broadcast_sync_to_peers(&mut state, payload, -1);
+            crate::mesh::process_peer_sync(&mut state, payload, -1, false);
+        }
+        let logs = RING.with_borrow(|r| {
+            let m = r.text.as_ref().unwrap();
+            r.meta
+                .iter()
+                .enumerate()
+                .filter(|(_, meta)| meta.seq != 0)
+                .map(|(i, meta)| {
+                    String::from_utf8_lossy(
+                        &m[i * CONSOLE_LOG_LINE_MAX..i * CONSOLE_LOG_LINE_MAX + meta.len],
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(logs.contains("[kind=c id=#room ts=4]"), "{logs}");
+        assert!(logs.contains("[kind=K id=#room ts=5]"), "{logs}");
+        assert!(logs.contains("kind=global id=c ts=4 -> applied"), "{logs}");
+        assert!(
+            logs.contains("kind=b id=bot field=c ts=6 -> applied"),
+            "{logs}"
+        );
+        assert!(!logs.contains("dummy-"), "{logs}");
+    }
+
+    /// M-22: the ring's lock is lost at fork; log_ring_relock puts it back.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot model mmap, mlock and madvise")]
+    fn log_ring_relock_locks_it_again() {
+        fn locked(addr: usize) -> bool {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for l in smaps.lines() {
+                if let Some((range, _)) = l.split_once(' ')
+                    && let Some((a, b)) = range.split_once('-')
+                    && let Ok(start) = usize::from_str_radix(a, 16)
+                    && let Ok(end) = usize::from_str_radix(b, 16)
+                {
+                    inside = start <= addr && addr < end;
+                } else if inside && let Some(f) = l.strip_prefix("VmFlags:") {
+                    return f.split_whitespace().any(|w| w == "lo");
+                }
+            }
+            false
+        }
+        assert!(log_ring_init());
+        let addr = RING.with_borrow(|r| r.text.as_ref().unwrap().as_ptr() as usize);
+        // what a fork does to the lock
+        RING.with_borrow(|r| r.text.as_ref().unwrap().unlock().unwrap());
+        assert!(!locked(addr));
+        log_ring_relock();
+        // locks need RLIMIT_MEMLOCK room, as in the test above
+        let can = RING.with_borrow(|r| r.text.as_ref().unwrap().lock().is_ok());
+        if can {
+            RING.with_borrow(|r| r.text.as_ref().unwrap().unlock().unwrap());
+            log_ring_relock();
+            assert!(locked(addr));
+        }
+    }
 
     /// The ring is its own mapping, MADV_DONTDUMP ("dd") and mlock'd ("lo"
     /// when RLIMIT_MEMLOCK allows it); a reused slot keeps no older bytes.
@@ -1079,10 +1272,12 @@ mod tests {
         let mut inside = false;
         for l in smaps.lines() {
             if let Some((range, _)) = l.split_once(' ')
-                && let Some((a, _)) = range.split_once('-')
+                && let Some((a, b)) = range.split_once('-')
                 && let Ok(start) = usize::from_str_radix(a, 16)
+                && let Ok(end) = usize::from_str_radix(b, 16)
             {
-                inside = start == addr;
+                // The kernel can merge adjacent mappings with the same flags.
+                inside = start <= addr && addr < end;
             } else if inside && let Some(f) = l.strip_prefix("VmFlags:") {
                 flags = Some(f.to_string());
             }
@@ -1103,5 +1298,35 @@ mod tests {
             assert!(t[9..].iter().all(|&b| b == 0));
             assert_eq!(r.meta[slot].level, LOG_INFO);
         });
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_tests {
+    //! fix1224b_con_main_probe.c CH-102: a hub rename reaches new consoles without an admin
+    //! record changing.
+    use super::*;
+
+    #[test]
+    fn hub_rename_is_published_without_a_credential_change() {
+        let _g = crate::config::NoSave::new(); // start() saves the config
+        let mut st = HubState::new();
+        st.hub_friendly_name = "one".to_string();
+        assert!(start(&mut st)); // publishes the name with the credentials
+        let name = |st: &HubState| {
+            st.console
+                .as_ref()
+                .unwrap()
+                .shared
+                .lock()
+                .unwrap()
+                .hubname
+                .clone()
+        };
+        assert_eq!(name(&st), "one");
+        st.hub_friendly_name = "two".to_string();
+        refresh_creds(&mut st, false); // no admin record changed
+        assert_eq!(name(&st), "two");
+        stop(&mut st);
     }
 }

@@ -98,7 +98,10 @@ fn ip_known(state: &HubState, ip: &str, t: i64) -> bool {
         return true;
     }
     if let Some(e) = state.known_ips.iter().find(|e| e.0 == ip) {
-        return t - e.1 < KNOWN_IP_MEMORY;
+        // a stale hit is not a verdict: the roster and SSH checks still apply
+        if t - e.1 < KNOWN_IP_MEMORY {
+            return true;
+        }
     }
     if state.roster.iter().any(|r| r.ip == ip) {
         return true;
@@ -184,13 +187,14 @@ fn ip_block_start(
     i: usize,
     t: i64,
     base: i32,
-    strike: bool,
+    strike_ip: Option<&str>, // Some(address) for a strike block
     why: &str,
     strikes: i32,
 ) -> i32 {
     let mut secs = i64::from(base);
-    if strike {
-        let known = ip_known(state, &state.ip_limits[i].ip, t);
+    if let Some(ip) = strike_ip {
+        // the address itself: the entry's key may be its /64
+        let known = ip_known(state, ip, t);
         let e = &mut state.ip_limits[i];
         if e.last_block > 0 && t - e.last_block < SSH_BLOCK_MEMORY {
             if e.level < 30 {
@@ -244,8 +248,8 @@ const BLOCK_END_LINES: i32 = 5;
 /// with the number of connects refused during it).  Main thread, every few
 /// seconds.
 pub fn hub_ip_blocks_tick(state: &mut HubState, t: i64) {
-    if t - state.last_block_tick < 2 {
-        return;
+    if t >= state.last_block_tick && t - state.last_block_tick < 2 {
+        return; // (a clock set back must not stall the tick)
     }
     state.last_block_tick = t;
     let mut lines = 0;
@@ -343,7 +347,7 @@ pub fn is_ip_allowed(state: &mut HubState, ip: &str) -> bool {
     state.ip_limits[i].churn_count += 1;
     if state.ip_limits[i].churn_count > cc.churn_n {
         let n = state.ip_limits[i].churn_count;
-        let secs = ip_block_start(state, i, t, cc.churn_block, false, "connection churn", n);
+        let secs = ip_block_start(state, i, t, cc.churn_block, None, "connection churn", n);
         crate::hlog_warning!(
             "[RATE_LIMIT] IP {ip} connection churn flood ({} conns/{}s) — blocked {}s\n",
             n,
@@ -409,7 +413,7 @@ pub fn record_failed_auth(state: &mut HubState, ip: &str, why: &str) {
 
     if state.ip_limits[i].failed_auth_count >= cc.fail_n {
         let n = state.ip_limits[i].failed_auth_count;
-        let secs = ip_block_start(state, i, t, cc.fail_block, true, why, n);
+        let secs = ip_block_start(state, i, t, cc.fail_block, Some(ip), why, n);
         let rep = if state.ip_limits[i].level > 0 {
             format!(", block {} within 24 h", state.ip_limits[i].level + 1)
         } else {
@@ -475,10 +479,17 @@ pub fn ssh_admit(state: &mut HubState, ip: &str) -> bool {
 /// cleanup_old_ip_limits(): drop idle, unblocked entries older than an hour.
 pub fn cleanup_old_ip_limits(state: &mut HubState) {
     let t = now();
+    let (fail_s, churn_s) = (
+        i64::from(state.conn_cfg.fail_s),
+        i64::from(state.conn_cfg.churn_s),
+    );
     state.ip_limits.retain(|e| {
         !(e.active_connections == 0
             && e.blocked_until == 0
             && t - e.first_seen > 3600
+            // a strike count or churn window still running is not idle
+            && t - e.last_failed_auth > fail_s
+            && t - e.churn_window_start >= churn_s
             && (e.last_block == 0 || t - e.last_block >= SSH_BLOCK_MEMORY))
     });
 }
@@ -520,6 +531,65 @@ mod tests {
         // One past the window's cap trips the temporary block.
         assert!(!is_ip_allowed(&mut s, "203.0.113.9"));
         assert!(!is_ip_allowed(&mut s, "203.0.113.9"));
+    }
+
+    #[test]
+    fn expired_known_ip_still_checks_the_roster() {
+        let mut s = HubState::new();
+        let t = 10_000_000;
+        s.known_ips
+            .push(("203.0.113.5".to_string(), t - KNOWN_IP_MEMORY - 1));
+        assert!(!ip_known(&s, "203.0.113.5", t));
+        s.roster.push(crate::state::BotRoster {
+            ip: "203.0.113.5".to_string(),
+            ..Default::default()
+        });
+        assert!(ip_known(&s, "203.0.113.5", t));
+        // a fresh hit still answers on its own
+        s.roster.clear();
+        s.known_ips[0].1 = t - 1;
+        assert!(ip_known(&s, "203.0.113.5", t));
+    }
+
+    /// CH-003: an entry first seen long ago but with a running strike count or churn window is
+    /// kept; an idle one is dropped.
+    #[test]
+    fn cleanup_keeps_entries_with_recent_activity() {
+        let mut s = HubState::new();
+        let t = now();
+        for ip in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+            let i = find_or_create(&mut s, ip).unwrap();
+            s.ip_limits[i].first_seen = t - 7200;
+            s.ip_limits[i].churn_window_start = t - 7200;
+        }
+        s.ip_limits[0].last_failed_auth = t - 5;
+        s.ip_limits[0].failed_auth_count = 2;
+        s.ip_limits[1].churn_window_start = t - 1;
+        s.ip_limits[1].churn_count = 3;
+        cleanup_old_ip_limits(&mut s);
+        let left: Vec<&str> = s.ip_limits.iter().map(|e| e.ip.as_str()).collect();
+        assert_eq!(left, ["198.51.100.1", "198.51.100.2"]);
+    }
+
+    /// CH-002: a known IPv6 peer's strikes keep the flat block length: the entry's key is
+    /// its /64, not its address.
+    #[test]
+    fn known_ipv6_peer_blocks_stay_flat() {
+        let mut s = HubState::new();
+        s.peers.push(crate::state::PeerConfig {
+            ip: "2001:db8:1:2::5".to_string(),
+            ..Default::default()
+        });
+        s.conn_cfg.fail_n = 1;
+        s.conn_cfg.fail_s = 1000;
+        s.conn_cfg.fail_block = 60;
+        for _ in 0..3 {
+            record_failed_auth(&mut s, "2001:db8:1:2::5", "bad login");
+            let i = find_or_create(&mut s, "2001:db8:1:2::5").unwrap();
+            assert!(s.ip_limits[i].blocked_until > 0);
+            assert!(s.ip_limits[i].blocked_until - now() <= 61);
+            s.ip_limits[i].blocked_until = 0;
+        }
     }
 
     #[test]

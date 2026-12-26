@@ -94,6 +94,14 @@ pub fn stamp_user(state: &mut HubState, ui: usize, t: i64) {
     }
 }
 
+/// A time field: plain decimal digits only (no blank, no sign), at most 18.
+fn parse_ts(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 18 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// One validated CMD_ACTIVITY line: the record it names and its time.
 /// `a|uuid|ts` or `m|uuid|mask|ts`; the time is always the last field, so a
 /// mask may hold a '|' of its own.  `B|chan|mask|ts`: a ban mask never holds
@@ -111,7 +119,7 @@ fn parse_line(state: &HubState, line: &str) -> Option<(Slot, i64, String)> {
         {
             return None;
         }
-        let ts: i64 = f[3].parse().ok()?;
+        let ts = parse_ts(f[3])?;
         let bi = crate::modes::ban_used_slot(state, f[1], f[2])?;
         return Some((Slot::Ban(bi), ts, format!("B|{}|{}|{ts}\n", f[1], f[2])));
     }
@@ -123,7 +131,7 @@ fn parse_line(state: &HubState, line: &str) -> Option<(Slot, i64, String)> {
         return None;
     }
     let last = line.rfind('|')?;
-    let ts: i64 = line[last + 1..].parse().ok()?;
+    let ts = parse_ts(&line[last + 1..])?;
     if b[0] == b'a' {
         if last != 38 {
             return None;
@@ -369,6 +377,9 @@ mod tests {
             Some((Slot::Mask(0), 300, _))
         ));
         assert!(parse_line(&s, &format!("a|{U}|x")).is_none());
+        assert!(parse_line(&s, &format!("a|{U}| 200")).is_none());
+        assert!(parse_line(&s, &format!("a|{U}|+200")).is_none());
+        assert!(parse_line(&s, &format!("a|{U}|1234567890123456789")).is_none());
         assert!(parse_line(&s, &format!("a|{U}|1|2")).is_none());
         assert!(parse_line(&s, &format!("m|{U}||5")).is_none());
         assert!(parse_line(&s, "a|11111111-2222-3333-4444-55555555555z|5").is_none());

@@ -10,8 +10,7 @@
 //!      slot (0-based) of slots = the bots of one origin with this first
 //!      server; with slots > 1 a dial waits for a second t where
 //!      t % (slots * pace_gap) == slot * pace_gap (one host, one clock);
-//!      no uuids (2.5.5) = unplaced: no server has room under maxperhost,
-//!      the bot stays off IRC until a new order
+//!      no uuids = no current candidates; U distinguishes placed from unplaced
 //!      a bot's server order, computed by the hubs (never stored on a hub,
 //!      cached by the bot; server order plan 2026-11-24)
 //!   I: <hub-seen ip>|<its fcrdns name|->|<irc src ip|->|<its fcrdns name|->|
@@ -31,9 +30,19 @@
 //! SHA-256(<net_id> "|" <key>) with the RFC 9562 version-8 / variant bits set,
 //! where <key> = lower(host without one trailing '.') ":" port.  Every entry
 //! has an explicit port (1..65535): one typed without gets POOL_DEFAULT_PORT,
-//! so "host" and "host:6667" are one entry; TLS is port 6697 (the bot's rule).
-//! The same server added on any hub or bot is the same record, and a value
-//! whose uuid does not match its own net_id/host/port is refused.
+//! so "host" and "host:6667" are one entry.  The same server added on any hub
+//! or bot is the same record, and a value whose uuid does not match its own
+//! net_id/host/port is refused.
+//!
+//!   J: <uuid>|<verify|noverify|off>|<admin|auto>|<add|del>   (2.5.7, stamp ts)
+//!      the TLS setting of the S| entry <uuid>: its own record, so S| stays
+//!      byte for byte what 2.5.6 parses.  Any port.  `admin`: typed by an
+//!      admin; `auto`: decided by the hubs from the bots' certificate checks,
+//!      always stamped POOL_AUTO_TS so any admin record wins after a split, and
+//!      between two automatic ones verify beats noverify (the byte-wise greater
+//!      value wins a stamp tie, "verify" > "noverify").  A server with no J
+//!      record was added before 2.5.7: on 6697 it is "checking" (TLS, any
+//!      certificate, the result reported), else off.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -89,6 +98,12 @@ pub const POOL_I_LINE_MAX: usize = 2 + 3 * (POOL_IP_TEXT_MAX + 1 + POOL_DNS_NAME
 pub const POOL_U_LINE_MAX: usize = 2 + 1 + 1 + 20 + 16;
 /// What I| and U| add to a bot's payload (one each).
 pub const POOL_IU_LINES_MAX: usize = POOL_I_LINE_MAX + POOL_U_LINE_MAX;
+/// J| (2.5.7): tag + uuid + mode + by + op + separators + stamp, rounded up.
+pub const POOL_J_LINE_MAX: usize = 2 + POOL_UUID_LEN + 1 + 8 + 1 + 5 + 1 + 3 + 1 + 20 + 16;
+/// The oldest stamp: any admin record is newer.
+pub const POOL_AUTO_TS: i64 = 1;
+/// A server with no J| on this port is "checking".
+pub const POOL_TLS_DEFAULT_PORT: i32 = 6697;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PoolState {
@@ -127,6 +142,25 @@ pub struct PoolSrv {
     pub deleted: bool,
 }
 
+/// The TLS setting of a server (J|).  Values are ordered loosest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum PoolTlsMode {
+    #[default]
+    Off,
+    Noverify,
+    Verify,
+}
+
+/// A parsed J| value (C `pool_tls_t`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolTls {
+    pub uuid: String,
+    pub mode: PoolTlsMode,
+    /// decided by the hubs, not typed by an admin
+    pub by_auto: bool,
+    pub deleted: bool,
+}
+
 /// A bot's R| server order (C `pool_order_t`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolOrder {
@@ -138,7 +172,7 @@ pub struct PoolOrder {
     pub slots: i32,
     /// the network's pace gap
     pub gap: i32,
-    /// 0..POOL_ORDER_MAX server uuids (0 = unplaced)
+    /// 0..POOL_ORDER_MAX server uuids (0 = no current candidates)
     pub ids: Vec<String>,
 }
 
@@ -250,6 +284,16 @@ pub fn host_ok(s: &str) -> bool {
         return false;
     }
     alnum
+}
+
+/// [`host_ok`] plus: a bracketed host must hold a real IPv6 address.  For
+/// admin entry only; stored and peer records keep loading by [`host_ok`].
+pub fn host_dialable(s: &str) -> bool {
+    host_ok(s)
+        && match s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            Some(lit) => lit.parse::<Ipv6Addr>().is_ok(),
+            None => true,
+        }
 }
 
 /// A NETWORK= value: 1..POOL_NET_NAME_MAX printable ASCII, no '|' or ','.
@@ -472,6 +516,162 @@ pub fn hostport_parse(input: &str) -> Option<(String, i32)> {
     host_ok(host).then(|| (host.to_string(), port))
 }
 
+// ---- J| (2.5.7) --------------------------------------------------------------
+
+pub fn tls_mode_name(m: PoolTlsMode) -> &'static str {
+    match m {
+        PoolTlsMode::Verify => "verify",
+        PoolTlsMode::Noverify => "noverify",
+        PoolTlsMode::Off => "off",
+    }
+}
+
+pub fn tls_mode_parse(s: &str) -> Option<PoolTlsMode> {
+    match s {
+        "verify" => Some(PoolTlsMode::Verify),
+        "noverify" => Some(PoolTlsMode::Noverify),
+        "off" => Some(PoolTlsMode::Off),
+        _ => None,
+    }
+}
+
+/// Is `s` shaped like a pool uuid (8-4-4-4-12 lower-case hex)?
+pub fn uuid_shape_ok(s: &str) -> bool {
+    uuid_shape(s.as_bytes())
+}
+
+/// Parse a J| value.  None on any shape error or a uuid that is not 36
+/// lower-case hex-and-dash characters.
+pub fn tls_parse(value: &str) -> Option<PoolTls> {
+    let f = split_fields(value, 4, POOL_J_LINE_MAX)?;
+    if !uuid_shape_ok(f[0]) {
+        return None;
+    }
+    let mode = tls_mode_parse(f[1])?;
+    let deleted = op_parse(f[3])?;
+    let by_auto = match f[2] {
+        "admin" => false,
+        "auto" => true,
+        _ => return None,
+    };
+    Some(PoolTls {
+        uuid: f[0].to_string(),
+        mode,
+        by_auto,
+        deleted,
+    })
+}
+
+/// Format a J| value (no tag, no stamp); None if it would not parse back.
+pub fn tls_format(t: &PoolTls) -> Option<String> {
+    let v = format!(
+        "{}|{}|{}|{}",
+        t.uuid,
+        tls_mode_name(t.mode),
+        if t.by_auto { "auto" } else { "admin" },
+        if t.deleted { "del" } else { "add" }
+    );
+    (v.len() < POOL_J_LINE_MAX && tls_parse(&v).is_some()).then_some(v)
+}
+
+pub const POOL_TLS_REASON_MAX: usize = 120;
+pub const POOL_TLS_NAMES_MAX: usize = 120;
+pub const POOL_TLS_NAME_MAX: usize = 64;
+pub const POOL_TLS_DETAIL_MAX: usize = POOL_TLS_REASON_MAX + 9 + POOL_TLS_NAMES_MAX;
+
+/// The kinds of a bot's certificate-check report (CMD_SERVER_REPORT, 2.5.7).
+pub fn tls_kind_ok(kind: &str) -> bool {
+    matches!(kind, "tlsok" | "tlsbad" | "tlsnoca" | "tlserr" | "tlsneeds")
+}
+
+/// Printable ASCII only (other bytes become '?'), '|' and ',' dropped to ' ',
+/// at most cap-1 bytes.
+pub fn tls_clean(input: &str, cap: usize) -> String {
+    let mut out = String::new();
+    if cap == 0 {
+        return out;
+    }
+    for &c in input.as_bytes() {
+        if out.len() + 1 >= cap {
+            break;
+        }
+        out.push(if c == b'|' || c == b',' {
+            ' '
+        } else if !(0x20..0x7f).contains(&c) {
+            '?'
+        } else {
+            c as char
+        });
+    }
+    out
+}
+
+fn name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'*' | b'_' | b':' | b'-')
+}
+
+/// A name list: names of [A-Za-z0-9.*_:-] (at most POOL_TLS_NAME_MAX each),
+/// single-space separated; anything else in `input` is a separator.  cap is at
+/// least POOL_TLS_NAMES_MAX + 1.
+pub fn tls_clean_names(input: &str, cap: usize) -> String {
+    let mut out = String::new();
+    if cap == 0 {
+        return out;
+    }
+    let limit = (cap - 1).min(POOL_TLS_NAMES_MAX);
+    let b = input.as_bytes();
+    let mut p = 0;
+    while p < b.len() {
+        while p < b.len() && !name_char(b[p]) {
+            p += 1;
+        }
+        let mut e = p;
+        while e < b.len() && name_char(b[e]) {
+            e += 1;
+        }
+        let mut n = e - p;
+        if n == 0 {
+            break;
+        }
+        n = n.min(POOL_TLS_NAME_MAX);
+        let need = n + usize::from(!out.is_empty());
+        if out.len() + need > limit {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&input[p..p + n]);
+        p = e;
+    }
+    out
+}
+
+/// detail <- reason ["; names: " names]; None when it does not fit `cap`.
+pub fn tls_detail_format(reason: &str, names: &str, cap: usize) -> Option<String> {
+    let r = tls_clean(reason, POOL_TLS_REASON_MAX + 1);
+    let n = tls_clean_names(names, POOL_TLS_NAMES_MAX + 1);
+    let d = if n.is_empty() {
+        r
+    } else {
+        format!("{r}; names: {n}")
+    };
+    (d.len() < cap).then_some(d)
+}
+
+/// The reverse, cleaned: (reason, names).
+pub fn tls_detail_parse(detail: &str) -> (String, String) {
+    let d = tls_clean(detail, POOL_TLS_DETAIL_MAX + 1);
+    let (head, tail) = match d.find("; names: ") {
+        Some(i) => (&d[..i], &d[i + 9..]),
+        None => (d.as_str(), ""),
+    };
+    (
+        tls_clean(head, POOL_TLS_REASON_MAX + 1),
+        tls_clean_names(tail, POOL_TLS_NAMES_MAX + 1),
+    )
+}
+
 // ---- R| ----------------------------------------------------------------------
 
 fn fnv32(s: &[u8]) -> u32 {
@@ -526,7 +726,7 @@ pub fn order_format(o: &mut PoolOrder) -> Option<String> {
 }
 
 /// Parse an R| value: None on a gen that does not match or a repeated or
-/// malformed id.  No ids (2.5.5) = unplaced under maxperhost.
+/// malformed id.  No ids means no current candidates; U distinguishes placement.
 pub fn order_parse(value: &str) -> Option<PoolOrder> {
     let f = split_fields(value, 5, POOL_R_LINE_MAX)?;
     let g = f[0].as_bytes();
@@ -555,7 +755,7 @@ pub fn order_parse(value: &str) -> Option<PoolOrder> {
             ids.push(p.to_string());
         }
     }
-    // no ids: unplaced (2.5.5), no server under maxperhost
+    // no ids: no current candidates; U distinguishes placement
     let o = PoolOrder {
         generation,
         slot,
@@ -776,6 +976,102 @@ pub fn addr_host_matches(a: &PoolAddr, vhost: &str, host: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// tls1222_hub_probe record_shape()
+    #[test]
+    fn tls_record_shape_parse_format_and_refusals() {
+        let u = "11111111-2222-4333-8444-555555555555";
+        let t = tls_parse(&format!("{u}|verify|admin|add")).unwrap();
+        assert!(t.mode == PoolTlsMode::Verify && !t.by_auto && !t.deleted);
+        assert_eq!(tls_format(&t).unwrap(), format!("{u}|verify|admin|add"));
+        let t = tls_parse(&format!("{u}|noverify|auto|del")).unwrap();
+        assert!(t.mode == PoolTlsMode::Noverify && t.by_auto && t.deleted);
+        assert_eq!(
+            tls_parse(&format!("{u}|off|admin|add")).unwrap().mode,
+            PoolTlsMode::Off
+        );
+        for bad in [
+            "".to_string(),
+            "x".into(),
+            format!("{u}|verify|admin"),
+            format!("{u}|verify|admin|add|x"),
+            format!("{u}|VERIFY|admin|add"),
+            format!("{u}|tls|admin|add"),
+            format!("{u}|verify|root|add"),
+            format!("{u}|verify|admin|zap"),
+            "1111|verify|admin|add".into(),
+            "||||".into(),
+        ] {
+            assert!(tls_parse(&bad).is_none(), "{bad:?}");
+        }
+        // the S| line is untouched: 2.5.6 refuses any other field count
+        let mut s = PoolSrv {
+            net_id: POOL_DEFAULT_NET.into(),
+            host: "irc.example.net".into(),
+            port: 6697,
+            weight: 1,
+            ..Default::default()
+        };
+        s.uuid = srv_uuid(POOL_DEFAULT_NET, &s.host, s.port).unwrap();
+        assert_eq!(srv_format(&s).unwrap().matches('|').count(), 8);
+    }
+
+    /// The tie rule is the store's: on one stamp the byte-greater value wins.
+    /// verify beats noverify (the case that matters: two automatic records);
+    /// off beats noverify too, as bytes go.
+    #[test]
+    fn tls_tie_rule_is_the_byte_greater_value() {
+        let u = "11111111-2222-4333-8444-555555555555";
+        let v = |m: &str| format!("{u}|{m}|auto|add");
+        assert!(v("verify") > v("noverify"));
+        assert!(v("off") > v("noverify"));
+        assert!(v("verify") > v("off"));
+        assert_eq!(tls_mode_parse("verify"), Some(PoolTlsMode::Verify));
+        assert_eq!(tls_mode_parse("VERIFY"), None);
+        assert_eq!(tls_mode_parse(""), None);
+    }
+
+    /// tls1222_hub_probe hostile_reports(): kinds, names, detail
+    #[test]
+    fn tls_detail_names_and_kinds_are_clean_and_bounded() {
+        assert!(!tls_kind_ok("tlsx") && !tls_kind_ok("") && !tls_kind_ok("tlsok|"));
+        for k in ["tlsok", "tlsbad", "tlsnoca", "tlserr", "tlsneeds"] {
+            assert!(tls_kind_ok(k));
+        }
+        let out = tls_clean_names(
+            "a.example.net b.example.net\x01 *.x.y <script> ok_1:2",
+            POOL_TLS_NAMES_MAX + 1,
+        );
+        assert!(!out.contains(['<', '>', '\x01']), "{out}");
+        assert!(out.starts_with("a.example.net b.example.net"));
+        let out = tls_clean_names(&"n".repeat(150), POOL_TLS_NAMES_MAX + 1);
+        assert!(out.is_empty() || out.len() <= POOL_TLS_NAME_MAX);
+        assert_eq!(tls_detail_parse(""), (String::new(), String::new()));
+        assert_eq!(
+            tls_detail_parse("only a reason"),
+            ("only a reason".to_string(), String::new())
+        );
+        assert_eq!(
+            tls_detail_parse("; names: "),
+            (String::new(), String::new())
+        );
+        // control bytes, bars, a huge reason and a huge name list: bounded and clean
+        let big = "A".repeat(2047);
+        let hostile = format!("bad\x1b[31m|\r\n\x01reason {big};names: {big}|x \x7f\u{ff}");
+        let (r, n) = tls_detail_parse(&hostile);
+        assert!(r.len() <= POOL_TLS_REASON_MAX && n.len() <= POOL_TLS_NAMES_MAX);
+        for t in [&r, &n] {
+            assert!(t.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'|'));
+        }
+        // format: a lone separator, a reason with bars and escapes
+        let d = tls_detail_format(
+            "a|b\x01\x1b[31mc",
+            "n1.example.net\r\n|n2",
+            POOL_TLS_DETAIL_MAX + 8,
+        )
+        .unwrap();
+        assert!(!d.contains(['|', '\r', '\n', '\x1b']));
+    }
+
     #[test]
     fn host_label_dashes() {
         assert!(host_ok("irc-1.example.net"));
@@ -858,16 +1154,19 @@ mod tests {
         assert!(order_parse("00000000|0|1|0|60be3bd3-8d40-8411-81ac-96a777cd8710").is_none());
         assert!(order_parse("a9850126|0|1|0|60be3bd3-8d40-8411-81ac-96a777cd8710,").is_none());
         assert!(order_parse("a9850126|0|1|0|").is_none()); // gen of another body
-        // 2.5.5: no ids = unplaced, and it round-trips
-        let mut unplaced = PoolOrder {
+        // An empty candidate list round-trips for either placement state.
+        let mut empty = PoolOrder {
             generation: 0,
             slot: 0,
             slots: 1,
             gap: 15,
             ids: Vec::new(),
         };
-        let line = order_format(&mut unplaced).expect("an empty order formats");
-        assert!(order_parse(&line).is_some_and(|o| o.ids.is_empty()));
+        let line = order_format(&mut empty).expect("an empty order formats");
+        for (u, expected) in [("0", false), ("1", true)] {
+            assert_eq!(order_parse(&line), Some(empty.clone()));
+            assert_eq!(unplaced_parse(u), Some(expected));
+        }
         assert!(order_parse("x").is_none());
         let mut bad = one.clone();
         bad.slot = 1; // slot < slots
@@ -893,6 +1192,18 @@ mod tests {
         assert!(hostport_parse("irc.x.net:0").is_none());
         assert!(hostport_parse("irc.x.net:06667").is_none());
         assert!(hostport_parse("::1").is_none());
+    }
+
+    #[test]
+    fn admin_host_needs_a_real_ipv6_literal() {
+        // stored / peer records still load by the loose rule
+        assert!(host_ok("[1:2]"));
+        assert!(!host_dialable("[1:2]"));
+        assert!(!host_dialable("[::g]"));
+        assert!(!host_dialable("[1:2:3:4:5:6:7:8:9]"));
+        for h in ["[::1]", "[2001:DB8::1]", "[::ffff:1.2.3.4]", "irc.x.net"] {
+            assert!(host_dialable(h), "{h}");
+        }
     }
 
     #[test]

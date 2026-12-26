@@ -179,7 +179,9 @@ pub fn cron_set_one(state: &mut HubState, kind: char, uuid: &str, on: bool) -> O
     if kind == 'b' && find(state, uuid).is_some() {
         return None;
     }
-    cron_rec_put(state, kind, uuid, v, ts)?;
+    if cron_rec_put(state, kind, uuid, v, ts) != Some(true) {
+        return None;
+    }
     Some(format!("hs|cr.{kind}.{uuid}|{v}|{ts}\n"))
 }
 
@@ -200,8 +202,8 @@ fn cron_ingest(state: &mut HubState, name: &str, after: &str) -> Option<bool> {
         return None;
     }
     let ts_s = &after[n + 1..];
-    let (ts, m) = cstr::strtoll(ts_s);
-    if m == 0 || m != ts_s.len() || ts <= 0 || crate::state::ts_ahead(ts) {
+    let (ts, m, range) = cstr::strtoll_erange(ts_s);
+    if m == 0 || m != ts_s.len() || range || ts <= 0 || crate::state::ts_ahead(ts) {
         return None;
     }
     cron_rec_put(state, kind, uuid, v as i32, ts)
@@ -228,6 +230,20 @@ pub fn gsetting_set(state: &mut HubState, name: &str, value: i32) -> bool {
     true
 }
 
+/// hub_gsetting_set_auto(): an automatic value for a setting nobody has
+/// stamped (stamp 0): stored at POOL_AUTO_TS, the oldest stamp, so any admin's
+/// value is newer and wins.  False if the setting is stamped already or the
+/// value is out of range.
+pub fn gsetting_set_auto(state: &mut HubState, name: &str, value: i32) -> bool {
+    let Some(g) = gs_find(name) else { return false };
+    if value < 0 || value > g.max || gs_get(state, g.name).1 != 0 {
+        return false;
+    }
+    gs_put(state, g.name, value, crate::pool_rec::POOL_AUTO_TS);
+    state.config_dirty = true;
+    true
+}
+
 /// hub_gsetting_ingest(): `rest` = "<name>|<value>|<ts>".  None if it does
 /// not parse or names a setting this hub does not have, else whether it won.
 /// A retired setting (sgrant) parses and never wins.
@@ -248,8 +264,8 @@ pub fn gsetting_ingest(state: &mut HubState, rest: &str) -> Option<bool> {
         return None;
     }
     let ts_s = &after[n + 1..];
-    let (ts, m) = cstr::strtoll(ts_s);
-    if m == 0 || m != ts_s.len() || ts <= 0 || crate::state::ts_ahead(ts) {
+    let (ts, m, range) = cstr::strtoll_erange(ts_s);
+    if m == 0 || m != ts_s.len() || range || ts <= 0 || crate::state::ts_ahead(ts) {
         return None;
     }
     let (cur, cur_ts) = gs_get(state, g.name);
@@ -266,6 +282,23 @@ pub fn gsetting_ingest(state: &mut HubState, rest: &str) -> Option<bool> {
         return Some(true);
     }
     Some(false)
+}
+
+/// hub_gsettings_reset(): a network join puts every mesh-wide setting back to
+/// unset (value 0, stamp 0), so a stamp made in the old network cannot win in
+/// the new one.  Hub-local settings are not in the table.
+pub fn gsettings_reset(state: &mut HubState) {
+    state.purge_days_setting = 0;
+    state.purge_days_ts = 0;
+    state.uhist_keep_setting = 0;
+    state.uhist_keep_ts = 0;
+    state.bot_cron_setting = 0;
+    state.bot_cron_ts = 0;
+    state.hub_cron_setting = 0;
+    state.hub_cron_ts = 0;
+    state.maxperhost_setting = 0;
+    state.maxperhost_ts = 0;
+    state.config_dirty = true;
 }
 
 /// hub_gsetting_append(): every stamped setting, for a full sync or the
@@ -544,5 +577,18 @@ mod tests {
             gsetting_format(&s, "autopurge").unwrap(),
             "hs|autopurge|40|100\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CH-040: an out-of-range stamp in a setting line is refused, not clamped.
+    #[test]
+    fn setting_stamp_range() {
+        let mut s = HubState::new();
+        assert!(gsetting_ingest(&mut s, "botcron|1|99999999999999999999").is_none());
+        assert!(gsetting_ingest(&mut s, "cr.h.aaaa|1|99999999999999999999").is_none());
     }
 }

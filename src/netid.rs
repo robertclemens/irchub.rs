@@ -141,13 +141,17 @@ fn known_merge(state: &mut HubState, fp: &str, uuid: &str, ts: i64, gone: bool) 
         gone,
     };
     if state.known_hubs.len() >= MAX_KNOWN_HUBS {
+        // Full: the victim and the admission test use one total order (stamp,
+        // then fingerprint), so the kept set does not depend on arrival order.
         let mut old = 0;
         for j in 1..state.known_hubs.len() {
-            if state.known_hubs[j].ts < state.known_hubs[old].ts {
+            let (a, b) = (&state.known_hubs[j], &state.known_hubs[old]);
+            if (a.ts, a.fp.as_str()) < (b.ts, b.fp.as_str()) {
                 old = j;
             }
         }
-        if state.known_hubs[old].ts >= ts {
+        let v = &state.known_hubs[old];
+        if (v.ts, v.fp.as_str()) >= (ts, fp) {
             return false;
         }
         state.known_hubs[old] = entry;
@@ -161,7 +165,7 @@ fn known_merge(state: &mut HubState, fp: &str, uuid: &str, ts: i64, gone: bool) 
 /// removal stamped by a clock ahead of ours).
 fn known_next_ts(state: &HubState, fp: &str, t: i64) -> i64 {
     match state.known_hubs.iter().find(|k| k.fp == fp) {
-        Some(k) if k.ts >= t => k.ts + 1,
+        Some(k) if k.ts >= t => k.ts.saturating_add(1),
         _ => t,
     }
 }
@@ -341,7 +345,8 @@ pub fn load_line(state: &mut HubState, key: &str, value: &str) -> bool {
                     Some(t) => (t, true),
                     None => (f[2], false),
                 };
-                if let Some(ts) = whole_i64(t) {
+                let (ts, used, range) = crate::cstr::strtoll_erange(t);
+                if used > 0 && used == t.len() && !range {
                     known_merge(state, f[0], f[1], ts, gone);
                 }
             }
@@ -462,6 +467,31 @@ pub fn send_bot(state: &mut HubState, ci: usize) {
     }
 }
 
+/// 2.5.7: this hub, holding a network of its own, takes a sealed id from a peer
+/// (the network of a new first hub, whose option h sits at
+/// `HUB_OPT_DEFAULT_TS`).  If its own admins never chose an option (stamp 0)
+/// record "no flags" one stamp above the default and tell the peers: the
+/// peer's default then loses on both sides instead of switching h on over a
+/// network that never had it.  Safe to broadcast here: our own CMD_PEER_NETID
+/// went out first on every authenticated link (`link_up`, before any sync),
+/// and a peer whose version is not known yet gets the line with its full sync
+/// (which carries opt|) instead.
+fn opt_default_refuse(state: &mut HubState, from: &str) {
+    if state.opt_flags_ts != 0 {
+        return; // an option was chosen: untouched
+    }
+    state.opt_flags.clear();
+    state.opt_flags_ts = HUB_OPT_DEFAULT_TS + 1;
+    state.config_dirty = true;
+    let pkt = format!("opt||{}\n", state.opt_flags_ts);
+    crate::mesh::broadcast_sync_to_peers(state, &pkt, -1);
+    crate::hlog_warning!(
+        "[OPT] this hub holds a network of its own and takes network id from {from}; \
+         option h (a new network's default) stays off here: recorded as an explicit \
+         clear; turn it on with option set h\n"
+    );
+}
+
 /// CMD_PEER_NETID from a peer.  false = the ids cannot meet: the caller drops
 /// the link (and takes nothing else from it).
 pub fn peer_rx(state: &mut HubState, ci: usize, payload: &str) -> bool {
@@ -495,6 +525,10 @@ pub fn peer_rx(state: &mut HubState, ci: usize, payload: &str) -> bool {
         _ => format!("hub {ip}"),
     };
 
+    // 2.5.7: whether this hub waits to join a network (read before net_join
+    // is cleared)
+    let was_joining = !state.net_join.is_empty() && state.net_id.is_empty();
+
     // Waiting to join (-setup "not the first hub"): only the network named
     // at setup is taken; any other id is refused, and a peer with none yet
     // gives nothing to take.
@@ -525,6 +559,7 @@ pub fn peer_rx(state: &mut HubState, ci: usize, payload: &str) -> bool {
         state.net_join_ts = 0;
     }
 
+    let mut gives_up_opt = false;
     if !tid.is_empty() {
         let ours = !state.net_id.is_empty();
         let differ = ours && tid != state.net_id;
@@ -551,6 +586,19 @@ pub fn peer_rx(state: &mut HubState, ci: usize, payload: &str) -> bool {
             state.peers[i].net_id = tid.to_string();
             state.peers[i].net_flag = tf;
         }
+        // 2.5.7 option h: a hub that gives up a network of its own for a sealed
+        // id (a hub with no id yet that was not waiting to join one, or one
+        // holding a provisional id of its own) and holds users or bots, with no
+        // option ever chosen, must not take a new network's default opt|h|1
+        // over its admins' silence: it records the explicit clear first
+        // (opt_default_refuse).
+        gives_up_opt = tf == 'S'
+            && (if ours {
+                differ && !state.net_sealed
+            } else {
+                !was_joining
+            })
+            && (!state.user_records.is_empty() || !state.bots.is_empty());
         if !ours {
             id_set(state, tid, tf == 'S', "taken from a peer");
         } else if !differ && tf == 'S' && !state.net_sealed {
@@ -567,6 +615,10 @@ pub fn peer_rx(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 },
             );
         }
+    }
+
+    if !tid.is_empty() && gives_up_opt {
+        opt_default_refuse(state, &who);
     }
 
     let (mut changed, mut revive) = (false, false);
@@ -735,5 +787,370 @@ mod nit_tests {
         // a different state at the same stamp keeps the old rule
         assert!(known_merge(&mut st, &fp, "aaa", ts, true));
         assert!(st.known_hubs[0].gone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp(i: usize) -> String {
+        format!("{:0w$x}", i, w = HL_FP_LEN)
+    }
+
+    fn kept(order: &[usize], ts_of: impl Fn(usize) -> i64) -> Vec<String> {
+        let mut s = HubState::new();
+        for &i in order {
+            known_merge(&mut s, &fp(i), "", ts_of(i), false);
+        }
+        let mut v: Vec<String> = s.known_hubs.iter().map(|k| k.fp.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn known_set_at_capacity_does_not_depend_on_arrival_order() {
+        let n = MAX_KNOWN_HUBS + 6;
+        let fwd: Vec<usize> = (0..n).collect();
+        let rev: Vec<usize> = (0..n).rev().collect();
+        let mix: Vec<usize> = (0..n).map(|i| (i * 37) % n).collect();
+        // all stamps tied: the greatest fingerprints are kept
+        let a = kept(&fwd, |_| 1000);
+        assert_eq!(a.len(), MAX_KNOWN_HUBS);
+        assert_eq!(a, kept(&rev, |_| 1000));
+        assert_eq!(a, kept(&mix, |_| 1000));
+        assert_eq!(a[0], fp(6));
+        // mixed stamps: the order is (stamp, fingerprint)
+        let ts = |i: usize| 1000 + (i % 3) as i64;
+        let b = kept(&fwd, ts);
+        assert_eq!(b, kept(&rev, ts));
+        assert_eq!(b, kept(&mix, ts));
+    }
+}
+
+#[cfg(test)]
+mod opth_tests {
+    //! clock1222_opth_probe.c: option h on for new networks.  `opt|` in a peer
+    //! sync is plain LWW; the one refusal is in `peer_rx` (`opt_default_refuse`).
+    use super::*;
+    use crate::state::{BotConfig, HubClient, PeerConfig, UserRecord};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+    fn feed(s: &mut HubState, text: &str) {
+        crate::mesh::process_peer_sync(s, text, -1, false);
+    }
+
+    fn add_admin(s: &mut HubState) {
+        s.user_records.push(UserRecord {
+            uuid: "a0000000-0000-4000-8000-000000000001".into(),
+            name: "root".into(),
+            typ: 'a',
+            is_active: true,
+            timestamp: now() - 100,
+            ..Default::default()
+        });
+    }
+
+    /// a hub with one linked peer (fd 10) and one more (fd 11) to be told
+    fn linked() -> HubState {
+        let mut s = HubState::new();
+        for fd in [10, 11] {
+            let mut c = HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
+            c.typ = ClientType::Hub;
+            c.authenticated = true;
+            c.peer_heard = true;
+            s.clients.push(c);
+            s.peers.push(PeerConfig {
+                uuid: format!("p{fd}"),
+                connected: true,
+                fd,
+                remote_version: MESH_MIN_VERSION.into(),
+                ..Default::default()
+            });
+        }
+        s
+    }
+
+    fn told(s: &HubState, fd: i32) -> bool {
+        s.clients
+            .iter()
+            .find(|c| c.fd == fd)
+            .unwrap()
+            .out_lanes
+            .iter()
+            .any(|l| !l.msgs.is_empty())
+    }
+
+    fn rx_id(s: &mut HubState, id: &str, flag: char) -> bool {
+        peer_rx(s, 0, &format!("{id}|{flag}|"))
+    }
+
+    #[test]
+    fn plain_lww_in_peer_sync() {
+        // a hub that holds nothing takes the default, as any option
+        let mut s = HubState::new();
+        feed(&mut s, "opt|h|1\n");
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 1);
+        // also when the frame brings its admins first
+        let mut s = HubState::new();
+        feed(
+            &mut s,
+            "m|a0000000-0000-4000-8000-000000000001|root*!*@*|add|0|1000\nopt|h|1\n",
+        );
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 1);
+        // a hub that holds a network but has no option stamp takes it too: the
+        // refusal is the network id's, not the sync's
+        let mut s = HubState::new();
+        add_admin(&mut s);
+        s.bots.push(BotConfig::default());
+        feed(&mut s, "opt|h|1\n");
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 1);
+        // only exactly "h" at stamp 1 is the default: other options and stamps are ordinary
+        let mut s = HubState::new();
+        add_admin(&mut s);
+        feed(&mut s, "opt|hF|1\n");
+        assert!(s.opt_flags == "hF" && s.opt_flags_ts == 1);
+        let mut s = HubState::new();
+        feed(&mut s, "opt|h|2\n");
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 2);
+        assert!(opt_is_default("h", 1));
+        for (f, t) in [("h", 2), ("", 1), ("hF", 1), ("F", 1), ("h", 0)] {
+            assert!(!opt_is_default(f, t), "{f} {t}");
+        }
+    }
+
+    /// a joiner whose first admin delta (or bot record) overtakes the bulk
+    /// sync: the frame with opt|h|1 comes later.  h stays ON, and nothing is
+    /// sent anywhere
+    #[test]
+    fn joiner_delta_first() {
+        for bot in [false, true] {
+            let mut s = linked();
+            s.peers.truncate(1);
+            s.clients.truncate(1);
+            s.net_join = ID.into();
+            if bot {
+                s.bots.push(BotConfig::default());
+            } else {
+                add_admin(&mut s);
+            }
+            assert_eq!(s.opt_flags_ts, 0);
+            // from that peer: not echoed back to it
+            crate::mesh::process_peer_sync(&mut s, "opt|h|1\n", 10, false);
+            assert!(s.opt_flags == "h" && s.opt_flags_ts == 1);
+            assert!(!told(&s, 10), "and no clear sent to anyone");
+        }
+    }
+
+    #[test]
+    fn default_is_ordinary_lww() {
+        let mut s = HubState::new();
+        add_admin(&mut s);
+        feed(&mut s, "opt|h|1\n"); // any hub, established or not: plain LWW
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 1);
+        feed(&mut s, "opt||2\n"); // the explicit clear beats it
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 2);
+        feed(&mut s, "opt|h|1\n"); // and stays
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 2);
+        feed(&mut s, "opt|F|50\n"); // a real choice wins over both
+        assert!(s.opt_flags == "F" && s.opt_flags_ts == 50);
+        feed(&mut s, "opt|h|1\n");
+        feed(&mut s, "opt||2\n");
+        assert!(s.opt_flags == "F" && s.opt_flags_ts == 50);
+    }
+
+    #[test]
+    fn provisional_merge_and_idless_peer() {
+        // two provisional ids merging (the lower wins): neither holds the default
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_id = OTHER.into();
+        s.net_sealed = false;
+        let low = "00000000000000000000000000000001";
+        assert!(rx_id(&mut s, low, 'P'));
+        assert!(s.net_id == low && !s.net_sealed);
+        assert!(s.opt_flags_ts == 0 && !told(&s, 10));
+        // a peer with no id gives nothing to take
+        assert!(peer_rx(&mut s, 0, "|-|"));
+        assert_eq!(s.opt_flags_ts, 0);
+        // an id-less hub held by bots alone, not waiting to join: gives up its network
+        let mut s = linked();
+        s.bots = vec![BotConfig::default(); 3];
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert_eq!(s.opt_flags_ts, 2);
+        assert!(told(&s, 10));
+        // a joiner takes the id and then the default
+        let mut s = linked();
+        add_admin(&mut s);
+        s.bots.push(BotConfig::default());
+        s.net_join = ID.into();
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.net_id == ID && s.net_join.is_empty() && s.opt_flags_ts == 0);
+        assert!(!told(&s, 10));
+        feed(&mut s, "opt|h|1\n");
+        assert_eq!(s.opt_flags, "h");
+    }
+
+    #[test]
+    fn default_gives_way() {
+        // the sender's side: its default gives way to the refusal, and to any real choice
+        let mut s = HubState::new();
+        s.opt_flags = "h".into();
+        s.opt_flags_ts = 1;
+        feed(&mut s, "opt||2\n");
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 2);
+        let mut s = HubState::new();
+        s.opt_flags = "h".into();
+        s.opt_flags_ts = 1;
+        feed(&mut s, "opt|F|50\n");
+        assert!(s.opt_flags == "F" && s.opt_flags_ts == 50);
+    }
+
+    #[test]
+    fn real_choice_wins() {
+        // a network whose admins did set an option (any stamp above 1) is never
+        // touched by the default
+        let mut s = HubState::new();
+        add_admin(&mut s);
+        s.opt_flags_ts = 100;
+        feed(&mut s, "opt|h|1\n");
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 100);
+        let mut s = HubState::new();
+        s.opt_flags = "h".into();
+        s.opt_flags_ts = 100;
+        feed(&mut s, "opt||2\n");
+        assert!(s.opt_flags == "h" && s.opt_flags_ts == 100);
+    }
+
+    #[test]
+    fn established_hub_refuses_the_sealed_id_default() {
+        // users, no id, not waiting to join: gives up a network of its own
+        let mut s = linked();
+        add_admin(&mut s);
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == HUB_OPT_DEFAULT_TS + 1);
+        assert_eq!(s.net_id, ID);
+        assert!(s.config_dirty);
+        assert!(told(&s, 10) && told(&s, 11), "the peers are told");
+        // bots alone make it established too
+        let mut s = linked();
+        s.bots.push(BotConfig::default());
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.opt_flags_ts == 2);
+        // a provisional id of its own, given up for a different sealed one
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_id = OTHER.into();
+        s.net_sealed = false;
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.net_id == ID && s.opt_flags_ts == 2);
+        // and the refusal is final: the sender's default again changes nothing
+        feed(&mut s, "opt|h|1\n");
+        feed(&mut s, "opt|h|1\n");
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 2);
+    }
+
+    #[test]
+    fn nothing_to_refuse() {
+        // a joiner (net_join set) never refuses
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_join = ID.into();
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.opt_flags_ts == 0 && s.net_join.is_empty());
+        // an empty hub has nothing to give up
+        let mut s = linked();
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert_eq!(s.opt_flags_ts, 0);
+        assert!(!told(&s, 10));
+        // the same id, or sealing the same id, never refuses
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_id = ID.into();
+        s.net_sealed = true;
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert_eq!(s.opt_flags_ts, 0);
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_id = ID.into();
+        s.net_sealed = false;
+        assert!(rx_id(&mut s, ID, 'S')); // sealing the id it holds
+        assert!(s.net_sealed && s.opt_flags_ts == 0);
+        // a provisional id from the peer is no sealed network
+        let mut s = linked();
+        add_admin(&mut s);
+        assert!(rx_id(&mut s, ID, 'P'));
+        assert_eq!(s.opt_flags_ts, 0);
+        // both sealed and different: the link is refused, nothing recorded
+        let mut s = linked();
+        add_admin(&mut s);
+        s.net_id = OTHER.into();
+        s.net_sealed = true;
+        assert!(!rx_id(&mut s, ID, 'S'));
+        assert_eq!(s.opt_flags_ts, 0);
+        // a real option choice is never touched
+        let mut s = linked();
+        add_admin(&mut s);
+        s.opt_flags = "F".into();
+        s.opt_flags_ts = 77;
+        assert!(rx_id(&mut s, ID, 'S'));
+        assert!(s.opt_flags == "F" && s.opt_flags_ts == 77);
+        assert!(!told(&s, 10));
+        // a peer with no id yet
+        let mut s = linked();
+        add_admin(&mut s);
+        assert!(peer_rx(&mut s, 0, "|P|"));
+        assert_eq!(s.opt_flags_ts, 0);
+    }
+
+    #[test]
+    fn offers() {
+        // what a hub offers its peers: an upgraded hub whose admins never chose
+        // an option has none to offer; a new network's hub offers exactly the
+        // default; a hub that refused offers its explicit clear
+        let mut s = HubState::new();
+        add_admin(&mut s);
+        assert!(!crate::mesh::generate_sync_packet(&s).contains("opt|"));
+        s.opt_flags = "h".into();
+        s.opt_flags_ts = HUB_OPT_DEFAULT_TS;
+        assert!(crate::mesh::generate_sync_packet(&s).contains("opt|h|1\n"));
+        s.opt_flags.clear();
+        s.opt_flags_ts = 2;
+        assert!(crate::mesh::generate_sync_packet(&s).contains("opt||2\n"));
+    }
+
+    #[test]
+    fn restart_keeps() {
+        let mut s = HubState::new();
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 0);
+        assert_eq!(HUB_OPT_DEFAULT_TS, 1);
+        // the admin's later clear (stamp > 1) is never undone by a default
+        // arriving from a peer that restarted with the old one
+        s.opt_flags_ts = 5000;
+        add_admin(&mut s);
+        feed(&mut s, "opt|h|1\n");
+        feed(&mut s, "opt|h|1\n");
+        assert!(s.opt_flags.is_empty() && s.opt_flags_ts == 5000);
+    }
+
+    #[test]
+    fn stamp_limit() {
+        // the stamp limit: five minutes
+        let t = now();
+        assert!(ts_ahead(t + 1000));
+        assert!(!ts_ahead(t + 290));
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    /// CH-036: the next stamp saturates instead of wrapping.
+    #[test]
+    fn stamp_overflow() {
+        assert_eq!(i64::MAX.saturating_add(1), i64::MAX);
+        let (_, _, range) = crate::cstr::strtoll_erange("99999999999999999999");
+        assert!(range);
     }
 }

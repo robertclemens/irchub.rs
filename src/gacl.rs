@@ -55,8 +55,8 @@ fn ts_field(s: &str) -> Option<i64> {
 /// bounds.  A later version's extra fields are ignored.
 pub fn parse(rest: &str) -> Option<HubGacl> {
     let rest = rest.split('\n').next().unwrap_or("");
-    let f: Vec<&str> = rest.splitn(GACL_FIELDS + 1, '|').collect();
-    if f.len() < GACL_FIELDS {
+    let f: Vec<&str> = rest.split('|').take(GACL_FIELDS).collect();
+    if f.len() != GACL_FIELDS {
         return None;
     }
     if f[0].is_empty() || f[0].len() >= IP_ACL_INPUT_MAX {
@@ -93,17 +93,12 @@ pub fn parse(rest: &str) -> Option<HubGacl> {
     e.by_name = name.into_owned();
     e.reason = f[7].to_string();
     e.added = add_ts;
-    // the last field stops at a later version's next '|'
-    let del_by = f[8].split('|').next().unwrap_or("");
-    if !uuid_field_ok(del_by) {
-        return None;
-    }
     Some(HubGacl {
         e,
         add_ts,
         del_ts,
         by_hub: f[6].to_string(),
-        del_by: del_by.to_string(),
+        del_by: f[8].to_string(),
     })
 }
 
@@ -211,18 +206,17 @@ pub fn merge(state: &mut HubState, inc: &HubGacl) -> Option<(usize, Change)> {
     let mut touched = false;
     // GA-2: equal stamps settle by the mesh tie rule (greater string wins), so
     // hubs that saw the same second's writes keep the same by/reason: the
-    // formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an add, the
-    // del_by text for a delete.
+    // full formatted tail "by_uuid|by_name(escaped)|by_hub|reason" for an
+    // add, the del_by text for a delete.
     let add_tie = inc.add_ts == cur.add_ts && {
         let tail = |g: &HubGacl| {
-            let t = format!(
+            format!(
                 "{}|{}|{}|{}",
                 g.e.by_uuid,
                 crate::field_codec::escape(&g.e.by_name),
                 g.by_hub,
                 g.e.reason
-            );
-            t.into_bytes().into_iter().take(319).collect::<Vec<u8>>()
+            )
         };
         tail(inc) > tail(cur)
     };
@@ -319,6 +313,24 @@ mod tests {
         assert!(parse("10.0.0.0/8|a|100|0||||").is_none()); // short
         // a later version's extra field
         assert!(parse("10.0.0.0/8|a|100|0||||x||more").is_some());
+        let extended = format!("10.0.0.0/8|a|100|100||||x|{U}|more|fields");
+        assert_eq!(parse(&extended).unwrap().del_by, U);
+        assert!(parse("10.0.0.0/8|a|100|100||||x|nope|more").is_none());
+    }
+
+    #[test]
+    fn equal_timestamp_orders_full_metadata_tail() {
+        let name = "%7C".repeat(ACL_BY_NAME_MAX);
+        let reason = "x".repeat(ACL_REASON_MAX - 1);
+        let line = format!("10.0.0.0/8|a|100|0|{U}|{name}|{U}|{reason}");
+        let lower = parse(&format!("{line}a|")).unwrap();
+        let upper = parse(&format!("{line}z|")).unwrap();
+        for (first, second) in [(&lower, &upper), (&upper, &lower)] {
+            let mut s = HubState::new();
+            merge(&mut s, first).unwrap();
+            merge(&mut s, second).unwrap();
+            assert_eq!(format(&s.gacl[0]), format(&upper));
+        }
     }
 
     /// GA-3: a full table drops only a tombstone past the purge age; a

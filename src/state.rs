@@ -139,6 +139,17 @@ pub fn name_valid(name: &str) -> bool {
         .all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'-')
 }
 
+/// Names of new user records. A hub has no IRC server's CHANTYPES, so
+/// reserve the shared # and & prefixes.
+pub fn user_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with(['#', '&'])
+        && name
+            .bytes()
+            .all(|b| b > 0x20 && b < 0x7f && !b"*?!@|:%,".contains(&b))
+}
+
 /// Strict unsigned decimal for admin numeric fields (indices, days, ports):
 /// 1-10 ASCII digits, nothing else -- no sign, space, suffix or empty string
 /// -- and value <= max.  atoi() read "7d" as 7, "c3cd..." as 0 and "" as 0;
@@ -155,7 +166,7 @@ pub fn parse_uint(s: &str, max: u64) -> Option<u64> {
             return None;
         }
         let d = u64::from(c - b'0');
-        if v > (max - d) / 10 {
+        if d > max || v > (max - d) / 10 {
             return None; // v*10 + d would pass max
         }
         v = v * 10 + d;
@@ -393,6 +404,18 @@ pub struct AddrWait {
     pub cmd: u8,
     pub payload: String,
     pub deadline: i64,
+    /// hub set address: the hub the lookup is for.
+    pub pin: Option<AddrPin>,
+}
+
+/// The hub a delayed `hub set address` is for: its uuid, else the address it
+/// had when the lookup began (an old config's hub has no uuid yet).  The
+/// re-run finds it by this, not by the number typed.
+#[derive(Clone, Debug, Default)]
+pub struct AddrPin {
+    pub uuid: String,
+    pub ip: String,
+    pub port: i32,
 }
 
 /// `bot move` asked here for a bot on another hub (CMD_BOT_MOVE_REQ): the
@@ -740,14 +763,6 @@ impl UpgradeNodeKind {
     }
 }
 
-/// The plan a completed run left behind, and the one node being walked up to
-/// it right now.  The plan is persisted in this hub's own `.irchub.cnf` (a
-/// `rollup|` line, hub-local and never replicated — its base may be a test
-/// hook's file:// URL) so a restart does not forget what the network is
-/// supposed to be running; the attempt in flight and the retry ledger stay
-/// volatile.  The roll-up is a convenience, never the record of what the
-/// network runs (that is each node's own presence), and it only ever chases a
-/// target some other bot is demonstrably running (`rollup_target_proven`).
 /// A multi-step upgrade this hub drives (2.5.1): the path to the admin's
 /// targets through the releases the manifests floor on, run one ordinary run
 /// per step.  Persisted in this hub's own .irchub.cnf (`uplan|`) because the
@@ -811,6 +826,14 @@ impl UpgradePlan {
     }
 }
 
+/// The plan a completed run left behind, and the one node being walked up to
+/// it right now.  The plan is persisted in this hub's own `.irchub.cnf` (a
+/// `rollup|` line, hub-local and never replicated — its base may be a test
+/// hook's file:// URL) so a restart does not forget what the network is
+/// supposed to be running; the attempt in flight and the retry ledger stay
+/// volatile.  The roll-up is a convenience, never the record of what the
+/// network runs (that is each node's own presence), and it only ever chases a
+/// target some other bot is demonstrably running (`rollup_target_proven`).
 #[derive(Clone, Debug, Default)]
 pub struct PendingRollup {
     pub have_plan: bool,
@@ -882,6 +905,8 @@ pub struct UpgradeNode {
     pub via: String,
     /// The connection it was reached on, -1 once gone.
     pub fd: i32,
+    /// A local bot's: tells a new link from an old one on the same fd.
+    pub conn_serial: u64,
     /// What it ran when the run found it (status "from"; never moved to the
     /// target).
     pub cur_version: String,
@@ -899,6 +924,8 @@ pub struct UpgradeNode {
     pub committed_at: i64,
     /// When it ended in the run (upgrade history).
     pub done_at: i64,
+    /// Only a timed-out bot may recover on subsequent target presence.
+    pub commit_timed_out: bool,
     /// A hub node's READY says how many of ITS local bots it relayed PREPARE
     /// to; the driver holds PREPARE open until that many relayed READYs are
     /// in, so a peer's bots are never missed for answering a moment after it.
@@ -929,6 +956,10 @@ pub struct UpgradeNode {
     pub cls: char,
     /// This failure has been weighed.
     pub counted: bool,
+    /// Put back, or kept from moving, because its build was stopped: not a
+    /// failure of its own, so the next failure percentage leaves it out (the
+    /// state and reason still say what happened to it).
+    pub put_back: bool,
     /// A committed bot seen back on the target (its presence, or a
     /// follower's "back"), still waiting for its own "ok" — sent once it is
     /// back in its channels with ops.  0 = not seen yet.  Past
@@ -1111,6 +1142,8 @@ pub struct UpgStartWait {
     pub rc: String,
     pub admin_fd: i32,
     pub admin_serial: u64,
+    /// When the console asked: an abort typed after it cancels the start.
+    pub asked: i64,
     pub payload: String,
 }
 
@@ -1306,6 +1339,8 @@ pub struct HubClient {
     pub typ: ClientType,
     pub last_seen: i64,
     pub last_pong_sent: i64,
+    /// 2.5.7: a peer link: its clock against ours (clock.rs).
+    pub skew: crate::clock::Skew,
     /// Second the relay count is for.
     pub relay_window: i64,
     /// CMD_BOT_RELAY in that second.
@@ -1326,10 +1361,17 @@ pub struct HubClient {
     pub p2_seen: bool,
     /// Peer: its own S said caps d (G1 detail).
     pub p2_d: bool,
+    /// Peer: its own S said caps h (history body fingerprints).
+    pub p2_h: bool,
     /// peer: its own S said caps g (2.5.7 gx| lines and digests)
     pub p2_g: bool,
+    /// peer: its own S said caps t (2.5.7 J|, a server's TLS)
+    pub p2_t: bool,
     /// ... and our detail snapshot went to it.
     pub p2_dsent: bool,
+    /// CL-13: origins this peer's `Y|` was answered for, and when (monotonic
+    /// ms); at most `P2_Y_SLOTS` are remembered.
+    pub p2_y: Vec<(String, i64)>,
     /// Peer: a frame from it opened (a dialled link is not up until the far
     /// end speaks).
     pub peer_heard: bool,
@@ -1362,6 +1404,8 @@ pub struct HubClient {
     /// CMD_BOT_RETIRE_ACK or after RETIRE_GRACE_SEC.
     pub retiring: bool,
     pub retire_sent: i64,
+    /// CMD_BOT_RETIRE could not be queued: closed at the next maintenance pass.
+    pub retire_unsent: bool,
     /// Its uuid is on the revoke list: the handshake checks the revoke list's
     /// key and ends in `BotAuthState::Quarantine` (CMD_BOT_RETIRE as the ACK).
     pub quarantine: bool,
@@ -1386,6 +1430,8 @@ pub struct HubClient {
     pub dialing: bool,
     pub dial_started: i64,
     pub dial_uuid: String,
+    /// CL-02: that peer's "address:port" (tells apart peers with no uuid yet).
+    pub dial_hp: String,
     /// Set by a handler that found this bot or peer below MESH_MIN_VERSION
     /// (or a push below BOT_PROTO_USER_FLAGS): the dispatch then drops the
     /// link.
@@ -1565,6 +1611,7 @@ impl HubClient {
             typ: ClientType::Bot,
             last_seen: t,
             last_pong_sent: 0,
+            skew: Default::default(),
             relay_window: 0,
             relay_count: 0,
             write_wait_since: 0,
@@ -1575,8 +1622,11 @@ impl HubClient {
             superseded: false,
             p2_seen: false,
             p2_d: false,
+            p2_h: false,
             p2_g: false,
+            p2_t: false,
             p2_dsent: false,
+            p2_y: Vec::new(),
             peer_heard: false,
             result_relayed: false,
             replace_window: 0,
@@ -1594,6 +1644,7 @@ impl HubClient {
             inbound: false,
             retiring: false,
             retire_sent: 0,
+            retire_unsent: false,
             quarantine: false,
             internal: false,
             conn_serial: next_conn_serial(),
@@ -1602,6 +1653,7 @@ impl HubClient {
             dialing: false,
             dial_started: 0,
             dial_uuid: String::new(),
+            dial_hp: String::new(),
             sniff_deadline_ms: 0,
             refused: false,
             send_dead: false,
@@ -1704,6 +1756,39 @@ impl HubClient {
             || self.out_lanes.iter().any(|l| !l.msgs.is_empty())
     }
 
+    /// peer_wants_write_now(): whether the socket should be in the write set
+    /// NOW: something `queue::drain_writable` would really send this second.
+    /// Data the per-second budget holds back is pending but not
+    /// writable-now: watching it makes poll return at once, until the second
+    /// changes.  Urgent data and a part-sent frame are never held back.
+    /// Mirrors the drain's own deferral tests (BULK soft, DELTA hard budget).
+    pub fn wants_write_now(&self, t: i64) -> bool {
+        if let Some(l) = &self.console {
+            return l.has_pending();
+        }
+        if self.writing_offset < self.writing_buf.len() {
+            return true;
+        }
+        let used = if self.bw_window_start == t {
+            self.bw_bytes_in_window
+        } else {
+            0
+        };
+        for (li, lane) in self.out_lanes.iter().enumerate() {
+            if lane.msgs.is_empty() {
+                continue;
+            }
+            if li == Lane::Bulk.index() && used > BULK_SOFT_BUDGET_BPS {
+                return false;
+            }
+            if li == Lane::Delta.index() && used > DELTA_HARD_BUDGET_BPS {
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
     /// hub_client_has_buffered_frame(): recv_buf already holds a whole frame
     /// (or a length prefix the pump will refuse).  `handle_client_data` takes
     /// at most 8 frames per call for fairness; the main loop must come back
@@ -1778,6 +1863,18 @@ pub struct MaintTimers {
     pub last_ip_cleanup: i64,
     pub last_purge: i64,
     pub last_peer_check: i64,
+    /// C `g_tm_at` / `g_tm_set`: when each interval timer last fired on the
+    /// monotonic clock (ms); see main.rs `timer_due`.
+    pub tm_at: [i64; 6],
+    pub tm_set: [bool; 6],
+    /// C `hub_clock_rebase` statics: the wall and monotonic readings of the
+    /// last look (`seeded` false until the first).
+    pub rb_seeded: bool,
+    pub rb_wall: i64,
+    pub rb_mono_ms: i64,
+    /// C `g_scan_prev_ms` (CL-01): the monotonic ms of the last client scan; a scan far
+    /// later than its 5 s means this loop stalled
+    pub scan_prev_ms: i64,
 }
 
 pub struct HubState {
@@ -1889,6 +1986,8 @@ pub struct HubState {
     pub addr_wait: Vec<AddrWait>,
     /// The finished lookup a re-run hub add / network join may use.
     pub addr_ok: Option<crate::resolve::Resolved>,
+    /// Set around the re-run of a hub set address (see `AddrPin`).
+    pub addr_pin: Option<AddrPin>,
     /// "Election table full": when the last warning went out, and the
     /// refusals counted since (elect::full_note / full_flush).
     pub ce_full_at: i64,
@@ -1903,6 +2002,9 @@ pub struct HubState {
     pub uhist: Vec<crate::uhist::UhistRec>,
     /// hs|upgradehistory; 0 = UHIST_DEFAULT_KEEP.
     pub uhist_keep_setting: i32,
+    /// True while the config file loads: the history keeps up to the hard
+    /// maximum until every line is in, then is trimmed once.
+    pub uhist_loading: bool,
     pub uhist_keep_ts: i64,
     /// Production crontab lines: off until an admin says otherwise.  The last
     /// command wins by timestamp, a single node's or the global one.
@@ -1914,6 +2016,9 @@ pub struct HubState {
     /// entry, the bots' server orders, and the `server rebalance force`
     /// waves this hub drives.
     pub pool_strikes: Vec<crate::pool::PoolStrikes>,
+    /// 2.5.7: what the bots reported of each server's certificate (volatile)
+    pub tls_chk: Vec<crate::pool::TlsChk>,
+    pub tls_rate: crate::pool::TlsRate,
     /// C `g_linked`: (entry uuid, NETWORK=) a "linked" report last warned about.
     pub pool_linked: Vec<(String, String)>,
     pub pool_order: crate::pool::OrderState,
@@ -2052,6 +2157,8 @@ pub struct HubState {
     /// letter is an enabled flag (see OPT_* in `consts`).
     pub opt_flags: String,
     pub opt_flags_ts: i64,
+    /// 2.5.7 clock check: our own clock stepping, the guard state (clock.rs).
+    pub clock: crate::clock::ClockState,
 
     /// Debounced config write: set the dirty flag instead of writing
     /// immediately.  `maintenance` flushes at most once every
@@ -2171,7 +2278,7 @@ impl HubState {
             hub_uuid: String::new(),
             executable_path: String::new(),
             hub_friendly_name: String::new(),
-            config_pass: Locked::new(),
+            config_pass: Locked::new_isolated(),
             cfg_key: Locked::new(),
             cfg_key_set: false,
             hello_seen: Vec::new(),
@@ -2201,6 +2308,7 @@ impl HubState {
             bot_move_wait: vec![BotMoveWait::default(); BOT_MOVE_SLOTS],
             addr_wait: vec![AddrWait::default(); ADDR_WAIT_SLOTS],
             addr_ok: None,
+            addr_pin: None,
             ce_full_at: 0,
             ce_full_n: 0,
             rollcalls: vec![HubRollcall::default(); MAX_ROLLCALLS],
@@ -2250,11 +2358,14 @@ impl HubState {
             purge_days_ts: 0,
             uhist: Vec::new(),
             uhist_keep_setting: 0,
+            uhist_loading: false,
             bot_cron_setting: 0,
             hub_cron_setting: 0,
             bot_cron_ts: 0,
             hub_cron_ts: 0,
             pool_strikes: vec![crate::pool::PoolStrikes::default(); MAX_POOL_SERVERS],
+            tls_chk: vec![crate::pool::TlsChk::default(); MAX_POOL_SERVERS],
+            tls_rate: crate::pool::TlsRate::default(),
             pool_linked: Vec::new(),
             pool_order: Default::default(),
             rebalance: Default::default(),
@@ -2277,6 +2388,7 @@ impl HubState {
             log_max_size: HUB_LOG_FILE_SIZE,
             opt_flags: String::new(),
             opt_flags_ts: 0,
+            clock: Default::default(),
             config_dirty: false,
             config_writes: 0,
             bot_config_pending: false,
@@ -2304,8 +2416,8 @@ impl HubState {
     }
 
     /// hub_set_config_pass().
-    pub fn set_config_pass(&mut self, pass: &str) {
-        self.config_pass.set_str(pass);
+    pub fn set_config_pass(&mut self, pass: &[u8]) {
+        self.config_pass.set_bytes(pass);
         if let Some(e) = self.config_pass.lock_error() {
             // HC2-6: once, so a swappable password is known
             static WARNED: std::sync::atomic::AtomicBool =
@@ -2334,8 +2446,8 @@ impl HubState {
 
     /// The kept password read in place: the only plaintext copy after
     /// startup (2.5.6: `hub_get_config_pass` and its copy are gone).
-    pub fn config_pass_str(&self) -> &str {
-        self.config_pass.as_str()
+    pub fn config_pass_bytes(&self) -> &[u8] {
+        self.config_pass.as_bytes()
     }
 
     /// The combined 64-byte private key (ed_priv || x_priv).
@@ -2548,7 +2660,7 @@ impl HubState {
                 let uuid = self
                     .peers
                     .iter()
-                    .find(|p| p.connected && p.fd == c.fd)
+                    .rfind(|p| p.connected && p.fd == c.fd)
                     .map_or("?", |p| {
                         if p.uuid.is_empty() {
                             "?"
@@ -2573,6 +2685,33 @@ impl HubState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unsigned_parser_small_maxima() {
+        for max in 0..=8 {
+            assert_eq!(parse_uint(&max.to_string(), max), Some(max));
+            assert_eq!(parse_uint(&(max + 1).to_string(), max), None);
+        }
+    }
+
+    #[test]
+    fn who_client_uses_last_connected_matching_peer() {
+        let mut s = HubState::new();
+        let mut c = HubClient::new_detached(7, "127.0.0.1", 16);
+        c.typ = ClientType::Hub;
+        c.id = "peer".into();
+        s.clients.push(c);
+        for uuid in ["first", "last"] {
+            s.peers.push(PeerConfig {
+                uuid: uuid.into(),
+                connected: true,
+                fd: 7,
+                ..Default::default()
+            });
+        }
+        assert_eq!(s.who_client(0), "hub peer (last)");
+    }
+
     use super::*;
 
     #[test]
@@ -2711,10 +2850,15 @@ mod tests {
         // A set beats a clear on a tie, the stricter policy.
         assert!(opt_accepts(10, "h", 10, ""));
         assert!(!opt_accepts(10, "", 10, "h"));
+        assert!(opt_accepts(10, "h", 10, "b"));
+        assert!(!opt_accepts(10, "b", 10, "h"));
+        assert!(!opt_accepts(10, "h", 10, "h"));
     }
 
     #[test]
-    fn lww_next_ts_never_ties() {
+    fn lww_next_ts_advances_until_saturation() {
+        assert_eq!(lww_next_ts(i64::MAX), i64::MAX);
+        assert_eq!(lww_next_ts(i64::MAX - 1), i64::MAX);
         let n = now();
         assert!(lww_next_ts(n + 500) > n + 500);
         // the clock may cross a second between the reads (always under Miri)

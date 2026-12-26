@@ -290,11 +290,12 @@ fn hex32(h: &[u8; 32]) -> String {
 /// lost; true always sends, and sends it full (the bot's first config, a
 /// PULL, `bot resync`).  Plan §4.3a: the one queued frame always has base S;
 /// S moves only when a frame is written (`queue::cfg_frame_written`).
-pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
+/// Returns true when a frame was queued.
+pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) -> bool {
     // 2.5.5: nothing to a bot held for a hub this network never knew, or
     // sealed into another network.
     if state.clients[ci].foreign_hold || state.clients[ci].net_mismatch {
-        return;
+        return false;
     }
     // The first config of a link waits for the bot's version and for its hl|
     // to be looked at (stored, or its first push; 2.5.5), CFG_FIRST_HOLD at
@@ -306,7 +307,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
                 c.cfg_hold_at = crate::cstr::now();
                 state.cfg_holds += 1;
             }
-            return;
+            return false;
         }
         c.cfg_hold_done = true;
         c.cfg_hold_at = 0;
@@ -318,12 +319,16 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
             "[HUB] No config to send to {id}\n",
             id = state.who_client(ci)
         );
-        return;
+        return false;
     }
     let hash = bot_config_hash(&payload);
     if !force && state.clients[ci].cfg_sent_hash == Some(hash) {
         crate::stats::cfg_same();
-        return;
+        // What it holds (or has queued) is this text: nothing is owed, and the
+        // keepalive may vouch for it again (a source that went A to B and back
+        // to A in one coalescing window owed a push that turned out unchanged).
+        state.clients[ci].cfg_owed = false;
+        return false;
     }
 
     // A delta against S when S is known (every bot takes them: floor 2.5.4).
@@ -364,7 +369,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
         state.clients[ci].cfg_sent_hash = None;
         state.clients[ci].cfg_owed = true;
         queue::cfg_owed_set();
-        return;
+        return false;
     };
     m.cfg_frame = true;
     let seq = state.next_lamport_seq();
@@ -376,7 +381,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
         c.cfg_owed = true;
         queue::cfg_owed_set();
         crate::stats::cfg_lost();
-        return;
+        return false;
     }
     c.cfg_next = Some(Zeroizing::new(payload.as_bytes().to_vec()));
     c.cfg_queued = true;
@@ -386,6 +391,7 @@ pub fn send_config_to_bot(state: &mut HubState, ci: usize, force: bool) {
         None => crate::stats::cfg_full(payload.len()),
     }
     c.cfg_sent_hash = Some(hash);
+    true
 }
 
 /// hub_bot_config_owe() (2.5.7): owe one bot a config push on the next
@@ -401,19 +407,22 @@ pub fn bot_config_owe(c: &mut HubClient) {
 }
 
 /// `bot resync`: a forced full config push to this hub's bot `target` (a
-/// uuid), or to every one of its bots for "*".  The count queued.  C
+/// uuid), or to every one of its bots for "*".  Returns (matched, queued):
+/// the bots that matched, and those a config was really queued to.  C
 /// `cfg_resync_local`.
-pub fn cfg_resync_local(state: &mut HubState, target: &str) -> i64 {
-    let mut n = 0;
+pub fn cfg_resync_local(state: &mut HubState, target: &str) -> (i64, i64) {
+    let (mut matched, mut n) = (0, 0);
     for ci in state.bot_clients() {
         let c = &state.clients[ci];
         if c.superseded || c.retiring || (target != "*" && c.id != target) {
             continue;
         }
-        send_config_to_bot(state, ci, true);
-        n += 1;
+        matched += 1;
+        if send_config_to_bot(state, ci, true) {
+            n += 1;
+        }
     }
-    n
+    (matched, n)
 }
 
 /// CMD_CFG_RESYNC `"<id>|<ts>|<uuid or *>"` to every linked hub but `skip`.
@@ -452,7 +461,7 @@ fn peer_cfg_resync(state: &mut HubState, ci: usize, payload: &str) {
     if crate::opflow::forward_seen_check_and_add(state, f[0]) {
         return;
     }
-    let n = cfg_resync_local(state, f[2]);
+    let (_, n) = cfg_resync_local(state, f[2]);
     if n > 0 {
         crate::hlog_info!("[HUB] Resync from another hub: full config queued to {n} bot(s)\n");
     }
@@ -754,11 +763,28 @@ fn peer_flood_clear(state: &mut HubState, ci: usize, payload: &str) {
 
 /// hub_broadcast_config_to_bots(): log the changed line, then re-send every
 /// bot its full config.
+/// The record kind and its subject only ("c #chan"): a c| / C| / K| line
+/// carries the channel's join key, which no log line may print.
+pub(crate) fn config_line_subject(line: &str) -> String {
+    let first = line.split(['\r', '\n']).next().unwrap_or("");
+    let mut f = first.splitn(3, '|');
+    let kind = f.next().unwrap_or("");
+    let subject = f.next().unwrap_or("");
+    format!(
+        "{} {}",
+        crate::cstr::trunc_string(kind, 8),
+        crate::cstr::trunc_string(subject, 64)
+    )
+}
+
 /// A change the bots must see.  The line is for the log only: what reaches
 /// the bots is the full config, owed through
 /// `broadcast_full_config_to_all_bots` and coalesced by `flush_bot_config`.
 pub fn broadcast_config_to_bots(state: &mut HubState, config_line: &str) {
-    crate::hlog_debug!("[HUB] Broadcasting config update to all bots: {config_line}");
+    crate::hlog_debug!(
+        "[HUB] Broadcasting config update to all bots: {}\n",
+        config_line_subject(config_line)
+    );
     broadcast_full_config_to_all_bots(state);
 }
 
@@ -829,9 +855,11 @@ fn send_owed_bot_config(state: &mut HubState, now_ts: i64) {
     queue::cfg_owed_take();
     state.last_bot_config_push = now_ts;
     let bots = state.bot_clients();
-    let n = bots.len();
+    let mut n = 0;
     for ci in bots {
-        send_config_to_bot(state, ci, false);
+        if send_config_to_bot(state, ci, false) {
+            n += 1;
+        }
     }
     crate::hlog_debug!("[HUB] Broadcasted FULL config to {n} bots\n");
 }
@@ -1287,6 +1315,18 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                     push_sync(state, &mut sync_buffer, fd, &format!("S|{sval}|{sts}\n"));
                 }
             }
+            'J' => {
+                // 2.5.7: a server's TLS setting from a bot console (+server
+                // <host> verify); pool::tls_bot_write holds the rules (opt h,
+                // never over a live record).
+                let who = state.who_client(ci);
+                if let Some((jval, jts)) =
+                    crate::pool::tls_bot_write(state, &who, data, hub_only_mutations)
+                {
+                    updates += 1;
+                    push_sync(state, &mut sync_buffer, fd, &format!("J|{jval}|{jts}\n"));
+                }
+            }
             'N' => {
                 crate::hlog_warning!(
                     "[HUB] Ignored bot-pushed 'N' record from {id} (console only)\n",
@@ -1309,11 +1349,16 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                 if f.len() < 5 || !crate::cstr::has_uuid_dashes(f[0]) {
                     continue;
                 }
+                if f[1].is_empty() || f[1].len() >= MAX_MASK_LEN {
+                    continue;
+                }
+                let Some(ts) = crate::mesh::sync_stamp(f[4]) else {
+                    continue;
+                };
                 let uuid = trunc_string(f[0], 37);
                 let mask_s = trunc_string(f[1], MAX_MASK_LEN);
                 let act = trunc_string(f[2], 8);
                 let last_used = atoll(f[3]);
-                let ts = atoll(f[4]);
                 let is_active = act == "add";
                 // HL2-1: as on the peer path, no mask for an unknown user uuid;
                 // HL2-4: and no record for an act that is neither add nor del
@@ -1370,6 +1415,9 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                 let Some(incoming) = crate::config::parse_user_record(data, typ) else {
                     continue;
                 };
+                if incoming.timestamp <= 0 {
+                    continue;
+                }
                 let found = state
                     .user_records
                     .iter()
@@ -1395,7 +1443,8 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                     incoming.is_active,
                     cur.timestamp,
                     cur.is_active,
-                ) {
+                ) && !crate::mesh::user_tie_wins(&incoming, cur)
+                {
                     // Activity repair, outside LWW: not an update.
                     crate::activity::raise(
                         state,
@@ -1465,6 +1514,7 @@ fn process_bot_config_push(state: &mut HubState, ci: usize, payload: &str) {
                 );
                 if accepted {
                     updates += 1;
+                    crate::presence::roster_mark_dirty(state, true); // the tree shows the stored nick
                     push_sync(
                         state,
                         &mut sync_buffer,
@@ -1642,14 +1692,17 @@ fn process_bot_delta(state: &mut HubState, ci: usize, payload: &str) {
     // path, the config push, the peer sync and config load), so a rejected
     // key/value simply returns "not accepted" below.
     crate::hlog_debug!(
-        "[HUB] BOT_DELTA from {id}: key={key} val={} ts={ts}\n",
-        trunc_string(&val, 41),
+        "[HUB] BOT_DELTA from {id}: key={key} ({} bytes) ts={ts}\n",
+        val.len(),
         id = state.who_client(ci)
     );
     if !storage::update_entry(state, &id, &key, &val, "", "", ts) {
         return;
     }
     state.config_dirty = true;
+    if key == "n" {
+        crate::presence::roster_mark_dirty(state, true); // the tree shows the stored nick
+    }
 
     // The delta line forwarded to peers uses the existing process_peer_sync
     // wire format, compatible with its strrchr-based timestamp parsing.  The
@@ -2318,8 +2371,8 @@ fn handle_peer_frame(state: &mut HubState, ci: usize, cmd: u8, payload: &str) {
         CMD_PRESENCE2 => {
             crate::presence2::rx(state, ci, payload);
             // its own h item names a version below the floor: refused
-            if !state.clients[ci].refused {
-                mesh::peer_sync_release(state, ci);
+            if !state.clients[ci].refused && !mesh::peer_sync_release(state, ci) {
+                state.clients[ci].refused = true; // the dispatch drops the link
             }
         }
         CMD_HUB_ROLLCALL => crate::rollcall::peer_rollcall(state, ci, payload),
@@ -2525,7 +2578,17 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
             }
             if cmd == CMD_PING {
                 let t = now();
-                if t - state.clients[ci].last_pong_sent >= 5 {
+                // 2.5.7 clock check: a linked hub's "Q|n" / "T|n|ms" (clock.rs).
+                // An empty PING from a configured peer is not answered: its link
+                // is kept alive by the digest and nothing there pings, so it is
+                // a 2.5.6 hub answering our query, and a reply would start a
+                // PING/PONG loop with it.
+                let mut quiet = false;
+                if state.clients[ci].typ == ClientType::Hub && state.clients[ci].authenticated {
+                    quiet = (plain.len() > 5 && crate::clock::rx(state, ci, &plain[5..]))
+                        || crate::presence2::digest_keepalive(state, &state.clients[ci]);
+                }
+                if !quiet && t - state.clients[ci].last_pong_sent >= 5 {
                     if !send_pong(state, ci) {
                         return false;
                     }
@@ -2611,7 +2674,29 @@ pub fn handle_client_data(state: &mut HubState, ci: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// F2: a bot-pushed `c|` line whose key starts with a colon is taken (the bots deal with it).
+    #[test]
+    fn bot_pushed_channel_key_may_start_with_a_colon() {
+        let r = parse_push_channel("#chan|:key|0|add|100").expect("taken");
+        assert_eq!(r.1, ":key");
+        assert!(parse_push_channel("#chan|a b|0|add|100").is_none());
+        assert!(parse_push_channel("#chan|a,b|0|add|100").is_none());
+    }
+
     use super::*;
+
+    #[test]
+    fn resync_counts_queued_apart_from_matched() {
+        let mut state = HubState::new();
+        let mut c = crate::state::HubClient::new_detached(42, "127.0.0.1", MAX_BUFFER);
+        c.typ = ClientType::Bot;
+        c.id = "bot".into();
+        c.authenticated = true;
+        // Its first config is held (version not known yet): matched, not queued.
+        state.clients.push(c);
+        assert_eq!(cfg_resync_local(&mut state, "bot"), (1, 0));
+        assert_eq!(cfg_resync_local(&mut state, "other"), (0, 0));
+    }
 
     #[test]
     fn local_flood_clear_distinguishes_queue_failure() {
@@ -2681,6 +2766,8 @@ mod tests {
         // lifted (until 0) drops the one entry
         flood_apply(&mut s, "b1", &line("ctcp", "h1", 0));
         assert_eq!(s.floods.len(), 2);
+        assert!(s.floods.iter().any(|f| f.bot == "b1" && f.kind == "msg"));
+        assert!(!s.floods.iter().any(|f| f.bot == "b1" && f.kind == "ctcp"));
         // reset drops every entry of that bot only
         flood_apply(&mut s, "b1", &line("reset", "*", 0));
         assert_eq!(s.floods.len(), 1);
@@ -2824,5 +2911,39 @@ mod tests {
             bot_config_hash("c|#x|add|1\n"),
             bot_config_hash("c|#y|add|1\n")
         );
+    }
+
+    /// 2026-12-22 channel-key low: the debug log names the record, never the key.
+    #[test]
+    fn config_line_subject_has_no_join_key() {
+        let s = config_line_subject("c|#x|SECRETKEY|0|add|1797974729\n");
+        assert_eq!(s, "c #x");
+        assert_eq!(config_line_subject("K|#x|LEARNEDKEY|0|5\n"), "K #x");
+        assert_eq!(config_line_subject("opt"), "opt ");
+    }
+
+    /// 2026-12-22 medium C2: an unchanged config clears what the bot is owed.
+    #[test]
+    fn unchanged_config_clears_cfg_owed() {
+        let mut state = HubState::new();
+        let uuid = "c0000000-0000-4000-8000-000000000001";
+        let mut c = HubClient::new_detached(40, "192.0.2.7", MAX_BUFFER);
+        c.typ = ClientType::Bot;
+        c.authenticated = true;
+        c.cfg_hold_done = true;
+        c.id = uuid.into();
+        state.clients.push(c);
+        assert!(send_config_to_bot(&mut state, 0, false));
+        assert!(!state.clients[0].cfg_owed);
+        // its text went A to B and back to A inside one coalescing window
+        bot_config_owe(&mut state.clients[0]);
+        assert!(state.clients[0].cfg_owed);
+        assert!(!send_config_to_bot(&mut state, 0, false)); // unchanged
+        assert!(!state.clients[0].cfg_owed);
+        // a frame that was really lost stays owed
+        state.clients[0].cfg_sent_hash = None;
+        bot_config_owe(&mut state.clients[0]);
+        assert!(send_config_to_bot(&mut state, 0, false));
+        assert!(!state.clients[0].cfg_owed && state.clients[0].cfg_queued);
     }
 }

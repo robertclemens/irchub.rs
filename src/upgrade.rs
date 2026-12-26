@@ -350,6 +350,7 @@ fn history_node_state(u: &PendingUpgrade, ni: usize) -> &'static str {
         return "skipped";
     }
     if n.state == UpgradeNodeState::Unable
+        && n.reason == "already running the target version"
         && !to.is_empty()
         && !n.cur_version.is_empty()
         && update::version_cmp(&n.cur_version, to) == std::cmp::Ordering::Equal
@@ -358,6 +359,19 @@ fn history_node_state(u: &PendingUpgrade, ni: usize) -> &'static str {
         return "already";
     }
     n.state.name()
+}
+
+/// Close PREPARE, preserving actual no-op replies separately from timeouts.
+fn prepare_close(u: &mut PendingUpgrade) -> usize {
+    for n in &mut u.nodes {
+        if n.state == UpgradeNodeState::Pending {
+            n.state = UpgradeNodeState::Unable;
+            n.reason = "no answer to PREPARE".to_string();
+        }
+    }
+    (0..u.nodes.len())
+        .filter(|&ni| history_node_state(u, ni) == "unable")
+        .count()
 }
 
 fn history_result(u: &PendingUpgrade) -> &'static str {
@@ -431,7 +445,8 @@ fn history_note(state: &mut HubState) -> bool {
             } else {
                 String::new()
             },
-            stage_s: if n.staged_at > 0 && n.stage_sent > 0 {
+            // wall-clock difference: a clock stepped back makes it negative, which does not parse
+            stage_s: if n.staged_at > n.stage_sent && n.stage_sent > 0 {
                 n.staged_at - n.stage_sent
             } else {
                 0
@@ -489,10 +504,10 @@ fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) -> bool {
         state.rollup.hub_target = state.upgrade.hub_ver.clone();
         state.rollup.plan_set = now();
         state.rollup_tries.clear();
-        crate::config::write(state); // the plan survives a restart (Task 13)
+        save_config(state); // the plan survives a restart (Task 13)
     } else if phase == UpgradePhase::Aborted {
         state.rollup.have_plan = false;
-        crate::config::write(state);
+        save_config(state);
     }
     state.upgrade.active = false;
     state.upgrade.phase = phase;
@@ -513,58 +528,114 @@ fn finish(state: &mut HubState, phase: UpgradePhase, summary: &str) -> bool {
     saved
 }
 
+/// A plan or roll-up record that could not be saved is tried again by the maintenance
+/// tick (config_dirty), instead of living in memory only until the next restart.
+fn save_config(state: &mut HubState) {
+    if !crate::config::write(state) {
+        state.config_dirty = true;
+    }
+}
+
 /// Tell every node that already moved (or is moving) to go back, then end the
 /// run.  Rolling the finished nodes back too is the point: a half-upgraded
-/// mesh is worse than one that never started.
-pub fn abort(state: &mut HubState, reason: &str) {
+/// mesh is worse than one that never started.  Returns how many nodes that
+/// had moved were sent the ABORT.  C `hub_upgrade_abort`.
+pub fn abort(state: &mut HubState, reason: &str) -> usize {
     let id = state.upgrade.id.clone();
     let clean_reason = clean(reason, 160);
     // Local bots get a plain id|reason ABORT.
     let msg = format!("{id}|{clean_reason}");
-    let targets: Vec<(String, UpgradeNodeKind, String)> = state
+    // This hub's own commit may still be waiting for its stage: it ends with
+    // the run, or the wait would exec the aborted build (or, with the stage
+    // cleared below, overwrite the abort with "could not take it").
+    if !state.commit_wait_id.is_empty()
+        && state.commit_wait_peer.is_empty()
+        && state.commit_wait_id == id
+    {
+        state.commit_wait_id.clear();
+        crate::hlog_info!(
+            "[UPGRADE] Run {id} aborted: this hub's own commit stops waiting for its stage\n"
+        );
+    }
+    // Order matters on the FIFO links.  A hub that already moved answers its own
+    // ABORT with a rollback that execs, and everything queued behind that frame
+    // (its bots' aborts) dies with the socket.  So every bot goes first, a hub
+    // only after, deepest first (descending ready_seq, as the commits go).
+    // (uuid, kind, via, ready_seq, moved)
+    let targets: Vec<(String, UpgradeNodeKind, String, usize, bool)> = state
         .upgrade
         .nodes
         .iter()
         // Ready too: still staging, nothing changed for them, and nothing will.
+        // A node FAILED by timeout was sent its COMMIT and may still be building.
         .filter(|n| {
             n.state == UpgradeNodeState::Committed
                 || n.state == UpgradeNodeState::Done
                 || n.state == UpgradeNodeState::Ready
+                || (n.state == UpgradeNodeState::Failed && n.commit_timed_out)
         })
-        .map(|n| (n.uuid.clone(), n.kind, n.via.clone()))
+        .map(|n| {
+            (
+                n.uuid.clone(),
+                n.kind,
+                n.via.clone(),
+                n.ready_seq,
+                n.state != UpgradeNodeState::Ready,
+            )
+        })
         .collect();
 
-    let mut told = 0;
-    for (uuid, kind, via) in targets {
-        match kind {
+    // told: all that were sent; back: told, and it had moved (a READY node has
+    // nothing to undo).
+    let (mut told, mut back) = (0, 0);
+    let mut hubs: Vec<(String, String, usize, bool)> = Vec::new();
+    for (uuid, kind, via, seq, moved) in targets {
+        if kind == UpgradeNodeKind::PeerHub {
+            hubs.push((uuid, via, seq, moved));
+            continue;
+        }
+        let sent = match kind {
             // A node below a peer hub: send that peer an id|uuid|reason
             // frame.  Each hop relays it on, and the last one turns it into
             // the plain id|reason ABORT its local bot understands.
             _ if !via.is_empty() && kind != UpgradeNodeKind::SelfHub => {
                 let relay = format!("{id}|{uuid}|{clean_reason}");
-                if let Some(ci) = find_client_hub(state, &via)
-                    && queue::send_urgent(&mut state.clients[ci], CMD_UPGRADE_ABORT, &relay)
-                {
-                    told += 1;
-                }
+                find_client_hub(state, &via).is_some_and(|ci| {
+                    queue::send_urgent(&mut state.clients[ci], CMD_UPGRADE_ABORT, &relay)
+                })
             }
-            UpgradeNodeKind::Bot => {
-                if let Some(ci) = find_client(state, &uuid, ClientType::Bot)
-                    && client::send_cmd_to_bot(&mut state.clients[ci], CMD_UPGRADE_ABORT, &msg)
-                {
-                    told += 1;
-                }
+            UpgradeNodeKind::Bot => find_client(state, &uuid, ClientType::Bot).is_some_and(|ci| {
+                client::send_cmd_to_bot(&mut state.clients[ci], CMD_UPGRADE_ABORT, &msg)
+            }),
+            _ => false,
+        };
+        if sent {
+            told += 1;
+            if moved {
+                back += 1;
             }
-            UpgradeNodeKind::PeerHub => {
-                // Peer hub as a self-node: id||reason (empty uuid = "you").
-                let relay = format!("{id}||{clean_reason}");
-                if let Some(ci) = find_client_hub(state, &uuid)
-                    && queue::send_urgent(&mut state.clients[ci], CMD_UPGRADE_ABORT, &relay)
-                {
-                    told += 1;
-                }
-            }
-            UpgradeNodeKind::SelfHub => {}
+        }
+    }
+    // Stable, descending: equal ready_seq keep the table order (C insertion).
+    hubs.sort_by_key(|h| std::cmp::Reverse(h.2));
+    for (uuid, via, _, moved) in hubs {
+        // Peer hub as a self-node, or a hub further out through its via hop:
+        // id|uuid|reason, empty uuid = "you, not a bot" for the direct one.
+        let hop = !via.is_empty() && via != uuid;
+        let (target, relay) = if hop {
+            (&via, format!("{id}|{uuid}|{clean_reason}"))
+        } else {
+            (&uuid, format!("{id}||{clean_reason}"))
+        };
+        let sent = find_client_hub(state, target).is_some_and(|ci| {
+            queue::send_urgent(&mut state.clients[ci], CMD_UPGRADE_ABORT, &relay)
+        });
+        if !sent {
+            continue;
+        }
+        told += 1;
+        if moved {
+            back += 1;
         }
     }
     update::stage_clear();
@@ -575,6 +646,48 @@ pub fn abort(state: &mut HubState, reason: &str) {
         reason
     );
     finish(state, UpgradePhase::Aborted, reason);
+    back
+}
+
+/// `upgrade abort` while this hub, the last node of the run it drove, still waits
+/// for its own stage to commit: the run is already finished ("done", every other
+/// node is on the target), so `abort` is not called, and the wait would go on to
+/// exec the build the admin just stopped.  Ends the wait and the stage and
+/// records the node as not restarted.  Only for a run begun at or before
+/// `issued` (an abort typed earlier does not stop a later run).  True when it
+/// did.  C `upgrade_cancel_own_wait`.
+pub fn cancel_own_wait(state: &mut HubState, issued: i64, why: &str) -> bool {
+    if state.commit_wait_id.is_empty()
+        || !state.commit_wait_peer.is_empty()
+        || state.commit_wait_id != state.upgrade.id
+        || state.upgrade.started > issued
+    {
+        return false;
+    }
+    let id = std::mem::take(&mut state.commit_wait_id);
+    update::stage_clear_for(&id);
+    let self_ni = state
+        .upgrade
+        .nodes
+        .iter()
+        .position(|n| n.kind == UpgradeNodeKind::SelfHub);
+    if let Some(ni) = self_ni
+        && state.upgrade.nodes[ni].state == UpgradeNodeState::Committed
+    {
+        let node = &mut state.upgrade.nodes[ni];
+        node.state = UpgradeNodeState::Failed;
+        node.done_at = now();
+        node.reason = clean(why, 128);
+        if !state.upgrade.active {
+            state.upgrade.phase = UpgradePhase::Aborted;
+            state.upgrade.summary = clean(why, 192);
+            history_note(state);
+        }
+    }
+    crate::hlog_info!(
+        "[UPGRADE] Run {id}: this hub's own commit stops waiting for its stage: {why}\n"
+    );
+    true
 }
 
 /// The version a node of this run is being moved to: the bots' target for a
@@ -837,6 +950,14 @@ pub struct StartArgs<'a> {
     pub sel: &'a str,
 }
 
+/// Two picks of one node: their effective builds (an empty override takes the
+/// run's) when they differ.
+fn build_conflict(first: &str, second: &str, run_variant: &str) -> Option<(String, String)> {
+    let eff = |v: &str| if v.is_empty() { run_variant } else { v }.to_string();
+    let (e1, e2) = (eff(first), eff(second));
+    (e1 != e2).then_some((e1, e2))
+}
+
 /// Resolve a selection into `(uuid, variant, kind)` picks.  Done before
 /// anything is frozen or sent, so a typo refuses the run instead of quietly
 /// moving nothing.
@@ -844,6 +965,7 @@ fn resolve_selection(
     state: &HubState,
     sel: &str,
     hub_ver: &str,
+    run_variant: &str,
 ) -> Result<Vec<(String, String, UpgradeNodeKind)>, String> {
     let cands = candidates(state);
     let mut picks: Vec<(String, String, UpgradeNodeKind)> = Vec::new();
@@ -858,7 +980,22 @@ fn resolve_selection(
             None => (tok, ""),
         };
         let c = resolve(&cands, name).map_err(|e| format!("ERROR: {e}"))?;
-        if picks.iter().any(|(u, _, _)| *u == c.uuid) {
+        if let Some((_, first, _)) = picks.iter().find(|(u, _, _)| *u == c.uuid) {
+            // the same node twice: one build, or the run is refused
+            if let Some((e1, e2)) = build_conflict(first, want, run_variant) {
+                let shown = |v: String| {
+                    if v.is_empty() {
+                        "its own".to_string()
+                    } else {
+                        v
+                    }
+                };
+                return Err(format!(
+                    "ERROR: '{name}' is named twice with different builds ({} and {})",
+                    shown(e1),
+                    shown(e2)
+                ));
+            }
             continue;
         }
         if picks.len() >= MAX_UPGRADE_SELECT {
@@ -927,7 +1064,7 @@ pub fn start(state: &mut HubState, origin_fd: i32, a: &StartArgs) -> String {
     let picks = if sel.is_empty() {
         Vec::new()
     } else {
-        match resolve_selection(state, sel, hub_ver) {
+        match resolve_selection(state, sel, hub_ver, variant) {
             Ok(p) => p,
             Err(e) => return e,
         }
@@ -937,6 +1074,7 @@ pub fn start(state: &mut HubState, origin_fd: i32, a: &StartArgs) -> String {
     let target_ver = strip_version_v(target_ver);
     let hub_ver = strip_version_v(hub_ver);
 
+    rollup_yield(state, "a network upgrade is starting");
     // Seed the PREPARE seen-ring: our own PREPARE coming back to us around a
     // cycle of peers is then dropped silently instead of being answered.
     let run_id = opflow::generate_request_id();
@@ -1080,12 +1218,14 @@ pub fn start(state: &mut HubState, origin_fd: i32, a: &StartArgs) -> String {
                     u.min_from
                 );
                 let fd = state.clients[ci].fd;
+                let conn_serial = state.clients[ci].conn_serial;
                 let delivered =
                     client::send_cmd_to_bot(&mut state.clients[ci], CMD_UPGRADE_PREPARE, &prepare);
                 state.upgrade.nodes.push(UpgradeNode {
                     uuid: key,
                     kind: UpgradeNodeKind::Bot,
                     fd,
+                    conn_serial,
                     cur_version: ver,
                     want_variant: want,
                     state: if delivered {
@@ -1274,16 +1414,7 @@ pub fn note_ready(state: &mut HubState, payload: &str, from_peer: Option<&str>) 
         return;
     }
     let ni = match find_node(state, uuid) {
-        Some(ni) => {
-            // Learned locally first, then forwarded: remember the route.
-            if let Some(via) = from_peer
-                && state.upgrade.nodes[ni].via.is_empty()
-                && state.upgrade.nodes[ni].kind != UpgradeNodeKind::SelfHub
-            {
-                state.upgrade.nodes[ni].via = via.to_string();
-            }
-            ni
-        }
+        Some(ni) => ni,
         None => {
             // A READY the origin has not seen this uuid for, forwarded up a
             // peer link, is a node somewhere in that peer's subtree — a bot
@@ -1333,6 +1464,11 @@ pub fn note_ready(state: &mut HubState, payload: &str, from_peer: Option<&str>) 
             state.upgrade.nodes[ni].state.name()
         );
         return;
+    }
+    // The first accepted response determines the route, even when a cached
+    // route was different. Duplicate READYs leave it untouched.
+    if state.upgrade.nodes[ni].kind != UpgradeNodeKind::SelfHub {
+        state.upgrade.nodes[ni].via = from_peer.unwrap_or_default().to_string();
     }
     let reason = clean(f.get(7).copied().unwrap_or(""), 128);
     if state.upgrade.nodes[ni].ready_seq == 0 {
@@ -1509,7 +1645,31 @@ pub fn note_result(state: &mut HubState, payload: &str) {
     // a duplicate, a late reply from a hub that restarted, the answer to our
     // own ABORT — is logged and dropped: a finished node must never be turned
     // back into a failure by noise (run 83aac614's eb04).
-    if state.upgrade.nodes[ni].state != UpgradeNodeState::Committed {
+    let late_failure = state.upgrade.active
+        && state.upgrade.nodes[ni].state == UpgradeNodeState::Failed
+        && state.upgrade.nodes[ni].commit_timed_out
+        && matches!(status, "fail" | "skip");
+    // A bot behind a peer hub that returns on the target after its commit
+    // timed out: the hub relays "back", then "ok", and presence never reaches
+    // this hub for it, so these two are what recovers it, as the presence path
+    // does for a local bot (same resets).  Only on the run's own target.
+    let late_recover = state.upgrade.active
+        && state.upgrade.nodes[ni].state == UpgradeNodeState::Failed
+        && state.upgrade.nodes[ni].commit_timed_out
+        && state.upgrade.nodes[ni].kind == UpgradeNodeKind::Bot
+        && !state.upgrade.nodes[ni].put_back
+        && matches!(status, "back" | "ok")
+        && update::version_cmp(f[3], node_target(&state.upgrade, ni)) == std::cmp::Ordering::Equal;
+    if late_recover {
+        let node = &mut state.upgrade.nodes[ni];
+        node.state = UpgradeNodeState::Committed;
+        node.commit_timed_out = false;
+        node.done_at = 0;
+        node.counted = false;
+        node.reason.clear();
+        node.stage_code.clear();
+    }
+    if state.upgrade.nodes[ni].state != UpgradeNodeState::Committed && !late_failure {
         // A node already finished: most often a restarted hub's RESULT sent
         // again on another link (UPGRADE_RESULT_RESEND) — a copy, not news.
         let ns = state.upgrade.nodes[ni].state;
@@ -1548,6 +1708,7 @@ pub fn note_result(state: &mut HubState, payload: &str) {
         );
         return;
     }
+    node.commit_timed_out = false;
     node.reason = detail;
     node.done_at = now();
     node.state = match status {
@@ -1611,21 +1772,13 @@ pub fn note_presence(state: &mut HubState, uuid: &str, version: &str, variant: &
         }
         return;
     }
-    // Failed for lateness, and here it is on the target: the record says so.
-    if node.state == UpgradeNodeState::Failed
-        && on_target
-        && node.kind == UpgradeNodeKind::Bot
-        && node.staged_at == 0
-    {
-        node.state = UpgradeNodeState::Done;
-        node.done_at = now();
-        node.reason = "came back late".to_string();
-        return;
-    }
-    if node.state != UpgradeNodeState::Committed {
-        return;
-    }
     if !on_target {
+        return;
+    }
+    let late = node.state == UpgradeNodeState::Failed
+        && node.commit_timed_out
+        && node.kind == UpgradeNodeKind::Bot;
+    if node.state != UpgradeNodeState::Committed && !late {
         return;
     }
     // A build switch at the same version is only proven by the variant: the
@@ -1633,6 +1786,14 @@ pub fn note_presence(state: &mut HubState, uuid: &str, version: &str, variant: &
     // variant to compare (a hub's header line), wait for the RESULT.
     if !want.is_empty() && want != node.variant && variant != want {
         return;
+    }
+    if late {
+        node.state = UpgradeNodeState::Committed;
+        node.commit_timed_out = false;
+        node.done_at = 0;
+        node.counted = false;
+        node.reason.clear();
+        node.stage_code.clear();
     }
     // A bot holds its "ok" until it is back in its channels with ops, so it
     // is not done yet — the next wave waits for that (Addendum A1).
@@ -1688,13 +1849,39 @@ pub fn rollup_forget(state: &mut HubState, why: &str) -> bool {
     state.rollup = crate::state::PendingRollup::default();
     state.rollup_tries.clear();
     if had {
-        crate::config::write(state);
+        save_config(state);
     }
     had
 }
 
-/// The admin's "forget": drop our plan and flood CMD_UPGRADE_FORGET so every
-/// other hub drops its copy.  Returns the admin reply.
+/// `upgrade abort` while a start waits for its roll call: the start is cancelled and
+/// the console that asked is told, so a timely last ACK cannot resume it.  `issued` is
+/// when the admin typed the abort (0 = now): a start asked after that is not the one
+/// meant.  True when one was cancelled.
+pub fn start_wait_cancel(state: &mut HubState, issued: i64) -> bool {
+    if !state.upg_start_wait.active || (issued > 0 && state.upg_start_wait.asked > issued) {
+        return false;
+    }
+    let w = std::mem::take(&mut state.upg_start_wait);
+    crate::hlog_info!(
+        "[UPGRADE] The upgrade start waiting for the hubs was cancelled by an abort\n"
+    );
+    if let Some(ci) = state
+        .clients
+        .iter()
+        .position(|c| c.fd == w.admin_fd && c.conn_serial == w.admin_serial)
+    {
+        crate::admin::admin_err(
+            state,
+            ci,
+            "upg.start_cancelled",
+            "the upgrade start was cancelled by an upgrade abort",
+            Some("start again when you are ready"),
+        );
+    }
+    true
+}
+
 /// CMD_UPGRADE_FORGET from a peer: drop our plan and pass it on.
 pub fn peer_forget(state: &mut HubState, ci: usize, payload: &str) {
     let f: Vec<&str> = payload.split('|').collect();
@@ -1732,11 +1919,14 @@ pub fn peer_forget(state: &mut HubState, ci: usize, payload: &str) {
                 || (state.plan.active && state.plan.started <= issued))
         {
             abort(state, "aborted by an admin on another hub");
+        } else {
+            cancel_own_wait(state, issued, "aborted by an admin on another hub");
         }
         plan_cancelled(state, issued);
         if state.plan.active && state.plan.started <= issued {
             plan_stop(state, "aborted by an admin on another hub");
         }
+        start_wait_cancel(state, issued);
     } else if !state.upgrade.active && !config_frozen(state) {
         // A plan is never dropped under a run: the freeze is replicated, so
         // every hub sees the same answer the admin's own hub gave.
@@ -1747,6 +1937,25 @@ pub fn peer_forget(state: &mut HubState, ci: usize, payload: &str) {
             queue::send_urgent(&mut state.clients[pi], CMD_UPGRADE_FORGET, payload);
         }
     }
+}
+
+/// A network run is starting or joining here: an attempt that has not sent its COMMIT
+/// is retired at once, charged to nobody, so it cannot commit inside the run.  One
+/// already committed cannot be recalled: it finishes on its own (done report or
+/// timeout), and the run meets that node as it finds it.
+fn rollup_yield(state: &mut HubState, why: &str) {
+    if !state.rollup.active {
+        return;
+    }
+    if state.rollup.committed {
+        crate::hlog_info!(
+            "[ROLLUP] {} is already committed to {}; a network upgrade begins, and it finishes on its own\n",
+            state.who('\0', &state.rollup.uuid),
+            state.rollup.step
+        );
+        return;
+    }
+    rollup_end(state, why, false);
 }
 
 /// End the attempt in flight and charge it to the node's ledger.
@@ -2026,6 +2235,14 @@ fn rollup_note_ready(state: &mut HubState, payload: &str) -> bool {
 
 /// The node is ready, staged or never able to be: go.
 fn rollup_commit(state: &mut HubState) {
+    // Never inside a network run: a COMMIT now would restart this node outside
+    // the run's own sequencing.  The replicated freeze says so on a follower;
+    // follow_id does not: it stays set between the steps of a plan, when the
+    // node the plan is on hold for may be caught up.
+    if state.upgrade.active || config_frozen(state) {
+        rollup_end(state, "a network upgrade began", false);
+        return;
+    }
     state.rollup.ready_at = 0;
     state.rollup.staging = false;
     let (id, step, variant, uuid) = (
@@ -2070,6 +2287,11 @@ fn rollup_note_progress(state: &mut HubState, payload: &str) -> bool {
         return true;
     }
     let phase = f.get(2).copied().unwrap_or("");
+    // A repeated "ready" while staging renews nothing: no STAGE again, no new silence
+    // or build limit (CH-027).
+    if !state.rollup.committed && state.rollup.staging && phase == "ready" {
+        return true;
+    }
     state.rollup.stage_last = now();
     if state.rollup.committed {
         // Committed with nothing staged, a 2.5.7 node stages first (review
@@ -2132,6 +2354,20 @@ fn rollup_note_result(state: &mut HubState, payload: &str) -> bool {
         rollup_end(state, if detail.is_empty() { status } else { detail }, true);
         return true;
     }
+    // "ok" only counts after our COMMIT and on a version that reached the step: a
+    // false success must not dodge the retry ledger (CH-030).
+    if !state.rollup.committed
+        || (!ver.is_empty()
+            && update::version_cmp(ver, &state.rollup.step) == std::cmp::Ordering::Less)
+    {
+        let why = if state.rollup.committed {
+            "reported done below the step"
+        } else {
+            "reported done before its commit"
+        };
+        rollup_end(state, why, true);
+        return true;
+    }
     // "ok" with a detail: the bot waited UPGRADE_OPS_WAIT and is on the step, but
     // not back on IRC or not re-opped everywhere.
     if !detail.is_empty() {
@@ -2166,30 +2402,24 @@ pub fn rollup_note_presence(
     rollup_consider(state, uuid, node_kind, version);
 }
 
-/// The newest version this hub knows a bot runs: its live link here, or any
-/// hub's presence report.  None when nobody reports it (it is down).
+/// The latest report for a bot, with the last row winning timestamp ties.
+fn latest_bot_roster<'a>(state: &'a HubState, uuid: &str) -> Option<&'a crate::state::BotRoster> {
+    state
+        .roster
+        .iter()
+        .filter(|r| r.bot_uuid == uuid)
+        .max_by_key(|r| r.reported_at)
+}
+
+/// A live local session wins, then the latest remote report, even after rollback.
 fn rollup_bot_version<'a>(state: &'a HubState, uuid: &str) -> Option<&'a str> {
-    let mut best: Option<&str> = None;
-    for c in &state.clients {
-        if c.typ == ClientType::Bot
-            && c.authenticated
-            && !c.superseded
-            && !c.bot_version.is_empty()
-            && c.id == uuid
-        {
-            best = Some(&c.bot_version);
-        }
+    if let Some(ci) = find_client(state, uuid, ClientType::Bot) {
+        let version = state.clients[ci].bot_version.as_str();
+        return (!version.is_empty()).then_some(version);
     }
-    for e in &state.roster {
-        if !e.version.is_empty()
-            && e.bot_uuid == uuid
-            && best
-                .is_none_or(|b| update::version_cmp(&e.version, b) == std::cmp::Ordering::Greater)
-        {
-            best = Some(&e.version);
-        }
-    }
-    best
+    latest_bot_roster(state, uuid)
+        .map(|r| r.version.as_str())
+        .filter(|v| !v.is_empty())
 }
 
 fn rollup_hub_on(state: &HubState, uuid: &str, target: &str) -> bool {
@@ -2449,16 +2679,11 @@ fn plan_oldest(state: &HubState, hubs: bool, uuids: &str) -> (String, String) {
         // HL4-3: a roster row counts only when no live local session names
         // the bot and it is the newest row of its uuid (a bot that moved hubs
         // keeps a stale row under the old one).
-        for (i, e) in state.roster.iter().enumerate() {
-            let live_here = state.clients.iter().any(|c| {
-                c.typ == ClientType::Bot && c.authenticated && !c.superseded && c.id == e.bot_uuid
-            });
-            let newer = state.roster.iter().enumerate().any(|(r, o)| {
-                r != i
-                    && o.bot_uuid == e.bot_uuid
-                    && (o.reported_at > e.reported_at || (o.reported_at == e.reported_at && r > i))
-            });
-            if !live_here && !newer {
+        for e in &state.roster {
+            if find_client(state, &e.bot_uuid, ClientType::Bot).is_none()
+                && latest_bot_roster(state, &e.bot_uuid)
+                    .is_some_and(|latest| std::ptr::eq(latest, e))
+            {
                 consider(&e.bot_uuid, &e.version, &e.variant);
             }
         }
@@ -2572,7 +2797,7 @@ pub fn plan_stop(state: &mut HubState, summary: &str) {
         state.plan.summary
     );
     plan_publish(state);
-    crate::config::write(state);
+    save_config(state);
 }
 
 /// One plan as a line, for uplan|, uplanr| and CMD_UPGRADE_PLAN alike:
@@ -2763,7 +2988,7 @@ fn plan_hold(state: &mut HubState, why: &str, rerun: bool, uuid: &str, ver: &str
         state.plan.hold
     );
     plan_publish(state);
-    crate::config::write(state);
+    save_config(state);
 }
 
 /// The step is really finished: move on, or end.
@@ -2779,7 +3004,7 @@ fn plan_close_step(state: &mut HubState) {
     state.plan.next_at = now() + UPGRADE_PLAN_SETTLE;
     state.plan.mesh_until = 0;
     plan_publish(state);
-    crate::config::write(state);
+    save_config(state);
     crate::hlog_info!(
         "[UPGRADE] Step {}/{steps} done; step {} starts in {UPGRADE_PLAN_SETTLE} s\n",
         state.plan.step,
@@ -2813,11 +3038,23 @@ fn plan_node_version(state: &HubState, uuid: &str) -> String {
     {
         return e.version.clone();
     }
-    state
+    if let Some(p) = state
         .peers
         .iter()
-        .find(|p| p.uuid == uuid)
-        .map_or(String::new(), |p| p.remote_version.clone())
+        .find(|p| p.uuid == uuid && !p.remote_version.is_empty())
+    {
+        return p.remote_version.clone();
+    }
+    // A hub that is not a direct peer: what the mesh map last heard of it, while
+    // that is fresh (older entries are the map's own to drop).
+    let t_now = now();
+    state
+        .mesh_hubs
+        .iter()
+        .find(|m| {
+            m.uuid == uuid && !m.version.is_empty() && t_now - m.reported_at <= BOT_ROSTER_TTL
+        })
+        .map_or(String::new(), |m| m.version.clone())
 }
 
 /// How many nodes the last step finished have not come back.  It reads the step's
@@ -3069,7 +3306,7 @@ fn splan_stop(state: &mut HubState, why: &str) {
     );
     let s = state.splan.clone();
     plan_flood(state, &s, None);
-    crate::config::write(state);
+    save_config(state);
 }
 
 pub fn plan_cancelled(state: &mut HubState, issued: i64) {
@@ -3093,6 +3330,13 @@ fn plan_beats(a: &UpgradePlan, b: &UpgradePlan) -> bool {
         return true;
     }
     if a.started == b.started {
+        if a.driver != b.driver {
+            // Begun in the same second by two drivers: two plans, not two
+            // copies of one.  The lower driver uuid wins whatever the state, the
+            // same answer on every hub and a strict order (a running plan over a
+            // stopped one would make three copies beat each other in a circle).
+            return a.driver < b.driver;
+        }
         if a.active != b.active {
             return !a.active;
         }
@@ -3104,10 +3348,80 @@ fn plan_beats(a: &UpgradePlan, b: &UpgradePlan) -> bool {
     a.started > b.started
 }
 
+/// Is `t` the plan this hub drives (`state.plan`, its own copy)?  Same start second
+/// and same driver: two drivers can begin in the same second.
+fn plan_same(state: &HubState, t: &UpgradePlan) -> bool {
+    let pl = &state.plan;
+    let drv = if pl.driver.is_empty() {
+        &state.hub_uuid
+    } else {
+        &pl.driver
+    };
+    pl.started == t.started && *drv == t.driver
+}
+
+/// A single-step run this hub drove has no run table after a restart.  If the copy is
+/// still active, `uhist::boot` has just told what became of the run (it is
+/// "interrupted" when the process died mid-run; a run that ended normally, this hub
+/// restarting itself last, is already final): stop the copy with a higher revision,
+/// lift the freeze this run set, and let the next link carry it.  Otherwise the beats
+/// go on, the freeze stays and every hub keeps answering "busy" for a run nobody is
+/// running.
+fn plan_boot_own_single(state: &mut HubState) {
+    let s = &state.splan;
+    if !s.active
+        || !s.single
+        || s.driver != state.hub_uuid
+        || state.plan.active
+        || state.upgrade.active
+    {
+        return;
+    }
+    let mut summary = "this hub restarted before the run finished".to_string();
+    let mut finished = false;
+    if !s.run_id.is_empty()
+        && let Some(at) = crate::uhist::find(state, &s.run_id)
+        && let Some(v) = crate::uhist::parse(&state.uhist[at].body)
+        && v.result != "running"
+        && v.result != "interrupted"
+    {
+        finished = true;
+        summary = if v.summary.is_empty() {
+            "run finished".to_string()
+        } else {
+            v.summary
+        };
+    }
+    let t_now = now();
+    let run_id = state.splan.run_id.clone();
+    state.splan.active = false;
+    state.splan.rev = if t_now > state.splan.rev {
+        t_now
+    } else {
+        state.splan.rev + 1
+    };
+    state.splan.summary = clean(&summary, 192);
+    state.splan_seen = t_now;
+    if config_frozen(state) {
+        opt_flag_set(state, OPT_CONFIG_FROZEN, false);
+    }
+    state.config_dirty = true;
+    if finished {
+        crate::hlog_info!(
+            "[UPGRADE] The run {run_id} this hub drove had ended; its shared copy is closed\n"
+        );
+    } else {
+        crate::hlog_warning!(
+            "[UPGRADE] The run {run_id} this hub drove did not survive the restart; it is stopped and its freeze lifted\n"
+        );
+    }
+}
+
 /// A restarted hub picks up the run its copy names: it can carry COMMITs and "back"
 /// reports again with no fresh PREPARE.
 pub fn plan_boot(state: &mut HubState) {
     state.splan_seen = now();
+    plan_boot_own_single(state);
     let s = state.splan.clone();
     if !s.active
         || s.run_id.is_empty()
@@ -3192,8 +3506,8 @@ fn plan_continue(state: &mut HubState, by_admin: bool) {
         state.plan.next_at = now() + UPGRADE_PLAN_SETTLE;
         state.plan.mesh_until = 0;
         plan_publish(state);
-        crate::config::write(state);
-    } else {
+        save_config(state);
+    } else if !plan_recheck_blockers(state) {
         plan_close_step(state);
     }
 }
@@ -3216,6 +3530,26 @@ pub fn plan_continue_cmd(state: &mut HubState) -> bool {
     }
     plan_send_all(state, &format!("C|{id}|{t}"), None);
     true
+}
+
+fn plan_clear_completed_follower(state: &mut HubState, t: &UpgradePlan) {
+    // The run this hub followed is over: stop following it.  Left set, every
+    // local bot's presence on the target sent the director a "back" RESULT
+    // for a finished run, for as long as this hub stayed up (2.5.6).
+    let completed = if t.run_id.is_empty() {
+        &t.last_run
+    } else {
+        &t.run_id
+    };
+    if !t.active && !state.follow_id.is_empty() && state.follow_id == *completed {
+        state.follow_id.clear();
+        state.follow_prepared = 0;
+        state.follow_self_ready = false;
+        crate::hlog_info!(
+            "[UPGRADE] Run {} is over; no longer following it\n",
+            completed
+        );
+    }
 }
 
 /// CMD_UPGRADE_PLAN from a peer.
@@ -3276,11 +3610,11 @@ pub fn plan_process(state: &mut HubState, ci: usize, payload: &str) {
             }
             // HL5-2: a stopped copy of some other plan must not replace the
             // running plan's own published copy.
-            if state.plan.active && state.plan.started != t.started && !t.active {
+            if state.plan.active && !plan_same(state, &t) && !t.active {
                 return;
             }
             if state.plan.active {
-                if state.plan.started == t.started && !t.active {
+                if plan_same(state, &t) && !t.active {
                     // Stopped elsewhere (an admin, or the director given up for lost):
                     // stopped here too.  A run in flight finishes; no next step follows it.
                     crate::hlog_warning!(
@@ -3289,7 +3623,7 @@ pub fn plan_process(state: &mut HubState, ci: usize, payload: &str) {
                         t.summary
                     );
                     state.plan = Default::default();
-                } else if state.plan.started != t.started && t.active {
+                } else if !plan_same(state, &t) && t.active {
                     // Two plans begun at once: the first one stands, and this one goes back.
                     crate::hlog_warning!(
                         "[UPGRADE] An upgrade to {} from {} began first; the upgrade to {} stops\n",
@@ -3305,27 +3639,16 @@ pub fn plan_process(state: &mut HubState, ci: usize, payload: &str) {
             }
             state.splan = t.clone();
             state.splan_seen = now();
-            // The run this hub followed is over: stop following it.  Left set, every
-            // local bot's presence on the target sent the director a "back" RESULT
-            // for a finished run, for as long as this hub stayed up (2.5.6).
-            if !t.active && !state.follow_id.is_empty() && state.follow_id == t.run_id {
-                state.follow_id.clear();
-                state.follow_prepared = 0;
-                state.follow_self_ready = false;
-                crate::hlog_info!(
-                    "[UPGRADE] Run {} is over; no longer following it\n",
-                    t.run_id
-                );
-            }
-            crate::config::write(state);
+            plan_clear_completed_follower(state, &t);
+            save_config(state);
             plan_flood(state, &t, Some(peer_fd));
         }
         _ => {}
     }
 }
 
-/// The driver has gone quiet: the reachable hub with the lowest uuid carries on.  A
-/// partition can make one on each side, both walking the same path; rev settles it.
+/// After director silence, if the director is unreachable, stop the shared plan.
+/// No hub takes over; an explicit upgrade start is needed to resume.
 fn plan_watch(state: &mut HubState, t_now: i64) {
     if !state.splan.active || state.splan.driver.is_empty() {
         return;
@@ -3376,6 +3699,29 @@ pub fn prepare_late(state: &mut HubState, ci: usize, version: &str) {
     }
     let id = state.clients[ci].id.clone();
     let fd = state.clients[ci].fd;
+    let conn_serial = state.clients[ci].conn_serial;
+    // A ready bot of this run that linked again (its old session is gone) heard no sign
+    // of life from the new link: STAGE again renews its 900 s, a no-op for a ready stage (FC-1).
+    if state.upgrade.active
+        && matches!(
+            state.upgrade.phase,
+            UpgradePhase::Prepare | UpgradePhase::Staging | UpgradePhase::Rolling
+        )
+        && let Some(ni) = find_node(state, &id)
+    {
+        let n = &mut state.upgrade.nodes[ni];
+        if n.kind == UpgradeNodeKind::Bot
+            && n.via.is_empty()
+            && n.state == UpgradeNodeState::Ready
+            && n.conn_serial != conn_serial
+        {
+            n.conn_serial = conn_serial;
+            n.fd = fd;
+            let run = state.upgrade.id.clone();
+            client::send_cmd_to_bot(&mut state.clients[ci], CMD_UPGRADE_STAGE, &run);
+            return;
+        }
+    }
     let u = &state.upgrade;
     if u.active
         && u.select.is_empty()
@@ -3396,6 +3742,7 @@ pub fn prepare_late(state: &mut HubState, ci: usize, version: &str) {
             kind: UpgradeNodeKind::Bot,
             state: UpgradeNodeState::Pending,
             fd,
+            conn_serial,
             cur_version: version.to_string(),
             ..Default::default()
         });
@@ -3444,7 +3791,7 @@ fn plan_start_step(state: &mut HubState, origin_fd: i32, min_from: &str) -> Stri
     state.plan.next_at = 0;
     state.plan.mesh_until = 0;
     plan_publish(state);
-    crate::config::write(state);
+    save_config(state);
     crate::hlog_info!(
         "[UPGRADE] Step {}/{} of the upgrade to {}: run {} (bots -> {bot}{}{hub})\n",
         state.plan.step + 1,
@@ -3583,6 +3930,92 @@ pub fn plan_begin(state: &mut HubState, origin_fd: i32, a: &StartArgs) -> String
     msg
 }
 
+/// Would the next step lock out a node of this kind that sits on `cur`: can the
+/// release the next step installs not be reached from there?
+fn plan_next_locks_out(pl: &UpgradePlan, is_bot: bool, variant: &str, cur: &str) -> bool {
+    let (next_bot, next_hub) = plan_step_targets(pl, pl.step + 1);
+    let want = if is_bot { &next_bot } else { &next_hub };
+    let final_ver = if is_bot {
+        &pl.bot_target
+    } else {
+        &pl.hub_target
+    };
+    let root = if is_bot {
+        update::bot_root()
+    } else {
+        String::new()
+    };
+    let variant = if !pl.variant.is_empty() {
+        pl.variant.as_str()
+    } else if !variant.is_empty() {
+        variant
+    } else {
+        "c"
+    };
+    let reach = !want.is_empty()
+        && update::next_step(&root, variant, cur, final_ver).is_ok_and(|v| {
+            update::version_cmp(strip_version_v(&v), want) != std::cmp::Ordering::Less
+        });
+    !reach
+}
+
+/// After a hold ended, whether by the admin's word or the node reaching the step:
+/// the other nodes the finished step left behind may be locked out too, and only the
+/// first of them was ever reported.  The run's history record is what survives a
+/// restart, so it is read again here; nodes the admin already agreed to leave
+/// (plan_left_*) stay left, and one that has since moved is judged by what it runs
+/// now.  True when the plan is held for another node.
+fn plan_recheck_blockers(state: &mut HubState) -> bool {
+    let steps = state.plan.steps();
+    if !state.plan.active || state.plan.step + 1 >= steps || state.plan.last_run.is_empty() {
+        return false;
+    }
+    let Some(at) = crate::uhist::find(state, &state.plan.last_run) else {
+        return false;
+    };
+    let Some(v) = crate::uhist::parse(&state.uhist[at].body) else {
+        return false;
+    };
+    for n in &v.nodes {
+        if (n.state != "unable" && n.state != "failed")
+            || plan_left_has(&state.plan, &n.uuid)
+            || n.to.is_empty()
+        {
+            continue;
+        }
+        let now_ver = if n.kind == "s" {
+            HUB_VERSION.to_string()
+        } else {
+            plan_node_version(state, &n.uuid)
+        };
+        // never answered: nothing to judge it by (warned about at the run's end)
+        if n.from.is_empty() && now_ver.is_empty() {
+            continue;
+        }
+        let cur = if now_ver.is_empty() {
+            &n.from
+        } else {
+            &now_ver
+        };
+        if cur.is_empty() || update::version_cmp(cur, &n.to) != std::cmp::Ordering::Less {
+            continue;
+        }
+        if !plan_next_locks_out(&state.plan, n.kind == "b", &n.base, cur) {
+            continue;
+        }
+        let why = format!(
+            "step {}/{steps} left {} behind on {} ({}), and the next step would lock it out",
+            state.plan.step + 1,
+            trunc_string(if n.name.is_empty() { &n.uuid } else { &n.name }, 40),
+            trunc_string(cur, 20),
+            trunc_string(&n.reason, 60)
+        );
+        plan_hold(state, &why, false, &n.uuid, &n.to);
+        return true;
+    }
+    false
+}
+
 /// A run ended; if it was a step of the plan, decide what follows.  A step
 /// that left a node behind — one that answered, is not on the step, and
 /// could not take it — stops the plan there: the next step would move the
@@ -3611,7 +4044,6 @@ fn plan_note_run_end(state: &mut HubState, phase: UpgradePhase) {
         return;
     }
     if step + 1 < steps {
-        let (next_bot, next_hub) = plan_step_targets(&state.plan, step + 1);
         for ni in 0..state.upgrade.nodes.len() {
             let n = state.upgrade.nodes[ni].clone();
             if n.not_selected
@@ -3634,28 +4066,7 @@ fn plan_note_run_end(state: &mut HubState, phase: UpgradePhase) {
             {
                 continue;
             }
-            let want = if is_bot { &next_bot } else { &next_hub };
-            let final_ver = if is_bot {
-                state.plan.bot_target.clone()
-            } else {
-                state.plan.hub_target.clone()
-            };
-            let root = if is_bot {
-                update::bot_root()
-            } else {
-                String::new()
-            };
-            let variant = if !state.plan.variant.is_empty() {
-                state.plan.variant.clone()
-            } else if !n.variant.is_empty() {
-                n.variant.clone()
-            } else {
-                "c".to_string()
-            };
-            let reach = !want.is_empty()
-                && update::next_step(&root, &variant, &n.cur_version, &final_ver).is_ok_and(|v| {
-                    update::version_cmp(strip_version_v(&v), want) != std::cmp::Ordering::Less
-                });
+            let reach = !plan_next_locks_out(&state.plan, is_bot, &n.variant, &n.cur_version);
             if !reach {
                 let why = format!(
                     "step {}/{steps} left {} behind on {} ({}), and the next step would lock it out",
@@ -3671,7 +4082,7 @@ fn plan_note_run_end(state: &mut HubState, phase: UpgradePhase) {
     }
     if !state.plan.self_target.is_empty() {
         plan_publish(state);
-        crate::config::write(state);
+        save_config(state);
         return;
     }
     plan_close_step(state);
@@ -3681,6 +4092,13 @@ fn plan_note_run_end(state: &mut HubState, phase: UpgradePhase) {
 fn plan_tick(state: &mut HubState, t_now: i64) {
     plan_watch(state, t_now);
     if !state.plan.active || state.upgrade.active {
+        return;
+    }
+    // This hub's own commit still waits for its stage (self_target is set, the
+    // run is finished, the process has not restarted): it has not restarted
+    // onto anything, so it must not be judged "back on the old build".  The
+    // wait ends in the exec, or in self_failed, which holds the plan.
+    if !state.commit_wait_id.is_empty() && state.commit_wait_peer.is_empty() {
         return;
     }
     if !state.plan.self_target.is_empty() {
@@ -3710,7 +4128,7 @@ fn plan_tick(state: &mut HubState, t_now: i64) {
         if state.plan.hold.is_empty() {
             plan_close_step(state);
         } else {
-            crate::config::write(state);
+            save_config(state);
         }
         return;
     }
@@ -3761,7 +4179,7 @@ fn plan_tick(state: &mut HubState, t_now: i64) {
             return;
         }
         state.plan.next_at = t_now + UPGRADE_PLAN_SETTLE;
-        crate::config::write(state);
+        save_config(state);
         return;
     }
     if state.plan.next_at == 0 {
@@ -4002,8 +4420,22 @@ fn next_bot(u: &crate::state::PendingUpgrade) -> Option<usize> {
     None
 }
 
-fn same_build(a: &UpgradeNode, b: &UpgradeNode) -> bool {
-    a.kind == b.kind && a.variant == b.variant && a.arch == b.arch && a.libc == b.libc
+/// The build a node is moved onto: the variant the run (or its own "name=c")
+/// names, and its own when that is empty.
+fn dest_variant<'a>(u: &'a crate::state::PendingUpgrade, n: &'a UpgradeNode) -> &'a str {
+    let want = if n.want_variant.is_empty() {
+        &u.variant
+    } else {
+        &n.want_variant
+    };
+    if want.is_empty() { &n.variant } else { want }
+}
+
+fn same_build(u: &crate::state::PendingUpgrade, a: &UpgradeNode, b: &UpgradeNode) -> bool {
+    a.kind == b.kind
+        && dest_variant(u, a) == dest_variant(u, b)
+        && a.arch == b.arch
+        && a.libc == b.libc
 }
 
 /// No node of this build has come through yet: the next goes alone.  A problem host
@@ -4016,7 +4448,7 @@ fn build_unproven(u: &crate::state::PendingUpgrade, ni: usize) -> bool {
     !u.nodes
         .iter()
         .enumerate()
-        .any(|(i, o)| i != ni && o.state == UpgradeNodeState::Done && same_build(o, n))
+        .any(|(i, o)| i != ni && o.state == UpgradeNodeState::Done && same_build(u, o, n))
 }
 
 /// Who has left the stage, and is the release itself bad?  True when the run ended.
@@ -4096,10 +4528,10 @@ fn stage_watch(state: &mut HubState, t_now: i64) -> bool {
 fn weigh_failures(state: &mut HubState) -> bool {
     let (mut failed, mut touched) = (0, 0);
     for n in state.upgrade.nodes.iter().filter(|n| !n.not_selected) {
-        if n.state != UpgradeNodeState::Unable {
+        if n.state != UpgradeNodeState::Unable || n.put_back {
             touched += 1;
         }
-        if n.state == UpgradeNodeState::Failed && n.cls != 'p' {
+        if n.state == UpgradeNodeState::Failed && !n.put_back && n.cls != 'p' {
             failed += 1;
         }
     }
@@ -4144,7 +4576,12 @@ fn weigh_failures(state: &mut HubState) -> bool {
             .upgrade
             .nodes
             .iter()
-            .filter(|o| o.state == UpgradeNodeState::Failed && o.cls != 'p' && same_build(o, &n))
+            .filter(|o| {
+                o.state == UpgradeNodeState::Failed
+                    && o.cls != 'p'
+                    && !o.put_back
+                    && same_build(&state.upgrade, o, &n)
+            })
             .count();
         if same < 2 {
             continue;
@@ -4153,41 +4590,55 @@ fn weigh_failures(state: &mut HubState) -> bool {
         state.upgrade.build_stopped = true;
         let why = format!(
             "{same} nodes of the {} {}/{} build failed",
-            n.variant, n.arch, n.libc
+            dest_variant(&state.upgrade, &n),
+            n.arch,
+            n.libc
         );
         let id = state.upgrade.id.clone();
         crate::hlog_warning!("[UPGRADE] {why}: stopping that build\n");
         for ki in 0..state.upgrade.nodes.len() {
             let o = state.upgrade.nodes[ki].clone();
-            if !same_build(&o, &n) {
+            if !same_build(&state.upgrade, &o, &n) {
                 continue;
             }
             if o.state == UpgradeNodeState::Ready {
+                state.upgrade.nodes[ki].put_back = true;
                 state.upgrade.nodes[ki].state = UpgradeNodeState::Unable;
                 state.upgrade.nodes[ki].reason = why.clone();
             } else if matches!(
                 o.state,
                 UpgradeNodeState::Done | UpgradeNodeState::Committed
             ) {
-                if !o.via.is_empty() {
-                    if let Some(pi) = find_client_hub(state, &o.via) {
+                let sent = if !o.via.is_empty() {
+                    find_client_hub(state, &o.via).is_some_and(|pi| {
                         queue::send_urgent(
                             &mut state.clients[pi],
                             CMD_UPGRADE_ABORT,
                             &format!("{id}|{}|{why}", o.uuid),
-                        );
-                    }
-                } else if let Some(ci) = find_client(state, &o.uuid, ClientType::Bot) {
-                    client::send_cmd_to_bot(
-                        &mut state.clients[ci],
-                        CMD_UPGRADE_ABORT,
-                        &format!("{id}|{why}"),
-                    );
-                }
+                        )
+                    })
+                } else {
+                    find_client(state, &o.uuid, ClientType::Bot).is_some_and(|ci| {
+                        client::send_cmd_to_bot(
+                            &mut state.clients[ci],
+                            CMD_UPGRADE_ABORT,
+                            &format!("{id}|{why}"),
+                        )
+                    })
+                };
                 let k = &mut state.upgrade.nodes[ki];
                 k.state = UpgradeNodeState::Failed;
                 k.counted = true;
-                k.reason = format!("rolled back: {}", trunc_string(&why, 100));
+                k.put_back = true;
+                k.reason = format!(
+                    "{}: {}",
+                    if sent {
+                        "rollback requested"
+                    } else {
+                        "rollback delivery failed"
+                    },
+                    trunc_string(&why, 100)
+                );
             }
         }
     }
@@ -4240,7 +4691,9 @@ pub fn note_progress(state: &mut HubState, payload: &str) {
     let plan_open = state.upgrade.phase == UpgradePhase::Prepare;
     let n = &mut state.upgrade.nodes[ni];
     if phase == "ready" {
-        n.can_stage = plan_open; // too late to stage: the old path
+        if plan_open {
+            n.can_stage = true; // later: the old path; a repeat changes nothing
+        }
         return;
     }
     n.stage_last = now();
@@ -4248,6 +4701,13 @@ pub fn note_progress(state: &mut HubState, payload: &str) {
     (n.stage_pct, n.stage_detail) = stage_note_read(phase, note);
     if phase == "building" || code == "src" {
         n.is_src = true;
+    }
+    // Committed as staged, but it is getting the build ready again (a 2.5.6 node
+    // drops a stage after 900 s; the files can also be lost): it needs a stage's
+    // time, not a swap's (DL-20).
+    if n.state == UpgradeNodeState::Committed && n.staged && phase != "staged" && phase != "failed"
+    {
+        n.staged = false;
     }
     if n.state != UpgradeNodeState::Ready {
         return;
@@ -4310,7 +4770,7 @@ pub fn process_peer_stage(state: &mut HubState, ci: usize, payload: &str) {
 }
 
 /// This hub's own stage: into the run it drives, or up to whoever does.
-fn stage_tick(state: &mut HubState) {
+pub(crate) fn stage_tick(state: &mut HubState) {
     let Some((id, status)) = update::stage_tick() else {
         return;
     };
@@ -4321,12 +4781,16 @@ fn stage_tick(state: &mut HubState) {
     }
     let payload = format!("{id}|{}|{status}", state.hub_uuid);
     if state.follow_id == id {
+        // This hub's own stage working (a source build can take 1800 s) is its sign of life:
+        // a roll-up of a hub has no plan beat, and its COMMIT would meet "prepare expired" (FC-5).
+        state.follow_prepared = now();
         let origin = state.follow_origin.clone();
-        if let Some(oi) = find_client_hub(state, &origin) {
-            queue::send_urgent(&mut state.clients[oi], CMD_UPGRADE_PROGRESS, &payload);
+        if let Some(oi) = find_client_hub(state, &origin)
+            && queue::send_urgent(&mut state.clients[oi], CMD_UPGRADE_PROGRESS, &payload)
+        {
             return;
         }
-        // Driver's link down: keep it owed.
+        // Report still owed.
         update::stage_unsaid();
     }
     note_progress(state, &payload);
@@ -4342,6 +4806,8 @@ pub fn tick(state: &mut HubState, now_ts: i64) {
     // A hub with no peers to link to has nothing more to prove than being up.
     if new_sec && state.peers.is_empty() {
         update::failback_confirm();
+    } else if new_sec {
+        update::failback_confirm_retry();
     }
     if new_sec {
         cron_tick(state);
@@ -4367,15 +4833,18 @@ pub fn tick(state: &mut HubState, now_ts: i64) {
         {
             return;
         }
-        for n in &mut state.upgrade.nodes {
-            if n.state == UpgradeNodeState::Pending {
-                n.state = UpgradeNodeState::Unable;
-                n.reason = "no answer to PREPARE".to_string();
-            }
-        }
+        let unresolved = prepare_close(&mut state.upgrade);
         let ready = count(state, UpgradeNodeState::Ready, None);
         if ready == 0 {
-            finish(state, UpgradePhase::Done, "no node needed the upgrade");
+            if unresolved > 0 {
+                finish(
+                    state,
+                    UpgradePhase::Failed,
+                    &format!("{unresolved} node(s) could not take the upgrade"),
+                );
+            } else {
+                finish(state, UpgradePhase::Done, "no node needed the upgrade");
+            }
             return;
         }
         // Get the build ready everywhere first, while nothing has changed.  A node
@@ -4509,6 +4978,7 @@ pub fn tick(state: &mut HubState, now_ts: i64) {
         let node = &mut state.upgrade.nodes[ni];
         node.state = UpgradeNodeState::Failed;
         node.done_at = now_ts;
+        node.commit_timed_out = true;
         node.stage_code = "late".to_string();
         node.reason = format!("did not return on {target} in time");
     }
@@ -4831,6 +5301,7 @@ pub fn peer_prepare(state: &mut HubState, ci: usize, payload: &str) {
     }
 
     // f[3] is the artifact kind, chosen from the manifest at COMMIT.
+    rollup_yield(state, "a network upgrade began");
     // Remember the plan whether or not this hub itself can take it: even a hub
     // that cannot upgrade must still relay the run to its own local bots and
     // carry their COMMITs, so `follow_*` is set unconditionally and
@@ -4889,7 +5360,7 @@ pub fn peer_prepare(state: &mut HubState, ci: usize, payload: &str) {
         state.rollup.hub_target = state.follow_hub_target.clone();
         state.rollup.plan_set = now();
         state.rollup_tries.clear();
-        crate::config::write(state); // the plan survives a restart (Task 13)
+        save_config(state); // the plan survives a restart (Task 13)
     }
 
     // Fan PREPARE out to this hub's own local bots.  Each answers READY to us
@@ -4902,7 +5373,8 @@ pub fn peer_prepare(state: &mut HubState, ci: usize, payload: &str) {
         .clients
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.typ == ClientType::Bot && c.authenticated)
+        // not the old session of a reconnect (HL4-5)
+        .filter(|(_, c)| c.typ == ClientType::Bot && c.authenticated && !c.superseded)
         .filter_map(|(i, c)| {
             if selective {
                 sel_lookup(&sel, &c.id).map(|v| (i, v))
@@ -5079,7 +5551,7 @@ pub fn peer_commit(state: &mut HubState, ci: usize, payload: &str) {
         );
         return;
     }
-    if now() - state.follow_prepared > UPGRADE_PREPARE_TTL {
+    if !follow_fresh(state, now()) {
         state.follow_id.clear();
         answer_result_uuid(state, ci, &id, &who, "skip", "prepare expired");
         return;
@@ -5189,6 +5661,87 @@ pub fn commit_err_is_integrity(e: &str) -> bool {
     .any(|m| e.contains(m))
 }
 
+/// Is the PREPARE this hub follows still commitable?  Two limits: never past
+/// UPGRADE_PREPARE_MAX from the PREPARE; and not when the run has been silent
+/// for UPGRADE_PREPARE_TTL.  Silence is measured from the PREPARE or from the
+/// last beat of the director's plan for this very run id (not its driver:
+/// further out, follow_origin is only the neighbour that relayed the PREPARE; the plan
+/// is flooded to every hub and beaten every UPGRADE_PLAN_BEAT, so no frame is
+/// new).  A 2.5.6 driver beats the same way; one that does not leaves the old
+/// rule: 900 s from the PREPARE.  C `hub_upgrade_follow_fresh`.
+pub fn follow_fresh(state: &HubState, t_now: i64) -> bool {
+    if state.follow_id.is_empty() {
+        return false;
+    }
+    if t_now - state.follow_prepared > UPGRADE_PREPARE_MAX {
+        return false;
+    }
+    let mut alive = state.follow_prepared;
+    let s = &state.splan;
+    if s.active && !s.run_id.is_empty() && s.run_id == state.follow_id && state.splan_seen > alive {
+        alive = state.splan_seen;
+    }
+    t_now - alive <= UPGRADE_PREPARE_TTL
+}
+
+/// The most this hub waits, before its own rollback, for the urgent frames it
+/// queued to leave (C `UPGRADE_FLUSH_MS`).
+const UPGRADE_FLUSH_MS: i64 = 1500;
+
+/// Before this hub rolls back (an exec): put the urgent frames queued for its
+/// bots and for the hubs behind it on the wire, so the ABORTs it just relayed
+/// are not lost with the process.  Bounded: UPGRADE_FLUSH_MS in all, a client
+/// that takes nothing is left behind; deltas and bulk frames are not waited
+/// for.  C `hub_upgrade_flush_aborts`.
+pub fn flush_aborts(state: &mut HubState) {
+    use nix::poll::{PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd;
+    let t0 = std::time::Instant::now();
+    loop {
+        let mut pending: Vec<usize> = Vec::new();
+        for ci in 0..state.clients.len() {
+            let c = &mut state.clients[ci];
+            let kind_ok = c.typ == ClientType::Bot || c.typ == ClientType::Hub;
+            if !kind_ok
+                || !c.authenticated
+                || c.fd < 0
+                || c.internal
+                || c.send_dead
+                || c.sock.is_none()
+            {
+                continue;
+            }
+            let urgent = |c: &crate::state::HubClient| {
+                !c.out_lanes[crate::state::Lane::Urgent.index()]
+                    .msgs
+                    .is_empty()
+            };
+            let in_flight = |c: &crate::state::HubClient| c.writing_offset < c.writing_buf.len();
+            if !urgent(c) && !in_flight(c) {
+                continue;
+            }
+            queue::drain_writable(c);
+            if c.send_dead || (!urgent(c) && !in_flight(c)) {
+                continue;
+            }
+            pending.push(ci);
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let left = UPGRADE_FLUSH_MS - i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
+        if left <= 0 {
+            return;
+        }
+        let mut fds: Vec<PollFd> = pending
+            .iter()
+            .filter_map(|&ci| state.clients[ci].sock.as_ref())
+            .map(|s| PollFd::new(s.as_fd(), PollFlags::POLLOUT))
+            .collect();
+        let _ = nix::poll::poll(&mut fds, PollTimeout::from(left.min(100) as u16));
+    }
+}
+
 /// `CMD_UPGRADE_ABORT` from a peer: put the retained build back.
 pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
     let f: Vec<&str> = payload.splitn(3, '|').collect();
@@ -5227,6 +5780,22 @@ pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
         }
         if let Some(ni) = route_via(state, &uuid).and_then(|via| find_client_hub(state, &via)) {
             queue::send_urgent(&mut state.clients[ni], CMD_UPGRADE_ABORT, payload);
+        } else {
+            // No route (this hub restarted since PREPARE, or the hop is gone): say
+            // so instead of dropping the frame silently; the node stays as it is.
+            crate::hlog_warning!(
+                "[UPGRADE] Abort {} for {}: no route from this hub\n",
+                if raw_id.is_empty() { "(no id)" } else { raw_id },
+                state.who('\0', &uuid)
+            );
+            answer_result_uuid(
+                state,
+                ci,
+                &id,
+                &uuid,
+                "skip",
+                "no route to that node from this hub",
+            );
         }
         return;
     }
@@ -5235,12 +5804,29 @@ pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
     // must not stay behind.
     // HL5-4: only the run this hub follows is cleared; a late ABORT of an
     // earlier run must not drop the next run's follow state and staged build.
-    if state.follow_id.is_empty() || raw_id == state.follow_id {
-        update::stage_clear();
+    if !state.follow_id.is_empty() && raw_id == state.follow_id {
+        update::stage_clear_for(raw_id);
         if !state.commit_wait_peer.is_empty() {
             state.commit_wait_id.clear();
         }
         state.follow_id.clear();
+        state.follow_prepared = 0;
+        state.follow_self_ready = false;
+    } else if state.follow_id.is_empty() {
+        if raw_id.is_empty() {
+            // An older hub's ABORT names no run: as it always did.
+            update::stage_clear();
+            if !state.commit_wait_peer.is_empty() {
+                state.commit_wait_id.clear();
+            }
+        } else {
+            // Not following any run: only a build staged for the aborted run
+            // goes (this hub may be driving a newer one, with its own stage).
+            update::stage_clear_for(raw_id);
+            if state.commit_wait_id == raw_id {
+                state.commit_wait_id.clear();
+            }
+        }
         state.follow_prepared = 0;
         state.follow_self_ready = false;
     }
@@ -5254,6 +5840,7 @@ pub fn peer_abort(state: &mut HubState, ci: usize, payload: &str) {
         answer_result(state, ci, &id, "aborted", "this hub did not move");
         return;
     }
+    flush_aborts(state); // the ABORTs just relayed go out first
     // A successful rollback execs; the driver sees the old version reappear.
     if !update::rollback(state, &reason) {
         answer_result(
@@ -5430,7 +6017,7 @@ pub fn releases(state: &HubState, payload: &str, r: &mut Reply) {
         opt(r, "base", &m.variant);
     }
     for c in &state.clients {
-        if c.typ != ClientType::Bot || !c.authenticated {
+        if c.typ != ClientType::Bot || !c.authenticated || c.superseded {
             continue;
         }
         let nick = state.bot_entry(&c.id, "n").unwrap_or("");
@@ -5662,6 +6249,7 @@ fn status_nodes(state: &HubState, r: &mut Reply) {
             r.kvb("idle", true);
         } else if !n.not_selected
             && n.state == UpgradeNodeState::Unable
+            && n.reason == "already running the target version"
             && !to.is_empty()
             && !n.cur_version.is_empty()
             && crate::update::version_cmp(&n.cur_version, to) == std::cmp::Ordering::Equal
@@ -5675,6 +6263,43 @@ fn status_nodes(state: &HubState, r: &mut Reply) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_pick_with_other_build_conflicts() {
+        assert_eq!(
+            build_conflict("c", "rs", ""),
+            Some(("c".into(), "rs".into()))
+        );
+        assert_eq!(
+            build_conflict("", "rs", "c"),
+            Some(("c".into(), "rs".into()))
+        );
+        assert_eq!(build_conflict("", "c", "c"), None);
+        assert_eq!(build_conflict("rs", "rs", ""), None);
+        assert_eq!(build_conflict("", "", ""), None);
+    }
+
+    #[test]
+    fn release_nodes_skip_superseded_sessions() {
+        let mut state = HubState::new();
+        for (superseded, version) in [(true, "old"), (false, "new")] {
+            let mut c = crate::state::HubClient::new_detached(1, "local", 16);
+            c.authenticated = true;
+            c.superseded = superseded;
+            c.id = "same".into();
+            c.bot_version = version.into();
+            state.clients.push(c);
+        }
+        let mut reply = Reply::new();
+        releases(&state, "releases", &mut reply);
+        let nodes: Vec<_> = reply
+            .text()
+            .lines()
+            .filter(|l| l.starts_with("node|kind=bot|uuid=same"))
+            .collect();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].contains("ver=new"));
+    }
+
     use super::*;
 
     /// The director's name rides as field 27; a 26-field line still parses, and a
@@ -5703,6 +6328,177 @@ mod tests {
         assert!(plan_parse(&format!("{line}a b")).is_none());
     }
 
+    #[test]
+    fn accepted_ready_owns_route() {
+        let mut s = driver();
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: "local".into(),
+            via: "stale".into(),
+            ..Default::default()
+        });
+        let ready = "r1|local|2.4.4|c|x86_64|musl|1|";
+        note_ready(&mut s, ready, None);
+        note_ready(&mut s, ready, Some("wrong-peer"));
+        assert!(node(&s, "local").via.is_empty());
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: "remote".into(),
+            via: "stale".into(),
+            ..Default::default()
+        });
+        let ready = "r1|remote|2.4.4|c|x86_64|musl|1|";
+        note_ready(&mut s, ready, Some("right-peer"));
+        note_ready(&mut s, ready, Some("wrong-peer"));
+        assert_eq!(node(&s, "remote").via, "right-peer");
+    }
+
+    #[test]
+    fn timeout_recovery_checks_variant_and_waits_for_ready() {
+        let mut s = driver();
+        s.upgrade.phase = UpgradePhase::Rolling;
+        s.upgrade.variant = "rs".into();
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: "bot".into(),
+            variant: "c".into(),
+            state: UpgradeNodeState::Failed,
+            ..Default::default()
+        });
+        note_presence(&mut s, "bot", "2.4.5", "rs");
+        assert_eq!(node(&s, "bot").state, UpgradeNodeState::Failed);
+        s.upgrade.nodes[0].commit_timed_out = true;
+        note_presence(&mut s, "bot", "2.4.5", "c");
+        assert_eq!(node(&s, "bot").state, UpgradeNodeState::Failed);
+        note_result(&mut s, "r1|bot|fail|2.4.5|explicit failure");
+        assert!(!node(&s, "bot").commit_timed_out);
+        note_presence(&mut s, "bot", "2.4.5", "rs");
+        assert_eq!(node(&s, "bot").state, UpgradeNodeState::Failed);
+        s.upgrade.nodes[0].commit_timed_out = true;
+        note_presence(&mut s, "bot", "2.4.5", "rs");
+        assert_eq!(node(&s, "bot").state, UpgradeNodeState::Committed);
+        assert!(node(&s, "bot").back_at > 0);
+        note_result(&mut s, "r1|bot|ok|2.4.5|ready");
+        assert_eq!(node(&s, "bot").state, UpgradeNodeState::Done);
+    }
+
+    #[test]
+    fn rollup_version_follows_live_session_and_report_order() {
+        let mut s = driver();
+        for (version, at) in [("3.0.0", 1), ("2.4.4", 2), ("2.4.3", 2)] {
+            s.roster.push(crate::state::BotRoster {
+                bot_uuid: "bot".into(),
+                version: version.into(),
+                reported_at: at,
+                ..Default::default()
+            });
+        }
+        assert_eq!(rollup_bot_version(&s, "bot"), Some("2.4.3"));
+        assert_eq!(plan_oldest(&s, false, "").0, "2.4.3");
+        let mut c = crate::state::HubClient::new_detached(10, "127.0.0.1", MAX_BUFFER);
+        c.authenticated = true;
+        c.typ = ClientType::Bot;
+        c.id = "bot".into();
+        c.bot_version = "2.4.2".into();
+        s.clients.push(c);
+        assert_eq!(rollup_bot_version(&s, "bot"), Some("2.4.2"));
+        assert_eq!(plan_oldest(&s, false, "").0, "2.4.2");
+        s.clients[0].bot_version.clear();
+        assert_eq!(rollup_bot_version(&s, "bot"), None);
+    }
+
+    #[test]
+    fn stopped_plan_clears_only_its_completed_follower() {
+        for follower in ["r1", "r2"] {
+            let mut s = driver();
+            s.upgrade.active = false;
+            s.follow_id = follower.into();
+            s.follow_prepared = 10;
+            s.follow_self_ready = true;
+            let p = UpgradePlan {
+                driver: "driver".into(),
+                started: 100,
+                rev: 1,
+                bot_target: "2.4.5".into(),
+                bot_path: vec!["2.4.5".into()],
+                last_run: "r1".into(),
+                ..Default::default()
+            };
+            plan_clear_completed_follower(&mut s, &p);
+            if follower == "r1" {
+                assert!(s.follow_id.is_empty());
+                assert_eq!(s.follow_prepared, 0);
+                assert!(!s.follow_self_ready);
+            } else {
+                assert_eq!(s.follow_id, "r2");
+                assert_eq!(s.follow_prepared, 10);
+                assert!(s.follow_self_ready);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_history_reflects_queue_acceptance() {
+        let mut s = driver();
+        for i in 0..10 {
+            s.upgrade.nodes.push(UpgradeNode {
+                uuid: format!("bot-{i}"),
+                variant: if i < 5 { "c" } else { "rs" }.into(),
+                arch: "x86_64".into(),
+                libc: "musl".into(),
+                state: if i < 2 {
+                    UpgradeNodeState::Failed
+                } else {
+                    UpgradeNodeState::Done
+                },
+                ..Default::default()
+            });
+        }
+        for (fd, id) in [(10, "peer-2"), (11, "peer-3")] {
+            let mut c = crate::state::HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
+            c.typ = ClientType::Hub;
+            c.authenticated = true;
+            s.clients.push(c);
+            s.peers.push(crate::state::PeerConfig {
+                uuid: id.into(),
+                connected: true,
+                fd,
+                ..Default::default()
+            });
+        }
+        s.upgrade.nodes[2].via = "peer-2".into();
+        s.upgrade.nodes[3].via = "peer-3".into();
+        for _ in 0..MAX_QUEUE_PER_LANE {
+            assert!(queue::send_urgent(&mut s.clients[1], CMD_PING, ""));
+        }
+        assert!(!weigh_failures(&mut s));
+        assert_eq!(
+            node(&s, "bot-2").reason,
+            "rollback requested: 2 nodes of the c x86_64/musl build failed"
+        );
+        assert_eq!(
+            node(&s, "bot-3").reason,
+            "rollback delivery failed: 2 nodes of the c x86_64/musl build failed"
+        );
+        assert_eq!(
+            node(&s, "bot-4").reason,
+            "rollback delivery failed: 2 nodes of the c x86_64/musl build failed"
+        );
+    }
+
+    #[test]
+    fn prepare_distinguishes_timeouts_from_current_nodes() {
+        let mut s = driver();
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: "bot".into(),
+            cur_version: "2.4.5".into(),
+            variant: "c".into(),
+            ..Default::default()
+        });
+        assert_eq!(prepare_close(&mut s.upgrade), 1);
+        assert_eq!(history_node_state(&s.upgrade, 0), "unable");
+        s.upgrade.nodes[0].reason = "already running the target version".into();
+        assert_eq!(prepare_close(&mut s.upgrade), 0);
+        assert_eq!(history_node_state(&s.upgrade, 0), "already");
+    }
+
     /// A driver mid-PREPARE for run "r1".
     fn driver() -> HubState {
         let mut s = HubState::new();
@@ -5717,6 +6513,31 @@ mod tests {
 
     fn node<'a>(s: &'a HubState, uuid: &str) -> &'a UpgradeNode {
         &s.upgrade.nodes[find_node(s, uuid).expect("node")]
+    }
+
+    /// FC-1: a ready bot that linked again hears from the run on its new link, also when
+    /// that link got the old one's fd number, and only once per link.
+    #[test]
+    fn relinked_ready_bot_is_told_once_per_link() {
+        let mut s = driver();
+        let mut c = crate::state::HubClient::new_detached(30, "10.0.0.9", 4096);
+        c.typ = ClientType::Bot;
+        c.id = "bot-1".to_string();
+        c.authenticated = true;
+        c.conn_serial = 7;
+        s.clients.push(c);
+        s.upgrade.phase = UpgradePhase::Staging;
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: "bot-1".to_string(),
+            kind: UpgradeNodeKind::Bot,
+            state: UpgradeNodeState::Ready,
+            fd: 30,
+            conn_serial: 6,
+            ..UpgradeNode::default()
+        });
+        prepare_late(&mut s, 0, "2.4.2");
+        assert_eq!(node(&s, "bot-1").conn_serial, 7);
+        assert!(!s.clients[0].late_prepared); // STAGE, not a second PREPARE
     }
 
     /// Run 83aac614: a hub's READY carries ten fields.  The kind and the
@@ -6034,5 +6855,1070 @@ mod tests {
             assert!(!plan_field_ok(bad), "{bad:?} must be refused");
         }
         assert!(!plan_field_ok(&"x".repeat(512)));
+    }
+}
+
+/// 2026-12-22 MEDIUM findings, groups D and E: the same cases as the C probes
+/// tools/unit/med1222_up1_probe.c and med1222_up2_probe.c.
+#[cfg(test)]
+mod med1222_up_tests {
+    use super::*;
+    use crate::state::{HubClient, MeshHub};
+
+    fn st() -> HubState {
+        let mut s = HubState::new();
+        s.hub_uuid = "hub-a".into();
+        s
+    }
+
+    fn put_hist(s: &mut HubState, id: &str, result: &str, summary: &str, nodes: &[&str]) {
+        let v = crate::uhist::UhistView {
+            id: id.into(),
+            rev: 1,
+            started: 500,
+            driver_uuid: s.hub_uuid.clone(),
+            result: result.into(),
+            bot_ver: "2.5.6".into(),
+            summary: summary.into(),
+            nodes: nodes
+                .iter()
+                .map(|u| crate::uhist::UhistNode {
+                    kind: "b".into(),
+                    state: "unable".into(),
+                    uuid: (*u).into(),
+                    name: format!("name-{u}"),
+                    from: "2.4.0".into(),
+                    to: "2.5.6".into(),
+                    base: "c".into(),
+                    reason: "below its floor".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let body = crate::uhist::format(&v).unwrap();
+        assert!(crate::uhist::load_line(s, &body));
+    }
+
+    fn make_single(s: &mut HubState, driver: &str) {
+        s.splan = UpgradePlan {
+            active: true,
+            single: true,
+            bot_target: "2.9.9".into(),
+            run_id: "run-x".into(),
+            driver: driver.into(),
+            started: 500,
+            rev: 100,
+            ..Default::default()
+        };
+    }
+
+    fn console(s: &mut HubState, fd: i32) -> usize {
+        let mut c = HubClient::new_detached(fd, "local", 16);
+        c.typ = ClientType::Admin;
+        c.internal = true;
+        c.authenticated = true;
+        c.conn_serial = fd as u64;
+        c.console = Some(Box::new(crate::console::ConsoleLink::test_link()));
+        s.clients.push(c);
+        s.clients.len() - 1
+    }
+
+    fn peer(s: &mut HubState, fd: i32, id: &str) -> usize {
+        let mut c = HubClient::new_detached(fd, "peer", 16);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        c.id = id.into();
+        s.clients.push(c);
+        s.clients.len() - 1
+    }
+
+    fn attempt(s: &mut HubState, committed: bool) {
+        s.rollup = crate::state::PendingRollup {
+            have_plan: true,
+            target: "2.9.9".into(),
+            id: "ru1".into(),
+            uuid: "bot-1".into(),
+            step: "2.9.9".into(),
+            node_kind: UpgradeNodeKind::Bot,
+            active: true,
+            committed,
+            ready_at: if committed { 0 } else { now() },
+            ..Default::default()
+        };
+    }
+
+    #[test]
+    fn driver_crash_in_single_run_stops_its_copy() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        put_hist(&mut s, "run-x", "running", "", &[]);
+        make_single(&mut s, "hub-a");
+        s.opt_flags = "F".into();
+        assert!(config_frozen(&s));
+        crate::uhist::boot(&mut s);
+        plan_boot(&mut s);
+        assert!(!s.splan.active);
+        assert!(s.splan.rev > 100);
+        assert!(s.splan.summary.contains("restarted"));
+        assert!(!config_frozen(&s));
+        let at = crate::uhist::find(&s, "run-x").unwrap();
+        assert!(s.uhist[at].body.contains("interrupted"));
+        // a run that ended normally is not "interrupted"
+        let mut t = st();
+        put_hist(&mut t, "run-x", "done", "3 node(s) now on the target", &[]);
+        make_single(&mut t, "hub-a");
+        crate::uhist::boot(&mut t);
+        plan_boot(&mut t);
+        assert!(!t.splan.active && t.splan.rev > 100);
+        assert!(t.splan.summary.contains("now on the target"));
+        assert!(!t.splan.summary.contains("restarted"));
+        let at = crate::uhist::find(&t, "run-x").unwrap();
+        assert!(!t.uhist[at].body.contains("interrupted"));
+        // another hub's run, and a multi-step plan's copy, are left alone
+        let mut o = st();
+        make_single(&mut o, "hub-b");
+        plan_boot(&mut o);
+        assert!(o.splan.active);
+        let mut m = st();
+        make_single(&mut m, "hub-a");
+        m.splan.single = false;
+        m.plan.active = true;
+        plan_boot(&mut m);
+        assert!(m.splan.active);
+        let mut m2 = st();
+        make_single(&mut m2, "hub-a");
+        m2.plan.active = true;
+        plan_boot(&mut m2);
+        assert!(m2.splan.active);
+    }
+
+    #[test]
+    fn rollup_attempt_yields_to_a_network_run() {
+        let _g = crate::config::NoSave::new();
+        let args = StartArgs {
+            target_ver: "2.9.9",
+            variant: "",
+            kind: "",
+            min_from: "",
+            hub_ver: "",
+            sel: "",
+        };
+        let mut s = st();
+        attempt(&mut s, false);
+        let r = start(&mut s, -1, &args);
+        assert!(r.starts_with("OK"), "{r}");
+        assert!(!s.rollup.active);
+        assert!(s.rollup_tries.iter().all(|t| t.tries == 0));
+        // committed: cannot be recalled, finishes on its own
+        let mut c = st();
+        attempt(&mut c, true);
+        assert!(start(&mut c, -1, &args).starts_with("OK"));
+        assert!(c.rollup.active && c.rollup.committed);
+        // a peer's PREPARE
+        let mut p = st();
+        let pi = peer(&mut p, 20, "hub-b");
+        attempt(&mut p, false);
+        peer_prepare(&mut p, pi, "pid1|2.9.9|||*||");
+        assert_eq!(p.follow_id, "pid1");
+        assert!(!p.rollup.active);
+        assert!(p.rollup_tries.iter().all(|t| t.tries == 0));
+        // a COMMIT that was already due is never sent inside a run
+        let mut q = st();
+        let mut bot = HubClient::new_detached(21, "bot", 16);
+        bot.typ = ClientType::Bot;
+        bot.authenticated = true;
+        bot.id = "bot-1".into();
+        q.clients.push(bot);
+        attempt(&mut q, false);
+        q.follow_id = "pid2".into();
+        q.opt_flags = OPT_CONFIG_FROZEN.to_string();
+        rollup_commit(&mut q);
+        assert!(!q.rollup.active && !q.rollup.committed);
+        // between the steps of a plan a follower still names the run (follow_id)
+        // but nothing is frozen: the node the plan is on hold for is caught up
+        let mut h = st();
+        let mut held = HubClient::new_detached(22, "bot", 4096);
+        held.typ = ClientType::Bot;
+        held.authenticated = true;
+        held.id = "bot-1".into();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        held.sock = Some(std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap());
+        h.clients.push(held);
+        attempt(&mut h, false);
+        h.follow_id = "pid3".into();
+        rollup_commit(&mut h);
+        assert!(h.rollup.active && h.rollup.committed);
+    }
+
+    #[test]
+    fn abort_cancels_a_start_waiting_for_its_roll_call() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        let ci = console(&mut s, 30);
+        let far = peer(&mut s, 32, "hub-b");
+        s.upg_start_wait = crate::state::UpgStartWait {
+            active: true,
+            rc: "rc1".into(),
+            admin_fd: 30,
+            admin_serial: 30,
+            asked: now(),
+            payload: "2.9.9".into(),
+        };
+        // typed before the start was asked: not that start
+        peer_forget(&mut s, far, &format!("abort-1|{}|A|{}", now(), now() - 50));
+        assert!(s.upg_start_wait.active);
+        // typed after: cancelled, and the console is told
+        peer_forget(&mut s, far, &format!("abort-2|{}|A|{}", now(), now() + 1));
+        assert!(!s.upg_start_wait.active);
+        let text = s.clients[ci].console.as_mut().unwrap().test_reply();
+        assert!(text.contains("upg.start_cancelled"), "{text}");
+        // a local abort
+        let mut l = st();
+        let wc = console(&mut l, 40);
+        l.upg_start_wait = crate::state::UpgStartWait {
+            active: true,
+            admin_fd: 40,
+            admin_serial: 40,
+            asked: now(),
+            ..Default::default()
+        };
+        assert!(start_wait_cancel(&mut l, 0));
+        assert!(!l.upg_start_wait.active);
+        assert!(
+            l.clients[wc]
+                .console
+                .as_mut()
+                .unwrap()
+                .test_reply()
+                .contains("upg.start_cancelled")
+        );
+        assert!(!start_wait_cancel(&mut l, 0));
+    }
+
+    fn plan_of(driver: &str, started: i64, rev: i64, active: bool) -> UpgradePlan {
+        UpgradePlan {
+            active,
+            single: true,
+            driver: driver.into(),
+            started,
+            rev,
+            bot_target: "2.9.9".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_drivers_in_the_same_second() {
+        let _g = crate::config::NoSave::new();
+        let a = plan_of("hub-a", 700, 700, true);
+        let mut b = plan_of("hub-b", 700, 700, true);
+        assert_ne!(plan_beats(&a, &b), plan_beats(&b, &a));
+        assert!(plan_beats(&a, &b));
+        b.rev = 900;
+        assert!(plan_beats(&a, &b) && !plan_beats(&b, &a));
+        b.active = false;
+        assert!(!plan_beats(&b, &a) && plan_beats(&a, &b));
+        // DL-17: the lower driver wins, a running plan has no priority over a stopped one
+        let z = plan_of("hub-z", 700, 700, true);
+        let mut low = plan_of("hub-a", 700, 700, false);
+        assert!(!plan_beats(&z, &low) && plan_beats(&low, &z));
+        low.active = true;
+        assert!(!plan_beats(&z, &low) && plan_beats(&low, &z));
+        let mut a2 = a.clone();
+        a2.active = false;
+        a2.rev += 1;
+        assert!(plan_beats(&a2, &a) && !plan_beats(&a, &a2));
+
+        // this hub (hub-b) drives; hub-a's plan arrives: ours stops
+        let mut s = st();
+        s.hub_uuid = "hub-b".into();
+        let pi = peer(&mut s, 50, "hub-a");
+        s.plan = plan_of("hub-b", 700, 700, true);
+        s.plan.single = false;
+        s.splan = s.plan.clone();
+        let mut inc = plan_of("hub-a", 700, 800, true);
+        inc.bot_target = "2.9.9".into();
+        plan_process(&mut s, pi, &format!("P|{}", plan_format(&inc).unwrap()));
+        assert!(!s.plan.active);
+        assert_eq!(s.splan.driver, "hub-a");
+        assert!(s.splan.active);
+        // the other way: ours has the lower uuid, theirs is refused
+        let mut t = st();
+        let tp = peer(&mut t, 51, "hub-b");
+        t.plan = plan_of("hub-a", 700, 700, true);
+        t.plan.single = false;
+        t.splan = t.plan.clone();
+        let mut inc2 = plan_of("hub-b", 700, 800, true);
+        plan_process(&mut t, tp, &format!("P|{}", plan_format(&inc2).unwrap()));
+        assert!(t.plan.active && t.splan.driver == "hub-a");
+        // a stopped copy of the other plan (same second) does not stop ours (HL5-2)
+        inc2.active = false;
+        plan_process(&mut t, tp, &format!("P|{}", plan_format(&inc2).unwrap()));
+        assert!(t.plan.active && t.splan.active);
+    }
+
+    #[test]
+    fn late_abort_keeps_the_new_runs_stage() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        let pi = peer(&mut s, 60, "hub-b");
+        s.upgrade_installed_id = "installed".into();
+        update::stage_test_set("run-new");
+        peer_abort(&mut s, pi, "run-old||late");
+        assert_eq!(update::stage_test_id(), "run-new");
+        peer_abort(&mut s, pi, "run-new||real");
+        assert_eq!(update::stage_test_id(), "");
+        update::stage_test_set("run-new2");
+        peer_abort(&mut s, pi, "||old hub"); // no id: as before
+        assert_eq!(update::stage_test_id(), "");
+        // following a run: its abort clears its stage, another run's does not
+        s.follow_id = "run-f".into();
+        update::stage_test_set("run-f");
+        peer_abort(&mut s, pi, "run-other||x");
+        assert_eq!(update::stage_test_id(), "run-f");
+        assert_eq!(s.follow_id, "run-f");
+        peer_abort(&mut s, pi, "run-f||x");
+        assert_eq!(update::stage_test_id(), "");
+        assert!(s.follow_id.is_empty());
+    }
+
+    fn mk_plan(s: &mut HubState) {
+        s.plan = UpgradePlan {
+            active: true,
+            started: now() - 100,
+            progressed: now(),
+            driver: s.hub_uuid.clone(),
+            bot_target: "2.5.7".into(),
+            bot_path: vec!["2.5.6".into(), "2.5.7".into()],
+            last_run: "run-1".into(),
+            ..Default::default()
+        };
+    }
+
+    #[test]
+    fn every_blocking_node_is_held_in_turn() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        put_hist(&mut s, "run-1", "partial", "", &["bot-a", "bot-b", "bot-c"]);
+        mk_plan(&mut s);
+        plan_hold(
+            &mut s,
+            "step 1/2 left name-bot-a behind",
+            false,
+            "bot-a",
+            "2.5.6",
+        );
+        plan_continue(&mut s, true);
+        assert!(plan_left_has(&s.plan, "bot-a"));
+        assert_eq!(s.plan.hold_uuid, "bot-b");
+        assert_eq!(s.plan.step, 0);
+        plan_continue(&mut s, true);
+        assert_eq!(s.plan.hold_uuid, "bot-c");
+        plan_continue(&mut s, true);
+        assert!(s.plan.hold.is_empty());
+        assert_eq!(s.plan.step, 1);
+        for u in ["bot-a", "bot-b", "bot-c"] {
+            assert!(plan_left_has(&s.plan, u));
+        }
+        // a node that reached the step meanwhile is no blocker
+        let mut t = st();
+        put_hist(&mut t, "run-1", "partial", "", &["bot-a", "bot-b"]);
+        mk_plan(&mut t);
+        t.roster.push(crate::state::BotRoster {
+            bot_uuid: "bot-b".into(),
+            version: "2.5.6".into(),
+            reported_at: now(),
+            ..Default::default()
+        });
+        plan_hold(
+            &mut t,
+            "step 1/2 left name-bot-a behind",
+            false,
+            "bot-a",
+            "2.5.6",
+        );
+        plan_continue(&mut t, true);
+        assert!(t.plan.hold.is_empty());
+        assert_eq!(t.plan.step, 1);
+        // a rerun hold is untouched
+        let mut r = st();
+        put_hist(&mut r, "run-1", "partial", "", &["bot-a"]);
+        mk_plan(&mut r);
+        plan_hold(&mut r, "step failed", true, "", "");
+        plan_continue(&mut r, true);
+        assert!(r.plan.hold.is_empty());
+        assert_eq!(r.plan.step, 0);
+        assert!(r.plan.next_at > 0);
+    }
+
+    #[test]
+    fn a_hub_two_links_away_is_read_from_the_mesh_map() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        assert!(plan_node_version(&s, "hub-c").is_empty());
+        s.mesh_hubs.push(MeshHub {
+            uuid: "hub-c".into(),
+            version: "2.5.6".into(),
+            reported_at: now(),
+            ..Default::default()
+        });
+        assert_eq!(plan_node_version(&s, "hub-c"), "2.5.6");
+        s.mesh_hubs[0].reported_at = now() - BOT_ROSTER_TTL - 30;
+        assert!(plan_node_version(&s, "hub-c").is_empty());
+        s.mesh_hubs[0].reported_at = now();
+        s.peers.push(Default::default());
+        s.peers[0].uuid = "hub-c".into();
+        assert_eq!(plan_node_version(&s, "hub-c"), "2.5.6");
+        s.peers[0].remote_version = "2.5.7".into();
+        assert_eq!(plan_node_version(&s, "hub-c"), "2.5.7");
+        s.peers.clear();
+        mk_plan(&mut s);
+        s.plan.last_run.clear();
+        s.mesh_hubs[0].version.clear();
+        plan_hold(
+            &mut s,
+            "step 1/2 left hub-c behind",
+            false,
+            "hub-c",
+            "2.5.6",
+        );
+        plan_tick(&mut s, now());
+        assert!(!s.plan.hold.is_empty() && s.plan.step == 0);
+        s.mesh_hubs[0].version = "2.5.6".into();
+        plan_tick(&mut s, now());
+        assert!(s.plan.hold.is_empty() && s.plan.step == 1);
+    }
+
+    fn nodes(u: &mut crate::state::PendingUpgrade, n: usize) {
+        *u = Default::default();
+        u.active = true;
+        u.id = "r1".into();
+        u.target_ver = "2.5.7".into();
+        for i in 0..n {
+            u.nodes.push(UpgradeNode {
+                uuid: format!("bot-{i}"),
+                kind: UpgradeNodeKind::Bot,
+                arch: "x86_64".into(),
+                libc: "musl".into(),
+                variant: "c".into(),
+                state: UpgradeNodeState::Done,
+                ..Default::default()
+            });
+        }
+    }
+
+    #[test]
+    fn builds_are_grouped_by_destination() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        nodes(&mut s.upgrade, 10);
+        s.upgrade.variant = "rs".into();
+        for n in s.upgrade.nodes.iter_mut().take(10).skip(1) {
+            n.variant = "rs".into();
+        }
+        s.upgrade.nodes[0].state = UpgradeNodeState::Failed;
+        s.upgrade.nodes[1].state = UpgradeNodeState::Failed;
+        assert!(!weigh_failures(&mut s));
+        assert!(s.upgrade.build_stopped);
+        assert!(s.upgrade.nodes[2].reason.contains("rs x86_64/musl build"));
+        // an explicit "=c" puts one node on another build than the run's rs
+        let mut t = st();
+        nodes(&mut t.upgrade, 10);
+        t.upgrade.variant = "rs".into();
+        t.upgrade.nodes[1].want_variant = "c".into();
+        t.upgrade.nodes[0].state = UpgradeNodeState::Failed;
+        t.upgrade.nodes[1].state = UpgradeNodeState::Failed;
+        assert!(!weigh_failures(&mut t));
+        assert!(!t.upgrade.build_stopped);
+        // the first node of a destination build goes alone
+        let mut b = st();
+        nodes(&mut b.upgrade, 3);
+        b.upgrade.variant = "rs".into();
+        b.upgrade.nodes[0].variant = "rs".into();
+        b.upgrade.nodes[1].state = UpgradeNodeState::Ready;
+        b.upgrade.nodes[1].variant = "c".into();
+        assert!(!build_unproven(&b.upgrade, 1));
+    }
+
+    #[test]
+    fn put_back_nodes_are_not_failures() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        nodes(&mut s.upgrade, 10);
+        for n in s.upgrade.nodes.iter_mut().take(10).skip(3) {
+            n.variant = "rs".into();
+        }
+        s.upgrade.nodes[0].state = UpgradeNodeState::Failed;
+        s.upgrade.nodes[1].state = UpgradeNodeState::Failed;
+        assert!(!weigh_failures(&mut s));
+        assert!(s.upgrade.build_stopped);
+        assert_eq!(s.upgrade.nodes[2].state, UpgradeNodeState::Failed);
+        assert!(s.upgrade.nodes[2].reason.contains("rollback"));
+        assert!(!weigh_failures(&mut s));
+        assert!(s.upgrade.active);
+        // nothing waiting to move shrinks the base either
+        let mut t = st();
+        nodes(&mut t.upgrade, 8);
+        for n in t.upgrade.nodes.iter_mut().take(8).skip(4) {
+            n.variant = "rs".into();
+        }
+        t.upgrade.nodes[0].state = UpgradeNodeState::Failed;
+        t.upgrade.nodes[1].state = UpgradeNodeState::Failed;
+        t.upgrade.nodes[2].state = UpgradeNodeState::Ready;
+        t.upgrade.nodes[3].state = UpgradeNodeState::Ready;
+        assert!(!weigh_failures(&mut t));
+        assert!(t.upgrade.build_stopped);
+        assert_eq!(t.upgrade.nodes[2].state, UpgradeNodeState::Unable);
+        assert!(!weigh_failures(&mut t));
+        assert!(t.upgrade.active);
+        // a real second failure of another build still counts
+        for n in t.upgrade.nodes.iter_mut().take(7).skip(4) {
+            n.state = UpgradeNodeState::Failed;
+        }
+        assert!(weigh_failures(&mut t));
+    }
+}
+
+/// Fix pass 2026-12-23: the upgrade fixes ported from the C hub (probe
+/// `tn/tools/unit/fix1223_upg_hub_probe.c`; case letters as in the probe).
+/// Case A (stage) and H (leftover .live) are in update.rs.
+#[cfg(test)]
+mod fix1223_upg_tests {
+    use super::*;
+    use crate::state::{HubClient, PeerConfig};
+
+    fn st() -> HubState {
+        let mut s = HubState::new();
+        s.hub_uuid = "hub-a".into();
+        s
+    }
+
+    fn mk_peer(s: &mut HubState, fd: i32, uuid: &str) -> usize {
+        let mut c = HubClient::new_detached(fd, "peer", 16);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        c.id = uuid.into();
+        s.clients.push(c);
+        s.peers.push(PeerConfig {
+            uuid: uuid.into(),
+            connected: true,
+            fd,
+            ..Default::default()
+        });
+        s.clients.len() - 1
+    }
+
+    /// B2 of the C probe: a node that has to stage again after its COMMIT gets a
+    /// stage's time; a silent one keeps the swap's limit.
+    #[test]
+    fn restage_after_commit() {
+        let _g = crate::config::NoSave::new();
+        assert!(UPGRADE_STAGE_KEEP >= UPGRADE_PREPARE_MAX as u64);
+        let t = now();
+        for (beat, want) in [
+            (true, UpgradeNodeState::Committed),
+            (false, UpgradeNodeState::Failed),
+        ] {
+            let mut s = st();
+            mk_peer(&mut s, 34, "hub-b");
+            s.upgrade.active = true;
+            s.upgrade.phase = UpgradePhase::Rolling;
+            s.upgrade.id = "run-r".into();
+            s.upgrade.started = t - 400;
+            s.upgrade.nodes.push(UpgradeNode {
+                uuid: "hub-b".into(),
+                via: "hub-b".into(),
+                kind: UpgradeNodeKind::PeerHub,
+                state: UpgradeNodeState::Committed,
+                staged: true,
+                can_stage: true,
+                committed_at: t - 200,
+                ..UpgradeNode::default()
+            });
+            if beat {
+                note_progress(&mut s, "run-r|hub-b|building|src|40% 2 of 5 files");
+            }
+            tick(&mut s, t);
+            assert_eq!(s.upgrade.nodes[0].state, want, "beat {beat}");
+        }
+    }
+
+    /// A local bot on a loopback socket pair: the hub side is the client, the
+    /// far side counts the frames that reached it (`bot_frames`).
+    struct FarBot {
+        far: std::net::TcpStream,
+        buf: Vec<u8>,
+        frames: usize,
+    }
+
+    fn mk_bot(s: &mut HubState, uuid: &str) -> (usize, FarBot) {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (far, _) = l.accept().unwrap();
+        a.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let fd = a.as_raw_fd();
+        let mut c = HubClient::new(a, fd, "bot", MAX_BUFFER);
+        c.typ = ClientType::Bot;
+        c.authenticated = true;
+        c.id = uuid.into();
+        s.clients.push(c);
+        (
+            s.clients.len() - 1,
+            FarBot {
+                far,
+                buf: Vec::new(),
+                frames: 0,
+            },
+        )
+    }
+
+    /// Frames received so far (length-prefixed, 4 bytes big endian).
+    fn bot_frames(b: &mut FarBot) -> usize {
+        use std::io::Read;
+        let mut tmp = [0u8; 8192];
+        while let Ok(n) = b.far.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            b.buf.extend_from_slice(&tmp[..n]);
+        }
+        while b.buf.len() >= 4 {
+            let len = u32::from_be_bytes([b.buf[0], b.buf[1], b.buf[2], b.buf[3]]) as usize;
+            if b.buf.len() < 4 + len {
+                break;
+            }
+            b.buf.drain(..4 + len);
+            b.frames += 1;
+        }
+        b.frames
+    }
+
+    fn count_cmd(c: &HubClient, cmd: u8) -> usize {
+        c.out_lanes
+            .iter()
+            .map(|l| l.msgs.iter().filter(|m| m.cmd == cmd).count())
+            .sum()
+    }
+
+    /// The payload of the n-th urgent frame of `cmd`.
+    fn nth_cmd(c: &HubClient, cmd: u8, n: usize) -> String {
+        c.out_lanes[crate::state::Lane::Urgent.index()]
+            .msgs
+            .iter()
+            .filter(|m| m.cmd == cmd)
+            .nth(n)
+            .map(|m| String::from_utf8_lossy(&m.payload).to_string())
+            .unwrap_or_default()
+    }
+
+    fn run_of(s: &mut HubState, id: &str) {
+        s.upgrade = Default::default();
+        let u = &mut s.upgrade;
+        u.active = true;
+        u.phase = UpgradePhase::Rolling;
+        u.id = id.into();
+        u.target_ver = "2.9.9".into();
+        u.hub_ver = "2.9.9".into();
+        u.started = now();
+    }
+
+    fn node(
+        s: &mut HubState,
+        uuid: &str,
+        kind: UpgradeNodeKind,
+        via: &str,
+        st: UpgradeNodeState,
+        seq: usize,
+    ) -> usize {
+        s.upgrade.nodes.push(UpgradeNode {
+            uuid: uuid.into(),
+            kind,
+            via: via.into(),
+            state: st,
+            ready_seq: seq,
+            cur_version: "2.9.8".into(),
+            ..Default::default()
+        });
+        s.upgrade.nodes.len() - 1
+    }
+
+    fn follower(prepared: i64, beat: i64, run: Option<&str>, driver: &str) -> HubState {
+        let mut s = st();
+        s.follow_id = "run-b".into();
+        s.follow_origin = "hub-d".into();
+        s.follow_target = "2.9.9".into();
+        s.follow_hub_target = "2.9.9".into();
+        s.follow_prepared = prepared;
+        if let Some(r) = run {
+            s.splan.active = true;
+            s.splan.run_id = r.into();
+            s.splan.driver = driver.into();
+        }
+        s.splan_seen = beat;
+        s
+    }
+
+    /// B: the PREPARE age limit.
+    #[test]
+    fn prepare_age_rule() {
+        let _g = crate::config::NoSave::new();
+        let t = now();
+        let fresh =
+            |p: i64, b: i64, r: Option<&str>, d: &str| follow_fresh(&follower(p, b, r, d), t);
+        // the run is old (2000 s), its director beat a moment ago: fresh
+        assert!(fresh(t - 2000, t - 5, Some("run-b"), "hub-d"));
+        // the same run, director silent for 1000 s: stale
+        assert!(!fresh(t - 2000, t - 1000, Some("run-b"), "hub-d"));
+        // young PREPARE, no plan at all: the old 900 s rule
+        assert!(fresh(t - 100, 0, None, ""));
+        assert!(!fresh(t - 1000, 0, None, ""));
+        // a beat of another run, or of a stopped plan: no help
+        assert!(!fresh(t - 2000, t - 5, Some("run-other"), "hub-d"));
+        // two links from the director: the PREPARE came from a neighbour
+        // (follow_origin), the beats are the director's
+        assert!(fresh(t - 2000, t - 5, Some("run-b"), "hub-x"));
+        let mut s = follower(t - 2000, t - 5, Some("run-b"), "hub-d");
+        s.splan.active = false;
+        assert!(!follow_fresh(&s, t));
+        // the absolute bound, whatever the beat
+        assert!(!fresh(
+            t - UPGRADE_PREPARE_MAX - 5,
+            t - 1,
+            Some("run-b"),
+            "hub-d"
+        ));
+        assert!(fresh(
+            t - UPGRADE_PREPARE_MAX + 60,
+            t - 1,
+            Some("run-b"),
+            "hub-d"
+        ));
+        // no run followed
+        let mut s = follower(t, t, Some("run-b"), "hub-d");
+        s.follow_id.clear();
+        assert!(!follow_fresh(&s, t));
+
+        // through the real COMMIT handler: a COMMIT for a local bot 2000 s after PREPARE
+        let mut s = follower(t - 2000, t - 5, Some("run-b"), "hub-d");
+        let pi = mk_peer(&mut s, 20, "hub-d");
+        let (_bi, mut bot) = mk_bot(&mut s, "bot-1");
+        peer_commit(&mut s, pi, "run-b|2.9.9||bot-1");
+        assert_eq!(bot_frames(&mut bot), 1); // unfixed: "prepare expired"
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 0);
+        assert_eq!(s.follow_id, "run-b");
+        // a duplicate COMMIT is relayed again
+        peer_commit(&mut s, pi, "run-b|2.9.9||bot-1");
+        assert_eq!(bot_frames(&mut bot), 2);
+        // a replay once the director has gone quiet: refused, and the run is dropped
+        s.splan_seen = t - 1000;
+        peer_commit(&mut s, pi, "run-b|2.9.9||bot-1");
+        assert_eq!(bot_frames(&mut bot), 2);
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 1);
+        assert!(s.follow_id.is_empty());
+        // and a late COMMIT after that: "no such run"
+        peer_commit(&mut s, pi, "run-b|2.9.9||bot-1");
+        assert_eq!(bot_frames(&mut bot), 2);
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 2);
+    }
+
+    /// C: plan_tick leaves the plan alone while this hub's own commit waits.
+    #[test]
+    fn plan_waits_for_own_commit() {
+        let _g = crate::config::NoSave::new();
+        let t = now();
+        let mk = || {
+            let mut s = st();
+            s.plan = UpgradePlan {
+                active: true,
+                driver: "hub-a".into(),
+                bot_target: "2.9.9".into(),
+                hub_target: "2.9.9".into(),
+                self_target: "2.9.9".into(),
+                progressed: t,
+                started: t,
+                rev: t,
+                ..Default::default()
+            };
+            s
+        };
+        let mut s = mk();
+        s.commit_wait_id = "run-c".into(); // its own: no peer
+        plan_tick(&mut s, t);
+        assert_eq!(s.plan.self_target, "2.9.9"); // unfixed: cleared, "back on the old build"
+        assert!(s.plan.hold.is_empty());
+        // a COMMIT of a followed run (a peer asked) is not this hub's own: no change
+        s.commit_wait_peer = "hub-d".into();
+        plan_tick(&mut s, t);
+        assert!(s.plan.self_target.is_empty() && !s.plan.hold.is_empty());
+        // the wait over (the stage failed): the old judgment applies
+        let mut s = mk();
+        plan_tick(&mut s, t);
+        assert!(s.plan.self_target.is_empty() && !s.plan.hold.is_empty());
+    }
+
+    /// D: the order of the ABORTs.
+    #[test]
+    fn abort_order_bots_first_hubs_deepest_first() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        let hb = mk_peer(&mut s, 30, "hub-b");
+        run_of(&mut s, "run-d");
+        use UpgradeNodeKind::*;
+        use UpgradeNodeState::*;
+        node(&mut s, "hub-b", PeerHub, "hub-b", Done, 1);
+        node(&mut s, "hub-c", PeerHub, "hub-b", Done, 2); // two links away
+        node(&mut s, "bot-1", Bot, "hub-b", Done, 3); // behind hub-b
+        node(&mut s, "bot-2", Bot, "hub-z", Done, 4); // behind a hub with no link: not sent
+        let (_lb, mut lbot) = mk_bot(&mut s, "bot-3");
+        node(&mut s, "bot-3", Bot, "", Committed, 5); // local
+        let moved = abort(&mut s, "stop");
+        assert_eq!(moved, 4); // bot-2 got nothing: not counted
+        let h = &s.clients[hb];
+        assert_eq!(count_cmd(h, CMD_UPGRADE_ABORT), 3);
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 0).starts_with("run-d|bot-1|")); // unfixed: hub-b first
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 1).starts_with("run-d|hub-c|")); // deepest hub next
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 2).starts_with("run-d||")); // the direct hub last
+        assert_eq!(bot_frames(&mut lbot), 1);
+        assert_eq!(s.upgrade.phase, UpgradePhase::Aborted);
+
+        // ring: ready_seq decides among hubs, whatever the table order
+        let mut r = st();
+        let rb = mk_peer(&mut r, 32, "hub-b");
+        run_of(&mut r, "run-d2");
+        node(&mut r, "hub-c", PeerHub, "hub-b", Committed, 5);
+        node(&mut r, "hub-e", PeerHub, "hub-b", Ready, 9);
+        node(&mut r, "hub-b", PeerHub, "hub-b", Done, 1);
+        assert_eq!(abort(&mut r, "stop"), 2); // hub-e is told too, but it never moved
+        let h = &r.clients[rb];
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 0).contains("hub-e"));
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 1).contains("hub-c"));
+        assert!(nth_cmd(h, CMD_UPGRADE_ABORT, 2).starts_with("run-d2||"));
+    }
+
+    /// D2: before this hub's own rollback the queued ABORTs leave, for its bots
+    /// and for the hubs behind it; a hub that reads nothing holds it up 1.5 s at most.
+    #[test]
+    fn abort_flush_sends_urgent_and_is_bounded() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+        let pair = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (b, _) = l.accept().unwrap();
+            a.set_nonblocking(true).unwrap();
+            (a, b)
+        };
+        let mut s = st();
+        let (ha, mut hb_far) = pair();
+        let (fa, fb_far) = pair();
+        for (sock, uuid) in [(ha, "hub-b"), (fa, "hub-f")] {
+            let fd = sock.as_raw_fd();
+            let mut c = HubClient::new(sock, fd, "peer", MAX_BUFFER);
+            c.typ = ClientType::Hub;
+            c.authenticated = true;
+            c.id = uuid.into();
+            s.clients.push(c);
+        }
+        assert!(queue::send_urgent(
+            &mut s.clients[0],
+            CMD_UPGRADE_ABORT,
+            "run-f|bot-9|stop"
+        ));
+        // only queued: an exec now would lose it
+        assert_eq!(
+            s.clients[0].out_lanes[crate::state::Lane::Urgent.index()]
+                .msgs
+                .len(),
+            1
+        );
+        flush_aborts(&mut s);
+        assert!(
+            s.clients[0].out_lanes[crate::state::Lane::Urgent.index()]
+                .msgs
+                .is_empty()
+        );
+        hb_far.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 512];
+        assert!(hb_far.read(&mut buf).unwrap_or(0) > 0);
+        // a hub that reads nothing: fill its socket, then queue one more
+        let junk = [0u8; 4096];
+        {
+            use std::io::Write;
+            let mut w = s.clients[1].sock.as_ref().unwrap();
+            // until nothing more goes in for a while (the buffers autotune)
+            let mut idle = 0;
+            while idle < 5 {
+                if w.write(&junk).is_ok() {
+                    idle = 0;
+                } else {
+                    idle += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+        }
+        assert!(queue::send_urgent(
+            &mut s.clients[1],
+            CMD_UPGRADE_ABORT,
+            "run-f|bot-8|stop"
+        ));
+        let t0 = std::time::Instant::now();
+        flush_aborts(&mut s);
+        let ms = t0.elapsed().as_millis();
+        assert!((1000..3000).contains(&ms), "bounded wait, took {ms} ms");
+        drop(fb_far);
+    }
+
+    /// E: an abort ends this hub's own waiting commit (the run stays "aborted").
+    #[test]
+    fn abort_ends_own_waiting_commit() {
+        let _g = crate::config::NoSave::new();
+        use UpgradeNodeKind::*;
+        use UpgradeNodeState::*;
+        let mut s = st();
+        run_of(&mut s, "run-e");
+        node(&mut s, "hub-a", SelfHub, "", Committed, 0);
+        s.commit_wait_id = "run-e".into();
+        abort(&mut s, "aborted by admin");
+        assert!(s.commit_wait_id.is_empty()); // unfixed: still waiting
+        commit_wait_tick(&mut s);
+        assert_eq!(s.upgrade.phase, UpgradePhase::Aborted); // unfixed: FAILED, "could not take it"
+        // a follower's wait (a peer asked for the commit) is not touched by this hub's own abort
+        let mut t = st();
+        run_of(&mut t, "run-e2");
+        node(&mut t, "hub-a", SelfHub, "", Committed, 0);
+        t.commit_wait_id = "run-e2".into();
+        t.commit_wait_peer = "hub-d".into();
+        abort(&mut t, "x");
+        assert!(!t.commit_wait_id.is_empty());
+        // the wait of another run is not touched either
+        let mut x = st();
+        run_of(&mut x, "run-e3");
+        x.commit_wait_id = "run-other".into();
+        abort(&mut x, "x");
+        assert_eq!(x.commit_wait_id, "run-other");
+
+        // the run is already "done" (this hub commits last): `upgrade abort` typed on another hub
+        let t_now = now();
+        let mut f = st();
+        let far = mk_peer(&mut f, 70, "hub-d");
+        run_of(&mut f, "run-e4");
+        f.upgrade.active = false;
+        f.upgrade.phase = UpgradePhase::Done;
+        f.upgrade.started = t_now - 100;
+        let self_ni = node(&mut f, "hub-a", SelfHub, "", Committed, 0);
+        f.commit_wait_id = "run-e4".into();
+        // an abort typed before the run began does not stop it
+        let fwd = format!("abort-e1|{t_now}|A|{}", t_now - 500);
+        peer_forget(&mut f, far, &fwd);
+        assert_eq!(f.commit_wait_id, "run-e4");
+        assert_eq!(f.upgrade.nodes[self_ni].state, Committed);
+        let fwd = format!("abort-e2|{t_now}|A|{t_now}");
+        peer_forget(&mut f, far, &fwd);
+        assert!(f.commit_wait_id.is_empty()); // unfixed: it would exec the stopped build
+        assert_eq!(f.upgrade.nodes[self_ni].state, Failed);
+        assert_eq!(f.upgrade.phase, UpgradePhase::Aborted);
+        // the same abort again: nothing more
+        peer_forget(&mut f, far, &fwd);
+        assert!(f.commit_wait_id.is_empty() && f.upgrade.phase == UpgradePhase::Aborted);
+        commit_wait_tick(&mut f); // a tick after: nothing to do
+        assert_eq!(f.upgrade.phase, UpgradePhase::Aborted);
+        // the same through the console's abort
+        let mut l = st();
+        run_of(&mut l, "run-e5");
+        l.upgrade.active = false;
+        l.upgrade.phase = UpgradePhase::Done;
+        l.upgrade.started = t_now - 100;
+        node(&mut l, "hub-a", SelfHub, "", Committed, 0);
+        l.commit_wait_id = "run-e5".into();
+        assert!(cancel_own_wait(&mut l, t_now, "aborted by admin") && l.commit_wait_id.is_empty());
+        assert!(!cancel_own_wait(&mut l, t_now, "again")); // nothing waits any more
+    }
+
+    /// F: an ABORT for a node no route is known for is answered, not dropped.
+    #[test]
+    fn abort_without_route_is_answered() {
+        let _g = crate::config::NoSave::new();
+        let mut s = st();
+        let pi = mk_peer(&mut s, 40, "hub-d");
+        s.follow_id = "run-f".into();
+        peer_abort(&mut s, pi, "run-f|far-bot|stop");
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 1); // unfixed: dropped silently
+        assert!(nth_cmd(&s.clients[pi], CMD_UPGRADE_RESULT, 0).contains("far-bot|skip"));
+        assert_eq!(s.follow_id, "run-f"); // this hub's own run state is left alone
+        // a local bot still gets its plain frame, no answer
+        let (_bi, mut bot) = mk_bot(&mut s, "bot-9");
+        peer_abort(&mut s, pi, "run-f|bot-9|stop");
+        assert_eq!(bot_frames(&mut bot), 1);
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 1);
+        // a known route is used
+        s.follow_routes.clear();
+        route_note(&mut s, "far-2", "hub-d");
+        let ei = mk_peer(&mut s, 42, "hub-e");
+        peer_abort(&mut s, ei, "run-f|far-2|stop");
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_ABORT), 1);
+        assert_eq!(count_cmd(&s.clients[pi], CMD_UPGRADE_RESULT), 1);
+    }
+
+    /// G: a bot behind a peer hub recovers from a commit timeout on "back" / "ok".
+    #[test]
+    fn relayed_bot_recovers_from_a_commit_timeout() {
+        let _g = crate::config::NoSave::new();
+        use UpgradeNodeState::*;
+        let result = |s: &mut HubState, status: &str, ver: &str| {
+            note_result(s, &format!("run-g|bot-g|{status}|{ver}|"));
+        };
+        let mk = || {
+            let mut s = st();
+            run_of(&mut s, "run-g");
+            let ni = node(&mut s, "bot-g", UpgradeNodeKind::Bot, "hub-b", Failed, 2);
+            let n = &mut s.upgrade.nodes[ni];
+            n.commit_timed_out = true;
+            n.counted = true;
+            n.reason = "did not return on 2.9.9 in time".into();
+            (s, ni)
+        };
+        // back, then ok
+        let (mut s, ni) = mk();
+        result(&mut s, "back", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Committed); // unfixed: FAILED
+        assert!(s.upgrade.nodes[ni].back_at != 0);
+        let n = &s.upgrade.nodes[ni];
+        assert!(!n.commit_timed_out && !n.counted && n.reason.is_empty());
+        result(&mut s, "ok", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Done);
+        result(&mut s, "ok", "2.9.9"); // a duplicate
+        assert_eq!(s.upgrade.nodes[ni].state, Done);
+        result(&mut s, "back", "2.9.9"); // a late "back" after done
+        assert_eq!(s.upgrade.nodes[ni].state, Done);
+        // ok first (the back was lost)
+        let (mut s, ni) = mk();
+        result(&mut s, "ok", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Done);
+        // the wrong version: no recovery
+        let (mut s, ni) = mk();
+        result(&mut s, "back", "2.9.8");
+        result(&mut s, "ok", "2.9.8");
+        assert!(s.upgrade.nodes[ni].state == Failed && s.upgrade.nodes[ni].commit_timed_out);
+        // not timed out, or put back, or the run is over: left alone
+        let (mut s, ni) = mk();
+        s.upgrade.nodes[ni].commit_timed_out = false;
+        result(&mut s, "ok", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Failed);
+        s.upgrade.nodes[ni].commit_timed_out = true;
+        s.upgrade.nodes[ni].put_back = true;
+        result(&mut s, "ok", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Failed);
+        s.upgrade.nodes[ni].put_back = false;
+        s.upgrade.active = false;
+        result(&mut s, "ok", "2.9.9");
+        assert_eq!(s.upgrade.nodes[ni].state, Failed);
+        // "skip" after the timeout still counts as before
+        let (mut s, ni) = mk();
+        result(&mut s, "skip", "2.9.8");
+        assert_eq!(s.upgrade.nodes[ni].state, Unable);
     }
 }

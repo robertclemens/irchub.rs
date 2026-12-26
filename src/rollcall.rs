@@ -203,6 +203,9 @@ pub fn peer_rollcall_ack(state: &mut HubState, ci: usize, payload: &str) {
         }
         return;
     }
+    if now() - state.rollcalls[i].started > ROLLCALL_WAIT {
+        return; // too late: the tick ends the round with this hub missing
+    }
     let rc = &mut state.rollcalls[i];
     for w in rc.want.iter_mut().filter(|w| w.0 == f[1]) {
         w.2 = true;
@@ -279,4 +282,47 @@ pub fn plan_hubs_answered(state: &mut HubState) -> Option<Vec<String>> {
         return None;
     }
     Some(crate::upgrade::hubs_missing(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_ack_does_not_complete_the_round() {
+        let mut state = HubState::new();
+        let hub = "11111111-1111-4111-8111-111111111111".to_string();
+        let mut c = crate::state::HubClient::new_detached(5, "127.0.0.1", 16);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        state.clients.push(c);
+        let i = rc_alloc(&mut state, now() - ROLLCALL_WAIT - 1).unwrap();
+        let rc = &mut state.rollcalls[i];
+        rc.active = true;
+        rc.origin = true;
+        rc.id = "abcdef0123456789".into();
+        rc.want = vec![(hub.clone(), "h".into(), false)];
+        peer_rollcall_ack(&mut state, 0, &format!("abcdef0123456789|{hub}"));
+        // still pending: the tick ends it with the hub missing
+        assert!(state.rollcalls[i].active);
+        assert!(!state.rollcalls[i].want[0].2);
+    }
+
+    #[test]
+    fn timely_ack_completes_the_round() {
+        let mut state = HubState::new();
+        let hub = "11111111-1111-4111-8111-111111111111".to_string();
+        let mut c = crate::state::HubClient::new_detached(5, "127.0.0.1", 16);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        state.clients.push(c);
+        let i = rc_alloc(&mut state, now()).unwrap();
+        let rc = &mut state.rollcalls[i];
+        rc.active = true;
+        rc.origin = true;
+        rc.id = "abcdef0123456789".into();
+        rc.want = vec![(hub.clone(), "h".into(), false)];
+        peer_rollcall_ack(&mut state, 0, &format!("abcdef0123456789|{hub}"));
+        assert!(!state.rollcalls[i].active);
+    }
 }

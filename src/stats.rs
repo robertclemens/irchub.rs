@@ -1,6 +1,6 @@
 //! Traffic counters since start (hub.h `hub_stats_t` / `g_hub_stats`),
-//! answered by CMD_ADMIN_STATS.  Monotonic: whoever reads them diffs two
-//! snapshots.  One set per process; atomics only so the queue code, which
+//! answered by CMD_ADMIN_STATS.  Readers diff two snapshots. elect.started counts committed
+//! starts; provisional increments can be undone within request handling.  One set per process; atomics only so the queue code, which
 //! sees a client and not the hub state, can count without `unsafe`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

@@ -43,16 +43,112 @@ pub mod testclock {
     }
 }
 
+#[cfg(any(feature = "test-hooks", test))]
+fn testclock_seconds(ms: i64) -> i64 {
+    ms / 1000
+}
+
+/// The test hook of the clock check (feature `test-hooks` only, as C's
+/// `IRC_TEST_HOOKS`): the integer in `.irchub.test_clock` is the number of
+/// seconds this hub's wall clock is stepped by (negative = back), looked at
+/// once a second.  Every wall-clock read of the hub goes through [`now`] or
+/// [`wall_ms`] and sees it, as every `time()` of the C hub does.
+#[cfg(feature = "test-hooks")]
+pub mod clockstep {
+    use std::sync::Mutex;
+
+    /// The file the testnet writes, in the hub's directory.
+    pub const FILE: &str = ".irchub.test_clock";
+
+    /// One reader of a step file: the value is cached for the real second it
+    /// was read in.
+    pub struct Hook {
+        path: String,
+        checked: i64,
+        step: i64,
+    }
+
+    impl Hook {
+        pub const fn new(path: String) -> Self {
+            Hook {
+                path,
+                checked: 0,
+                step: 0,
+            }
+        }
+
+        /// The step in seconds at real second `real`: the file is read again
+        /// when the second changed; absent or not a number = 0 (`fscanf` of
+        /// a leading integer, as C).
+        pub fn step_at(&mut self, real: i64) -> i64 {
+            if real != self.checked {
+                self.checked = real;
+                self.step = match std::fs::read(&self.path) {
+                    Ok(b) => {
+                        let b = &b[..b.len().min(64)];
+                        let (v, used) = super::strtoll_bytes(b);
+                        if used > 0 { v } else { 0 }
+                    }
+                    Err(_) => 0,
+                };
+            }
+            self.step
+        }
+    }
+
+    static HOOK: Mutex<Hook> = Mutex::new(Hook::new(String::new()));
+
+    /// The step of this hub's clock in seconds.
+    pub fn step(real: i64) -> i64 {
+        let mut h = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        if h.path.is_empty() {
+            h.path = FILE.to_string();
+        }
+        h.step_at(real)
+    }
+}
+
+fn real_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// time(NULL).
 pub fn now() -> i64 {
     #[cfg(feature = "test-hooks")]
     if let Some(ms) = testclock::ms() {
-        return ms.div_euclid(1000);
+        return testclock_seconds(ms);
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+    let real = real_wall_ms() / 1000;
+    #[cfg(feature = "test-hooks")]
+    let real = real.saturating_add(clockstep::step(real));
+    real
+}
+
+/// The wall clock in milliseconds (C `hub_wall_ms`; the test hook's step is in).
+pub fn wall_ms() -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = testclock::ms() {
+        return ms;
+    }
+    let real = real_wall_ms();
+    #[cfg(feature = "test-hooks")]
+    let real = real.saturating_add(clockstep::step(real / 1000).saturating_mul(1000));
+    real
+}
+
+/// The monotonic clock in milliseconds (C `hub_mono_ms`, CLOCK_MONOTONIC):
+/// never stepped, never pinned, never 0.
+pub fn mono_ms() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ms = START.get_or_init(Instant::now).elapsed().as_millis();
+    i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(1_000_000)
 }
 
 /// strcasecmp(a, b) == 0 (ASCII case folding, as in the "C" locale).
@@ -110,7 +206,21 @@ fn is_c_space(b: u8) -> bool {
 /// Returns the value and the number of bytes consumed (0 when no digits were
 /// found, like end == s).  Out-of-range values saturate, as glibc does.
 pub fn strtoll(s: &str) -> (i64, usize) {
-    let b = s.as_bytes();
+    let (v, used, _) = strtoll_range(s.as_bytes());
+    (v, used)
+}
+
+/// strtoll with errno == ERANGE as the third result.
+pub fn strtoll_erange(s: &str) -> (i64, usize, bool) {
+    strtoll_range(s.as_bytes())
+}
+
+fn strtoll_bytes(b: &[u8]) -> (i64, usize) {
+    let (v, used, _) = strtoll_range(b);
+    (v, used)
+}
+
+fn strtoll_range(b: &[u8]) -> (i64, usize, bool) {
     let mut i = 0;
     while i < b.len() && is_c_space(b[i]) {
         i += 1;
@@ -140,12 +250,12 @@ pub fn strtoll(s: &str) -> (i64, usize) {
         i += 1;
     }
     if i == start {
-        return (0, 0);
+        return (0, 0, false);
     }
     if overflow {
         v = if neg { i64::MIN } else { i64::MAX };
     }
-    (v, i)
+    (v, i, overflow)
 }
 
 /// atoll(s).
@@ -167,7 +277,7 @@ pub struct Tok<'a> {
 
 impl<'a> Tok<'a> {
     pub fn new(s: &'a str) -> Self {
-        Tok { rest: s }
+        Tok { rest: until_nul(s) }
     }
 
     pub fn next(&mut self, delims: &str) -> Option<&'a str> {
@@ -203,42 +313,59 @@ impl<'a> Tok<'a> {
 
 /// A cursor implementing the sscanf directives the protocol code uses.
 /// Each method is one directive; it returns None (and the caller stops
-/// counting) where sscanf would stop with a matching failure.
+/// counting) where sscanf would stop with a matching failure.  The cursor
+/// counts bytes, as C does: a width may stop inside a multibyte character.
+/// The returned string is then cut back to a character boundary (what the
+/// usscanf wrapper trims) but the cursor stays after every byte consumed.
 pub struct Scan<'a> {
     s: &'a str,
     pos: usize,
 }
 
 impl<'a> Scan<'a> {
+    /// Input is a C string: it ends at the first NUL.
     pub fn new(s: &'a str) -> Self {
-        Scan { s, pos: 0 }
+        Scan {
+            s: until_nul(s),
+            pos: 0,
+        }
     }
 
-    fn rest(&self) -> &'a str {
-        &self.s[self.pos..]
+    fn rest(&self) -> &'a [u8] {
+        &self.s.as_bytes()[self.pos..]
+    }
+
+    /// The `n` bytes at the cursor as an assigned string (cut back to a
+    /// character boundary), and the cursor moved past all `n`.
+    fn take(&mut self, n: usize) -> &'a str {
+        let start = self.pos;
+        let mut end = start + n;
+        self.pos = end;
+        while end > start && !self.s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if !self.s.is_char_boundary(start) {
+            return "";
+        }
+        &self.s[start..end]
     }
 
     /// `%N[^set]`: one to N bytes, none of them in `excl`.
     pub fn set_not(&mut self, max: usize, excl: &[u8]) -> Option<&'a str> {
-        let r = self.rest();
-        let b = r.as_bytes();
+        let b = self.rest();
         let mut n = 0;
         while n < b.len() && n < max && !excl.contains(&b[n]) {
             n += 1;
         }
-        while n > 0 && !r.is_char_boundary(n) {
-            n -= 1;
-        }
         if n == 0 {
             return None;
         }
-        self.pos += n;
-        Some(&r[..n])
+        Some(self.take(n))
     }
 
     /// A literal byte in the format.
     pub fn lit(&mut self, c: u8) -> bool {
-        if self.rest().as_bytes().first() == Some(&c) {
+        if self.rest().first() == Some(&c) {
             self.pos += 1;
             true
         } else {
@@ -248,7 +375,7 @@ impl<'a> Scan<'a> {
 
     /// `%lld` / `%d`.
     pub fn int(&mut self) -> Option<i64> {
-        let (v, used) = strtoll(self.rest());
+        let (v, used) = strtoll_bytes(self.rest());
         if used == 0 {
             return None;
         }
@@ -258,26 +385,21 @@ impl<'a> Scan<'a> {
 
     /// `%Ns`: skip white space, then one to N non-space bytes.
     pub fn word(&mut self, max: usize) -> Option<&'a str> {
-        let b = self.rest().as_bytes();
+        let b = self.rest();
         let mut i = 0;
         while i < b.len() && is_c_space(b[i]) {
             i += 1;
         }
         self.pos += i;
-        let r = self.rest();
-        let b = r.as_bytes();
+        let b = self.rest();
         let mut n = 0;
         while n < b.len() && n < max && !is_c_space(b[n]) {
             n += 1;
         }
-        while n > 0 && !r.is_char_boundary(n) {
-            n -= 1;
-        }
         if n == 0 {
             return None;
         }
-        self.pos += n;
-        Some(&r[..n])
+        Some(self.take(n))
     }
 }
 
@@ -350,7 +472,7 @@ pub fn sscanf<'a>(input: &'a str, fmt: &[Fmt]) -> Vec<Conv<'a>> {
 /// field (hub_config.c split_fields).
 pub fn split_fields(s: &str, max: usize) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut rest = s;
+    let mut rest = until_nul(s);
     while out.len() < max {
         match rest.find('|') {
             Some(i) => {
@@ -408,6 +530,14 @@ pub fn pad_right(s: &str, w: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fractional_test_clock_truncates_toward_zero() {
+        for (ms, seconds) in [(-1001, -1), (-999, 0), (-1, 0), (999, 0), (1001, 1)] {
+            assert_eq!(super::testclock_seconds(ms), seconds);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -435,6 +565,39 @@ mod tests {
         assert_eq!(s.int(), Some(123));
         let mut s = Scan::new("||add");
         assert_eq!(s.set_not(64, b"|"), None);
+    }
+
+    #[test]
+    fn scan_width_inside_multibyte() {
+        // "%1[^|]|%1[^|]" over "\u{e9}x|y": the width cuts the 2-byte char; C
+        // still consumes the byte and counts the (trimmed, empty) assignment.
+        let mut s = Scan::new("\u{e9}x|y");
+        assert_eq!(s.set_not(1, b"|"), Some(""));
+        // The cursor is inside the character: a literal matches bytes, no panic.
+        assert!(!s.lit(b'|'));
+        assert_eq!(s.set_not(1, b"|"), Some(""));
+        assert_eq!(s.set_not(1, b"|"), Some("x"));
+        assert!(s.lit(b'|'));
+        assert_eq!(s.set_not(5, b"|"), Some("y"));
+        let c = sscanf("\u{e9}x", &[Fmt::Set(1, b"|"), Fmt::Set(5, b"|")]);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], Conv::S(""));
+        // Continuation byte at the cursor start: a literal byte, then rest.
+        let mut s = Scan::new("\u{e9}");
+        assert_eq!(s.set_not(1, b"|"), Some(""));
+        assert_eq!(s.set_not(4, b"|"), Some(""));
+        assert_eq!(s.set_not(4, b"|"), None);
+    }
+
+    #[test]
+    fn c_string_entry_points_stop_at_nul() {
+        let mut s = Scan::new("ab\0cd|x");
+        assert_eq!(s.set_not(64, b"|"), Some("ab"));
+        assert!(!s.lit(b'|'));
+        let mut t = Tok::new("a|b\0c|d");
+        assert_eq!(t.next("|"), Some("a"));
+        assert_eq!(t.rest(), Some("b"));
+        assert_eq!(split_fields("a|b\0|c", 5), vec!["a", "b"]);
     }
 
     #[test]

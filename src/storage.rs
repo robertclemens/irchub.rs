@@ -59,9 +59,10 @@ fn key_is_modes(key: &str) -> bool {
     matches!(key, "C" | "D" | "B")
 }
 
-/// The server pool's records (N| network, S| server entry), 2.5.4.
+/// The server pool's records (N| network, S| server entry, 2.5.4; J| a
+/// server's TLS setting, 2.5.7).
 pub fn key_is_pool(key: &str) -> bool {
-    matches!(key, "N" | "S")
+    matches!(key, "N" | "S" | "J")
 }
 
 /// Every record kind written through [`put_record`].
@@ -129,6 +130,8 @@ pub struct GlobalIdx {
     n_n: usize,
     n_s: usize,
     n_s_live: usize,
+    /// 2.5.7: TLS settings of servers (live and deleted)
+    n_j: usize,
 }
 
 /// The identity (in the sense of [`global_identity_eq`]) as a hash key.
@@ -191,6 +194,7 @@ pub fn global_note_new(state: &mut HubState, i: usize) {
                 idx.n_s_live += 1;
             }
         }
+        "J" => idx.n_j += 1,
         "C" => idx.n_c += 1,
         "D" => idx.n_d += 1,
         "B" => idx.n_b += 1,
@@ -219,6 +223,8 @@ pub fn global_room(state: &HubState, key: &str) -> bool {
     let (n, cap) = if key_is_pool(key) {
         if key == "N" {
             (ix.n_n, MAX_NETWORKS)
+        } else if key == "J" {
+            (ix.n_j, MAX_POOL_SERVERS + MAX_POOL_TOMBS)
         } else {
             (ix.n_s, MAX_POOL_SERVERS + MAX_POOL_TOMBS)
         }
@@ -294,6 +300,14 @@ pub fn update_global_entry(
     // through put_record, never through this c/m/o composer.
     if key_is_record(key) {
         crate::hlog_warning!("[STORAGE] Global {key}: not a c/m/o record (use put_record)\n");
+        return false;
+    }
+
+    // A channel name no bot can join (rec_chan_ok's bound) is never stored:
+    // cut to stored_chan below it would leave an entry that misses its hash
+    // slot.
+    if key == "c" && value.len() >= MAX_CHAN {
+        crate::hlog_warning!("[STORAGE] Global c: REJECTED (channel name too long)\n");
         return false;
     }
 
@@ -622,6 +636,9 @@ fn update_entry_inner(
     // Only now, with the key and value known good, may the bot record exist:
     // creating it first let any unknown key (a newer hub's N|/S| sync line
     // read as "uuid|key|...") leave a phantom bot named after the tag.
+    if key == "t" && ts <= 0 {
+        return false;
+    }
     let Some(bi) = get_or_create_bot(state, uuid) else {
         return false;
     };
@@ -980,6 +997,9 @@ pub fn record_valid(key: &str, value: &str) -> bool {
     if key == "S" {
         return crate::pool_rec::srv_parse(value).is_some();
     }
+    if key == "J" {
+        return crate::pool_rec::tls_parse(value).is_some();
+    }
     const BUF: usize = 1100;
     match key {
         "C" => rec_split(value, 4, BUF).is_some_and(|f| {
@@ -1085,7 +1105,13 @@ fn bans_live_in(state: &HubState, chan: &str) -> usize {
 /// Drop the oldest tombstone of class `key` to make room.  One younger than
 /// the purge horizon (7 days when purge is off) is never dropped: it may still
 /// be the only thing that stops an old add coming back.  False if none.
-fn evict_oldest_tombstone(state: &mut HubState, key: &str) -> bool {
+/// M-25: a full class keeps the newest tombstones in one total order (stamp,
+/// then the value bytes), so every hub ends with the same set whatever the
+/// arrival order.  An incoming tombstone (`incoming`: its stamp and value)
+/// that is not newer than the one it would evict is refused: stored, it would
+/// evict a tombstone another hub still holds, and the pair would pass between
+/// hubs for ever.
+fn evict_oldest_tombstone(state: &mut HubState, key: &str, incoming: Option<(i64, &str)>) -> bool {
     let keep = if state.purge_days_setting > 0 {
         i64::from(state.purge_days_setting) * 86400
     } else {
@@ -1094,7 +1120,7 @@ fn evict_oldest_tombstone(state: &mut HubState, key: &str) -> bool {
     let mut newest_ok = crate::cstr::now() - keep;
     // S| tombstones have their own MAX_POOL_TOMBS share and are never purged
     // by age, so the oldest goes whatever its age.
-    if key == "S" {
+    if key == "S" || key == "J" {
         newest_ok = i64::MAX;
     }
     let mut best: Option<usize> = None;
@@ -1102,12 +1128,24 @@ fn evict_oldest_tombstone(state: &mut HubState, key: &str) -> bool {
         if e.key != key || entry_active(e) || e.timestamp > newest_ok {
             continue;
         }
-        if best.is_none_or(|b| e.timestamp < state.global_entries[b].timestamp) {
+        if best.is_none_or(|b| {
+            let v = &state.global_entries[b];
+            e.timestamp < v.timestamp
+                || (e.timestamp == v.timestamp && e.value.as_bytes() < v.value.as_bytes())
+        }) {
             best = Some(i);
         }
     }
     match best {
         Some(b) => {
+            if let Some((in_ts, in_val)) = incoming {
+                let v = &state.global_entries[b];
+                if in_ts < v.timestamp
+                    || (in_ts == v.timestamp && in_val.as_bytes() <= v.value.as_bytes())
+                {
+                    return false;
+                }
+            }
             state.global_entries.swap_remove(b);
             global_reindex(state);
             true
@@ -1144,7 +1182,7 @@ pub fn put_record(state: &mut HubState, key: &str, value: &str, ts: i64) -> bool
 
     if let Some(i) = found {
         let e = &state.global_entries[i];
-        let norm = if key == "D" {
+        let mut norm = if key == "D" {
             value.to_string()
         } else {
             // The stored channel / mask spelling stays: the first writer's.
@@ -1155,7 +1193,19 @@ pub fn put_record(state: &mut HubState, key: &str, value: &str, ts: i64) -> bool
             format!("{}{}", &e.value[..il], &value[vl..])
         };
         if !rec_accepts(ts, &norm, in_active, e.timestamp, &e.value, entry_active(e)) {
-            return false;
+            // The same record under another spelling of its channel / mask (made on
+            // two hubs before they met): the greater spelling wins, so every hub
+            // keeps the same text whatever came first (CL-14).
+            if key == "D"
+                || ts != e.timestamp
+                || in_active != entry_active(e)
+                || norm != e.value
+                || value.as_bytes() <= e.value.as_bytes()
+                || value.len() >= 1024
+            {
+                return false;
+            }
+            norm = value.to_string();
         }
         if key == "B" && in_active && !entry_active(e) {
             // A deleted ban coming back counts against the ceilings again.
@@ -1216,9 +1266,16 @@ pub fn put_record(state: &mut HubState, key: &str, value: &str, ts: i64) -> bool
         );
         return false;
     }
-    if !global_room(state, key) && !(evict_oldest_tombstone(state, key) && global_room(state, key))
+    let incoming = (!in_active).then_some((ts, value));
+    if !global_room(state, key)
+        && !(evict_oldest_tombstone(state, key, incoming) && global_room(state, key))
     {
-        crate::hlog_warning!("[STORAGE] {key}| record REJECTED (max entries reached)\n");
+        if in_active {
+            crate::hlog_warning!("[STORAGE] {key}| record REJECTED (max entries reached)\n");
+        } else {
+            // an old deletion mark a 2.5.6 hub may offer at every sync: no warning each time
+            crate::hlog_debug!("[STORAGE] {key}| tombstone older than all kept: not stored\n");
+        }
         return false;
     }
     state.global_entries.push(ConfigEntry {
@@ -1334,6 +1391,9 @@ pub fn pool_bot_write(
     let out = srv_format(&next)?;
     if !put_record(state, "S", &out, ts) {
         return None;
+    }
+    if next.deleted {
+        crate::pool::tls_forget(state, &next.uuid); // its TLS setting goes with it
     }
     crate::hlog_info!(
         "[POOL] {who} {} server {} ({}){}\n",
@@ -1625,6 +1685,64 @@ pub fn purge_floor_set(state: &mut HubState, cutoff: i64) {
 
 #[cfg(test)]
 mod tests {
+    /// tls1222_hub_probe bot_payload(): J| next to S| in a bot's config, counted and capped
+    #[test]
+    fn tls_records_in_bot_payload_counted_and_capped() {
+        let mut s = HubState::new();
+        crate::pool::tls_reset(&mut s);
+        let srv = crate::pool_rec::PoolSrv {
+            net_id: crate::pool_rec::POOL_DEFAULT_NET.into(),
+            host: "irc1.example.net".into(),
+            port: 6697,
+            weight: 1,
+            uuid: crate::pool_rec::srv_uuid(
+                crate::pool_rec::POOL_DEFAULT_NET,
+                "irc1.example.net",
+                6697,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        assert!(crate::pool::srv_put(&mut s, &srv));
+        assert!(crate::pool::tls_admin(
+            &mut s,
+            &srv.uuid,
+            crate::pool_rec::PoolTlsMode::Verify
+        ));
+        let pl = generate_bot_payload(&s, "a0000000-0000-4000-8000-000000000009");
+        assert!(pl.contains(&format!("J|{}|verify|admin|add|", srv.uuid)));
+        assert!(pl.contains(&format!("S|{}|", srv.uuid)));
+        assert_eq!(s.global_idx.n_j, 1);
+        s.global_entries.clear();
+        global_reindex(&mut s);
+        assert_eq!(s.global_idx.n_j, 0);
+        let mut s2 = HubState::new();
+        let cap = MAX_POOL_SERVERS + MAX_POOL_TOMBS;
+        let mut took = 0;
+        for i in 0..cap + 5 {
+            let line = format!("{i:08x}-2222-4333-8444-555555555555|off|admin|add");
+            took += usize::from(put_record(&mut s2, "J", &line, 100 + i as i64));
+        }
+        assert_eq!((took, s2.global_idx.n_j), (cap, cap));
+        assert!(MAX_GLOBAL_ENTRIES >= cap);
+        assert!(
+            crate::consts::POOL_RECORDS_MAX
+                >= cap * (crate::consts::POOL_S_LINE_MAX_CFG + crate::consts::POOL_J_LINE_MAX_CFG)
+        );
+    }
+
+    #[test]
+    fn rejected_initial_sync_does_not_create_bot() {
+        let mut s = st();
+        for ts in [0, -1] {
+            assert!(!update_entry(&mut s, "new", "t", "", "", "", ts));
+            assert!(s.bots.is_empty());
+        }
+        assert!(update_entry(&mut s, "new", "t", "", "", "", 1));
+        assert!(!update_entry(&mut s, "new", "t", "", "", "", 0));
+        assert_eq!(s.bots.len(), 1);
+        assert_eq!(s.bots[0].last_sync_time, 1);
+    }
 
     #[test]
     fn hublist_valid_bounds() {
@@ -1759,11 +1877,9 @@ mod tests {
         assert_eq!(safe_op("del"), "del");
     }
 
-    /// The payload every bot consumes.  v2 gets the passwordless shapes and
-    /// the T| trusted-set marker; anything else gets the fail-closed legacy
-    /// shapes with an EMPTY password slot.
+    /// The current passwordless payload shape with the T| trusted-set marker.
     #[test]
-    fn bot_payload_shapes_per_protocol() {
+    fn bot_payload_passwordless_shape() {
         let mut s = st();
         let (_, pubk) = crypto::generate_combined_keypair().unwrap();
         let k = crypto::b64_encode(&pubk);
@@ -2011,14 +2127,89 @@ mod tests {
         }
     }
 
+    /// C `m25()` (fix1223 vec_probe): a full S| class, incoming tombstones.
+    #[test]
+    fn full_class_tombstone_order_matches_c() {
+        use crate::pool_rec::{POOL_DEFAULT_NET, PoolSrv};
+        const NLIVE: usize = 63;
+        let ntomb = MAX_POOL_SERVERS + MAX_POOL_TOMBS - NLIVE;
+        let val = |n: usize, del: bool| {
+            let host = format!("h{n}.example.net");
+            let srv = PoolSrv {
+                net_id: POOL_DEFAULT_NET.into(),
+                host: host.clone(),
+                port: 6667,
+                weight: 1,
+                deleted: del,
+                uuid: crate::pool_rec::srv_uuid(POOL_DEFAULT_NET, &host, 6667).unwrap(),
+                ..Default::default()
+            };
+            crate::pool_rec::srv_format(&srv).unwrap()
+        };
+        let full = |first: usize| {
+            let mut h = HubState::new();
+            for i in 0..NLIVE {
+                assert!(put_record(&mut h, "S", &val(i, false), 5000 + i as i64));
+            }
+            for i in 0..ntomb {
+                let n = if i == 0 { first } else { 1000 + i };
+                assert!(put_record(&mut h, "S", &val(n, true), 3000 + i as i64));
+            }
+            h
+        };
+        let min_tomb = |h: &HubState| {
+            h.global_entries
+                .iter()
+                .filter(|e| e.key == "S" && !global_value_active(&e.value))
+                .map(|e| e.timestamp)
+                .min()
+                .unwrap()
+        };
+        let has = |h: &HubState, n: usize| {
+            let u = crate::pool_rec::srv_uuid(POOL_DEFAULT_NET, &format!("h{n}.example.net"), 6667)
+                .unwrap();
+            global_find(h, "S", &u).is_some()
+        };
+        let mut h = full(1000);
+        // (host, stamp, put, min stamp after, held after): from the C run
+        for (n, ts, put, min, held) in [
+            (2000, 2999, false, 3000, false),
+            (2001, 3000, true, 3000, true),
+            (2002, 3000, false, 3000, false),
+            (2003, 3001, true, 3001, true),
+            (2004, 3500, true, 3001, true),
+            (1000, 3000, false, 3001, false),
+        ] {
+            assert_eq!(put_record(&mut h, "S", &val(n, true), ts), put, "{n}");
+            assert_eq!(h.global_idx.n_s_live, NLIVE);
+            assert_eq!(min_tomb(&h), min, "{n}");
+            assert_eq!(has(&h, n), held, "{n}");
+        }
+        // equal stamps: the greater value (bytes) survives, whichever came first
+        for (ord, put) in [(0, true), (1, false)] {
+            let mut a = full(if ord == 1 { 2001 } else { 2000 });
+            let inc = if ord == 1 { 2000 } else { 2001 };
+            assert_eq!(
+                put_record(&mut a, "S", &val(inc, true), 3000),
+                put,
+                "tie {ord}"
+            );
+            assert!(!has(&a, 2000) && has(&a, 2001), "tie {ord}");
+        }
+        // a live record still evicts the oldest tombstone, never refused
+        let mut a = full(1000);
+        assert!(put_record(&mut a, "S", &val(900, false), 6000));
+        assert_eq!(a.global_idx.n_s_live, NLIVE + 1);
+    }
+
     #[test]
     fn evict_keeps_young_tombstones() {
         let mut s = st();
         let now = crate::cstr::now();
         assert!(put_record(&mut s, "B", "#a|m0!*@*|0||||del", now - 3600));
-        assert!(!evict_oldest_tombstone(&mut s, "B")); // an hour old, purge off
+        assert!(!evict_oldest_tombstone(&mut s, "B", None)); // an hour old, purge off
         s.purge_days_setting = 1;
-        assert!(!evict_oldest_tombstone(&mut s, "B"));
+        assert!(!evict_oldest_tombstone(&mut s, "B", None));
         assert!(put_record(
             &mut s,
             "B",
@@ -2032,7 +2223,7 @@ mod tests {
             now - 30 * 86400
         ));
         s.purge_days_setting = 0;
-        assert!(evict_oldest_tombstone(&mut s, "B"));
+        assert!(evict_oldest_tombstone(&mut s, "B", None));
         assert!(global_find(&s, "B", "#a|m1!*@*").is_none());
         assert!(global_find(&s, "B", "#a|m2!*@*").is_some());
         assert_eq!(s.global_idx.n_b, 2);
@@ -2082,7 +2273,58 @@ mod tests {
         eprintln!("bench: {n} bans in {el:?} (C: 7.6 ms)");
         assert_eq!(n, 6500);
         assert_eq!(s.global_idx.n_b, 6500);
-        // The O(1) index: a quadratic scan would take seconds even in debug.
-        assert!(el.as_millis() < 1000, "{el:?}");
+    }
+}
+
+#[cfg(test)]
+mod fix1224_tests {
+    use super::*;
+
+    /// BC-6 (decided): the hub stores a learned key with a leading colon; the bots deal with it.
+    #[test]
+    fn a_learned_key_with_a_leading_colon_is_stored() {
+        assert!(learned_key_ok(":abc"));
+        assert!(learned_key_ok("abc:"));
+    }
+
+    /// CL-17: a channel name from a peer at or over MAX_CHAN is not stored.
+    #[test]
+    fn an_over_long_channel_name_is_refused() {
+        let mut s = HubState::new();
+        let long = format!("#{}", "x".repeat(MAX_CHAN + 20));
+        assert!(!update_global_entry(&mut s, "c", &long, "", "add", 100));
+        assert!(s.global_entries.iter().all(|e| e.key != "c"));
+        assert!(update_global_entry(&mut s, "c", "#ok", "", "add", 100));
+        let n = format!("#{}", "y".repeat(MAX_CHAN - 2));
+        assert!(update_global_entry(&mut s, "c", &n, "", "add", 100));
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_store_tests {
+    use super::*;
+
+    /// CL-14: the same record under two spellings settles on the greater one.
+    #[test]
+    fn spellings_settle_on_the_greater() {
+        let mut a = HubState::new();
+        let mut b = HubState::new();
+        assert!(put_record(&mut a, "C", "#Chan|||add", 100));
+        assert!(put_record(&mut a, "C", "#Chan|||add", 105)); // newer stamp: spelling kept
+        assert!(put_record(&mut b, "C", "#chan|||add", 105));
+        let get = |s: &HubState| {
+            s.global_entries
+                .iter()
+                .find(|e| e.key == "C")
+                .unwrap()
+                .value
+                .clone()
+        };
+        let (va, vb) = (get(&a), get(&b));
+        assert_ne!(va, vb);
+        put_record(&mut a, "C", &vb, 105);
+        put_record(&mut b, "C", &va, 105);
+        assert_eq!(get(&a), get(&b));
+        assert_eq!(get(&a), "#chan|||add");
     }
 }

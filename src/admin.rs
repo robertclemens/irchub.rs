@@ -15,6 +15,7 @@ use crate::reply::Reply;
 use crate::state::{
     BotConfig, BotMoveWait, BotRoster, ClientType, HubState, IpAclAdd, Lane, MaskRecord,
     ModesStatus, PeerConfig, QueuedMsg, UserRecord, lww_next_ts, name_valid, parse_uint,
+    user_name_valid,
 };
 use crate::{
     access, auth, client, console, crypto, mesh, modes, opflow, presence, queue, storage, upgrade,
@@ -41,8 +42,6 @@ pub(crate) fn admin_err(
     send_reply(state, ci, &mut r)
 }
 
-/// The admin connection again after something that may have swap-removed
-/// the client list (a disconnect).
 /// CMD_ADMIN_FLOOD (2.5.7, BF-3): "list|[bot]" and "clear|<bot>|<source|all>".
 fn admin_flood(state: &mut HubState, ci: usize, payload: &str) -> bool {
     const USAGE: &str = "say list [bot] or clear <bot> <source|all>";
@@ -199,6 +198,8 @@ fn admin_flood(state: &mut HubState, ci: usize, payload: &str) -> bool {
     send_reply(state, ci, &mut r)
 }
 
+/// The admin connection again after something that may have swap-removed
+/// the client list (a disconnect).
 fn refind(state: &HubState, fd: i32) -> Option<usize> {
     state.client_by_fd(fd)
 }
@@ -233,6 +234,59 @@ fn scan_ok(f: &str, w: usize) -> bool {
     !f.is_empty() && f.len() <= w
 }
 
+/// What `wire_fields_exact` found (C wire_fields_exact(): 1 / 0 / -1).
+enum Exact {
+    /// Fewer than `min` fields, an empty one before `min`, or one too many.
+    Usage,
+    /// Field `.0` is longer than its buffer allows.
+    TooLong(usize),
+}
+
+/// Split the first `caps.len()` '|' fields of a console payload without
+/// cutting any: field i may hold at most `caps[i] - 1` bytes (the C buffer
+/// with its NUL).  Fields missing past `min` come back empty.
+fn wire_fields_exact(payload: &str, caps: &[usize], min: usize) -> Result<Vec<String>, Exact> {
+    let n = caps.len();
+    let s = crate::cstr::until_nul(payload);
+    let mut out: Vec<String> = Vec::with_capacity(n);
+    let mut rest = Some(s);
+    while let Some(r) = rest {
+        if out.len() == n {
+            return Err(Exact::Usage); // a field too many
+        }
+        let (field, next) = match r.find('|') {
+            Some(i) => (&r[..i], Some(&r[i + 1..])),
+            None => (r, None),
+        };
+        // the last field of a frame stops at a line end (C: strcspn "\r\n")
+        let field = if next.is_none() {
+            field.split(['\r', '\n']).next().unwrap_or("")
+        } else {
+            field
+        };
+        let i = out.len();
+        if field.len() >= caps[i] {
+            return Err(Exact::TooLong(i));
+        }
+        if i < min && field.is_empty() {
+            return Err(Exact::Usage);
+        }
+        out.push(field.to_string());
+        rest = next;
+    }
+    if out.len() < min {
+        return Err(Exact::Usage);
+    }
+    out.resize(n, String::new());
+    Ok(out)
+}
+
+/// The "too long" answer for a field of user add / user set key.
+fn too_long_err(state: &mut HubState, ci: usize, what: &str, cap: usize, usage: &str) -> bool {
+    let m = format!("the {what} is too long (at most {} characters)", cap - 1);
+    admin_err(state, ci, "user.too_long", &m, Some(usage))
+}
+
 /// The token a C `%<w>s` reads: leading blanks skipped, up to the next blank,
 /// at most w bytes; None when there is none (the scan fails).
 fn scan_word(f: &str, w: usize) -> Option<String> {
@@ -252,7 +306,7 @@ pub(crate) fn local_bot_count(state: &HubState) -> i64 {
     state
         .clients
         .iter()
-        .filter(|c| c.typ == ClientType::Bot && c.authenticated)
+        .filter(|c| c.typ == ClientType::Bot && c.authenticated && !c.superseded)
         .count() as i64
 }
 
@@ -499,14 +553,31 @@ fn bot_move_act(
 
 /// CMD_BOT_MOVE_REQ / _ANS to every hub linked here but `skip`.  C
 /// `bot_move_mesh_flood`.
-fn bot_move_mesh_flood(state: &mut HubState, skip: Option<usize>, cmd: u8, payload: &str) -> i64 {
-    let mut told = 0;
+/// Returns (hubs eligible, sends accepted).
+fn bot_move_mesh_flood(
+    state: &mut HubState,
+    skip: Option<usize>,
+    cmd: u8,
+    payload: &str,
+) -> (i64, i64) {
+    let (mut eligible, mut told) = (0, 0);
     for pi in state.peer_clients() {
-        if Some(pi) != skip && queue::send_urgent(&mut state.clients[pi], cmd, payload) {
-            told += 1;
+        if Some(pi) != skip {
+            eligible += 1;
+            if queue::send_urgent(&mut state.clients[pi], cmd, payload) {
+                told += 1;
+            }
         }
     }
-    told
+    (eligible, told)
+}
+
+/// True while a bot with this uuid is authenticated on this hub.
+fn bot_session_here(state: &HubState, uuid: &str) -> bool {
+    state
+        .clients
+        .iter()
+        .any(|c| c.typ == ClientType::Bot && c.authenticated && c.id == uuid)
 }
 
 /// C `bot_move_kind_ok`.
@@ -617,7 +688,16 @@ fn admin_bot_move(state: &mut HubState, ci: usize, payload: &str) -> bool {
         state.hub_uuid,
         state.user_records[me].uuid
     );
-    let told = bot_move_mesh_flood(state, None, CMD_BOT_MOVE_REQ, &fwd);
+    let (eligible, told) = bot_move_mesh_flood(state, None, CMD_BOT_MOVE_REQ, &fwd);
+    if told == 0 && eligible > 0 {
+        r.err(
+            "bot.forward_failed",
+            Some("could not pass the request to a linked hub"),
+            Some("try again in a few seconds"),
+        );
+        r.kv("hub_name", &hub_name);
+        return send_reply(state, ci, &mut r);
+    }
     if told == 0 {
         let h64 = trunc_string(&hub_name, 65);
         let msg = format!("{w64} is on {h64} and no hub is linked here");
@@ -804,6 +884,18 @@ pub(crate) fn peer_bot_move_ans(state: &mut HubState, pi: usize, payload: &str) 
     }
 }
 
+/// The lookup thread's job id.  A unit test gets a made-up id and no thread:
+/// the resolver's result queue is shared by every test in the process.
+fn start_lookup(name: &str) -> u64 {
+    #[cfg(test)]
+    {
+        let _ = name;
+        4242
+    }
+    #[cfg(not(test))]
+    crate::resolve::start(name)
+}
+
 /// addr_lookup_gate() (2.5.6): a hub add / network join naming a host name
 /// looks it up first.  None = the caller goes on (an IP literal, or this is
 /// the re-run with the answer in `state.addr_ok`); Some = what to return
@@ -814,6 +906,7 @@ fn addr_lookup_gate(
     cmd: u8,
     payload: &str,
     addr: &str,
+    pin: Option<crate::state::AddrPin>,
 ) -> Option<bool> {
     let (crate::addr::AddrKind::Name, canon) = crate::addr::addr_canon(addr)? else {
         return None;
@@ -823,7 +916,7 @@ fn addr_lookup_gate(
     }
     let slot = state.addr_wait.iter().position(|w| !w.active);
     let job = match slot {
-        Some(_) if payload.len() < ADDR_WAIT_PAYLOAD => crate::resolve::start(&canon),
+        Some(_) if payload.len() < ADDR_WAIT_PAYLOAD => start_lookup(&canon),
         _ => 0,
     };
     let (Some(slot), true) = (slot, job != 0) else {
@@ -844,6 +937,7 @@ fn addr_lookup_gate(
         cmd,
         payload: payload.to_string(),
         deadline: now() + ADDR_WAIT_SECS,
+        pin,
     };
     Some(true)
 }
@@ -914,7 +1008,10 @@ pub fn addr_wait_answer(state: &mut HubState, res: &crate::resolve::Resolved) ->
     let payload = std::mem::take(&mut state.addr_wait[slot].payload);
     let cmd = state.addr_wait[slot].cmd;
     state.addr_ok = Some(res.clone());
+    // the slot is free again, but its pin is still ours until the re-run ends
+    state.addr_pin = state.addr_wait[slot].pin.take();
     handle_admin_command(state, a, cmd, &payload, payload.as_bytes(), payload.len());
+    state.addr_pin = None;
     state.addr_ok = None;
     true
 }
@@ -1269,6 +1366,15 @@ fn reply_peer(state: &HubState, r: &mut Reply, i: usize, detail: bool) {
     }
     if c.is_some() {
         r.kvi("bots", bots);
+    }
+    // 2.5.7: this peer's clock against ours (not measured for a 2.5.6 hub)
+    if let Some(c) = c
+        && c.skew.known
+    {
+        r.kvi("skew_ms", c.skew.med_ms);
+        if c.skew.warned {
+            r.kvb("skew_warn", true);
+        }
     }
     if p.has_pubkey {
         r.kv("fp", &peer_key_fp(p));
@@ -1683,6 +1789,20 @@ fn list_peers(state: &mut HubState, ci: usize, sel: &str) -> bool {
             r.kvi("since", p.link_down_at);
         }
     }
+    for (i, p) in state.peers.iter().enumerate() {
+        let Some(pc) = peer_client(state, p).map(|x| &state.clients[x]) else {
+            continue;
+        };
+        if !pc.skew.warned {
+            continue;
+        }
+        r.rec("issue");
+        r.kv("kind", "clock_skew");
+        r.kvi("n", i as i64 + 1);
+        opt(&mut r, "uuid", &p.uuid);
+        opt(&mut r, "name", &p.friendly_name);
+        r.kvi("skew_ms", pc.skew.med_ms);
+    }
     let full = configured_full_mesh(state);
     for p in state.peers.iter().filter(|_| full) {
         if p.uuid.is_empty() || peer_client(state, p).is_none() {
@@ -1788,7 +1908,19 @@ pub(crate) fn chan_name_valid(s: &str) -> bool {
 fn chan_store(state: &mut HubState, chan: &str, key: &str) -> bool {
     // Past the stored stamp: a remove in this same second would tie, and the
     // newest command must be the one that sticks.
-    let t = lww_next_ts(storage::global_ts(state, "c", chan));
+    let mut t = lww_next_ts(storage::global_ts(state, "c", chan));
+    // A key the bots learned with a later stamp would still win over this one
+    // (chan_effective_key): stamp past it too, but never past what the other
+    // hubs accept.  A learned stamp already at that limit ties and the
+    // admin's wins; one beyond it (an old config) wins until the clock catches
+    // up.
+    if let Some(l) = storage::learned_find(state, chan)
+        && l.ts >= t
+    {
+        let cap = now() + LWW_MAX_FUTURE;
+        let want = l.ts.saturating_add(1);
+        t = if want < cap { want } else { cap.max(t) };
+    }
     // Carry forward any modes a bot previously reported for this channel: the
     // storage layer replaces the whole value once the timestamp wins, so a
     // re-add to change the key would otherwise wipe the recorded +i/+k.
@@ -2640,6 +2772,14 @@ fn hub_show(state: &mut HubState, ci: usize) -> bool {
     r.kv("key", &pub_b64);
     r.kv("fp", &fp);
     r.kv("ssh_fp", &ssh_fp);
+    // 2.5.7: option h off is a standing warning on this card
+    r.kvb("opt_h", state.opt(OPT_HUB_ONLY_MUTATIONS));
+    {
+        let rf = crate::clock::refused(state);
+        if rf.refused {
+            r.kvi("clock_off_ms", rf.mid_ms.saturating_neg());
+        }
+    }
     if !state.net_id.is_empty() {
         // 2.5.5 network id
         r.kv("net_id", &state.net_id);
@@ -2722,6 +2862,11 @@ fn hub_set_reply(
 /// hub must re-register it with 'peer set <uuid> key', and bots must re-learn
 /// it (+hub).
 fn regen_keys(state: &mut HubState, ci: usize) -> bool {
+    regen_keys_with(state, ci, crate::config::write)
+}
+
+/// `regen_keys` with the config save as a parameter (a test makes it fail).
+fn regen_keys_with(state: &mut HubState, ci: usize, save: fn(&mut HubState) -> bool) -> bool {
     let (old_fp, old_ssh) = if state.hub_keys_loaded {
         (
             crypto::key_fingerprint(&state.hub_pub_combined()),
@@ -2743,11 +2888,36 @@ fn regen_keys(state: &mut HubState, ci: usize) -> bool {
             None,
         );
     };
+    // The new identity is committed (encrypted config written) BEFORE anyone
+    // hears of it: the console's host key, the dropped links and the answer all
+    // follow the save.  A failed save puts the old identity back, wipes the new
+    // private half and leaves every link up.
+    let keep_priv = state.hub_priv_combined();
+    let keep_pub = state.hub_pub_combined();
+    let keep_loaded = state.hub_keys_loaded;
+    let keep_dirty = state.config_dirty;
     state.set_hub_priv(&priv64);
     state.set_hub_pub(&pub64);
-    let pub_b64 = crypto::b64_encode(&pub64);
     state.hub_keys_loaded = true;
     state.config_dirty = true;
+    if !save(state) {
+        state.set_hub_priv(&keep_priv); // the new private half is overwritten
+        state.set_hub_pub(&keep_pub);
+        state.hub_keys_loaded = keep_loaded;
+        state.config_dirty = keep_dirty;
+        crate::hlog_error!(
+            "[AUDIT] Hub keypair regeneration by {}: the new key could not be saved; the old key stays and no link was dropped\n",
+            state.who_client(ci)
+        );
+        return admin_err(
+            state,
+            ci,
+            "hub.save_failed",
+            "the new key could not be saved, so the old key stays and no link was dropped",
+            Some("check the disk and the config file, then hub rekey again"),
+        );
+    }
+    let pub_b64 = crypto::b64_encode(&pub64);
     let fp = crypto::key_fingerprint(&pub64);
     let ssh_fp = crate::console::ssh_fingerprint(&state.hub_ed25519_pub);
     crate::hlog_warning!(
@@ -2776,9 +2946,12 @@ fn regen_keys(state: &mut HubState, ci: usize) -> bool {
         return false;
     };
 
-    let fname = jiff::ZonedDateTime::now()
-        .strftime("%Y%m%d%H%M_pub.b64")
-        .to_string();
+    let fname = match jiff::Timestamp::from_second(crate::cstr::now()) {
+        Ok(t) => t.to_zoned_datetime(jiff::tz::TimeZone::system()),
+        Err(_) => jiff::ZonedDateTime::now(),
+    }
+    .strftime("%Y%m%d%H%M_pub.b64")
+    .to_string();
     // HL3-3: a stale file or planted symlink of that name is unlinked (the
     // link itself, never its target), then a fresh 0600 file is created with
     // O_EXCL | O_NOFOLLOW; the write and the close are both checked.
@@ -3017,7 +3190,7 @@ fn create_bot(state: &mut HubState, ci: usize, payload: &str) -> bool {
             Some("the public key the bot's -setup printed"),
         );
     }
-    if crypto::b64_decode(&pubkey_in).map_or(0, |d| d.len()) != COMBINED_KEY_LEN {
+    if crypto::pubkey_b64_decode(&pubkey_in).is_none() {
         return admin_err(
             state,
             ci,
@@ -3262,6 +3435,8 @@ fn peer_payload_parse(payload: &str) -> Option<(String, i32, String, String, Str
     let mut args = 0;
     if let Some(rest) = rest {
         use crate::cstr::{Fmt, sscanf};
+        let port_field = rest.split(':').next()?;
+        let parsed = crate::state::parse_uint(port_field, 65535)?;
         // sscanf(rest, "%d:%63[^:]:%63[^:]:%127s")
         let cv = sscanf(
             rest,
@@ -3276,9 +3451,7 @@ fn peer_payload_parse(payload: &str) -> Option<(String, i32, String, String, Str
             ],
         );
         args = 1 + cv.len();
-        if let Some(c) = cv.first() {
-            port = c.i() as i32;
-        }
+        port = parsed as i32;
         if cv.len() == 4 {
             uuid = cv[1].s().to_string();
             name = cv[2].s().to_string();
@@ -3322,7 +3495,7 @@ fn add_peer(state: &mut HubState, ci: usize, payload: &str) -> bool {
     if let Err(e) = peer_add_check(state, &ip, port, &uuid, &name, &pubkey_b64) {
         return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
-    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_ADD_PEER, payload, &ip) {
+    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_ADD_PEER, payload, &ip, None) {
         return done;
     }
     if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &pubkey_b64) {
@@ -3502,7 +3675,28 @@ fn set_peer_addr(state: &mut HubState, ci: usize, payload: &str) -> bool {
         );
     }
     let (sel, port_s) = (f[0].to_string(), f[2].to_string());
-    let Some(pi) = peer_find(state, &sel) else {
+    let mut found = peer_find(state, &sel);
+    if let Some(pin) = state.addr_pin.clone() {
+        // the re-run after a host-name lookup: the hub the lookup was for, not
+        // whatever the typed number names now
+        found = state.peers.iter().position(|q| {
+            if pin.uuid.is_empty() {
+                q.ip == pin.ip && q.port == pin.port
+            } else {
+                q.uuid == pin.uuid
+            }
+        });
+        if found.is_none() {
+            return admin_err(
+                state,
+                ci,
+                "peer.gone",
+                "that hub was removed or changed while its new name was looked up; nothing was changed",
+                Some("hub list"),
+            );
+        }
+    }
+    let Some(pi) = found else {
         let m = format!(
             "no hub #{}, and none with that uuid or name",
             trunc_string(&sel, 41)
@@ -3540,7 +3734,18 @@ fn set_peer_addr(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let unchanged = state.peers[pi].ip == addr && i64::from(state.peers[pi].port) == port;
     if !unchanged {
         if matches!(kind, crate::addr::AddrKind::Name)
-            && let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_SET_PEER_ADDR, payload, &addr)
+            && let Some(done) = addr_lookup_gate(
+                state,
+                ci,
+                CMD_ADMIN_SET_PEER_ADDR,
+                payload,
+                &addr,
+                Some(crate::state::AddrPin {
+                    uuid: state.peers[pi].uuid.clone(),
+                    ip: state.peers[pi].ip.clone(),
+                    port: state.peers[pi].port,
+                }),
+            )
         {
             return done;
         }
@@ -3625,7 +3830,7 @@ fn add_user_record(state: &mut HubState, ci: usize, payload: &str, typ: char) ->
     // Payload: name|pubkey_b64|mask|access.  The user generated their own
     // keypair (keygen) and only the public half arrives: the hub never mints
     // or delivers a user's private key.  access (user_flags plan U4/U5): an
-    // admin's flags (+a, or letters from bchou), an oper's channels (* or
+    // admin's flags (+a, or letters from bchosu), an oper's channels (* or
     // #a,#b) -- required, there is no default.
     let is_admin = typ == 'a';
     let usage = if is_admin {
@@ -3633,34 +3838,34 @@ fn add_user_record(state: &mut HubState, ci: usize, payload: &str, typ: char) ->
     } else {
         "user add oper <name> <key> <mask> <*|#chan,#chan>"
     };
-    // sscanf("%63[^|]|%89[^|]|%255[^|]|%511[^|]") < 3
-    let f = split_fields(payload, 4);
-    if f.len() < 3 || !scan_ok(f[0], 63) || !scan_ok(f[1], COMBINED_KEY_B64 + 1) || f[2].is_empty()
-    {
-        return admin_err(
-            state,
-            ci,
-            "user.usage",
-            "user add needs a name, a key and a mask",
-            Some(usage),
-        );
-    }
-    let pname = f[0].to_string();
-    let ppub = f[1].to_string();
-    let pmask = trunc_string(f[2], MAX_MASK_LEN);
-    // a mask past 255 bytes stops the scan there: no access field read
-    let pacc = if f[2].len() >= MAX_MASK_LEN {
-        String::new()
-    } else {
-        trunc_string(f.get(3).copied().unwrap_or(""), 512)
+    // No field is cut to fit: a channel list cut at 511 bytes could end on
+    // another managed channel's name (a longer one's prefix).
+    const NAMES: [&str; 4] = ["name", "key", "mask", "channel list / flags"];
+    const CAPS: [usize; 4] = [64, COMBINED_KEY_B64 + 2, MAX_MASK_LEN, 512];
+    let f = match wire_fields_exact(payload, &CAPS, 3) {
+        Ok(f) => f,
+        Err(Exact::TooLong(i)) => return too_long_err(state, ci, NAMES[i], CAPS[i], usage),
+        Err(Exact::Usage) => {
+            return admin_err(
+                state,
+                ci,
+                "user.usage",
+                "user add needs a name, a key and a mask",
+                Some(usage),
+            );
+        }
     };
+    let pname = f[0].clone();
+    let ppub = f[1].clone();
+    let pmask = f[2].clone();
+    let pacc = f[3].clone();
     if pacc.is_empty() {
         return admin_err(
             state,
             ci,
             "user.usage",
             if is_admin {
-                "say the admin's flags: +a for a full admin, or letters from bchou (b bots, c channels, h hub, o opers, u upgrades)"
+                "say the admin's flags: +a for a full admin, or letters from bchosu (b bots, c channels, h hub, o opers, s servers, u upgrades)"
             } else {
                 "say the oper's channels: * for every channel, or #a,#b"
             },
@@ -3677,7 +3882,7 @@ fn add_user_record(state: &mut HubState, ci: usize, payload: &str, typ: char) ->
                     state,
                     ci,
                     "user.bad_flags",
-                    "flags are +a (full admin) or letters from bchou",
+                    "flags are +a (full admin) or letters from bchosu",
                     Some("+a, +chu, +b · help user add lists the flags"),
                 );
             }
@@ -3715,7 +3920,7 @@ fn add_user_record(state: &mut HubState, ci: usize, payload: &str, typ: char) ->
             return mf_status_err(state, ci, ModesStatus::NotManaged, Some(&c));
         }
     }
-    if pname.is_empty() || pname.contains('|') || pname.contains(' ') {
+    if !user_name_valid(&pname) {
         return admin_err(
             state,
             ci,
@@ -3773,7 +3978,9 @@ fn add_user_record(state: &mut HubState, ci: usize, payload: &str, typ: char) ->
         );
     }
     if (is_admin && state.uflag_records.len() >= MAX_HUB_USER_FLAGS)
-        || (!is_admin && state.uchan_records.len() + chans.len() + 1 > MAX_HUB_CHAN_BINDS)
+        || (!is_admin
+            && state.uchan_records.len() + chans.len() + usize::from(chans[0] != "*")
+                > MAX_HUB_CHAN_BINDS)
     {
         return admin_err(
             state,
@@ -3922,11 +4129,17 @@ fn del_user_record(state: &mut HubState, ci: usize, payload: &str) -> bool {
     send_reply(state, ci, &mut r)
 }
 
+/// Validate every byte of the two-field payload before lookup or mutation.
+fn mask_fields(payload: &str) -> Option<(&str, &str)> {
+    let (name, mask) = payload.split_once('|')?;
+    (scan_ok(name, 63)
+        && scan_ok(mask, MAX_MASK_LEN - 1)
+        && mask.bytes().all(|b| b > 0x20 && b != 0x7f && b != b'|'))
+    .then_some((name, mask))
+}
+
 fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    // sscanf("%63[^|]|%255s") < 2, or a third field (C: a second '|')
-    let f = split_fields(payload, 3);
-    let mask = f.get(1).and_then(|m| scan_word(m, MAX_MASK_LEN - 1));
-    if f.len() != 2 || !scan_ok(f[0], 63) || mask.is_none() {
+    let Some((pname, pmask)) = mask_fields(payload) else {
         return admin_err(
             state,
             ci,
@@ -3934,9 +4147,7 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
             "say which user and mask",
             Some("user mask add <name> <mask>"),
         );
-    }
-    let pname = f[0].to_string();
-    let pmask = mask.unwrap_or_default();
+    };
     if !pmask.contains('!') || !pmask.contains('@') {
         return admin_err(
             state,
@@ -3946,8 +4157,8 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
             None,
         );
     }
-    let Some(ui) = user_by_name(state, &pname) else {
-        let m = format!("no user called \"{}\"", trunc_string(&pname, 64));
+    let Some(ui) = user_by_name(state, pname) else {
+        let m = format!("no user called \"{}\"", trunc_string(pname, 64));
         return admin_err(state, ci, "user.not_found", &m, Some("user list"));
     };
     let target_uuid = state.user_records[ui].uuid.clone();
@@ -3957,7 +4168,7 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let mut mi = None;
     for i in 0..state.mask_records.len() {
         let m = &state.mask_records[i];
-        if m.uuid != target_uuid || !m.mask.eq_ignore_ascii_case(&pmask) {
+        if m.uuid != target_uuid || !m.mask.eq_ignore_ascii_case(pmask) {
             continue;
         }
         if m.is_active {
@@ -3989,7 +4200,7 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
             state.mask_records.push(MaskRecord {
                 uuid: target_uuid.clone(),
-                mask: pmask.clone(),
+                mask: pmask.to_string(),
                 is_active: false,
                 last_used: 0,
                 timestamp: now(),
@@ -4009,7 +4220,7 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let mut r = Reply::new();
     r.ok("user.mask_added");
     r.kv("name", &target_name);
-    r.kv("mask", &pmask);
+    r.kv("mask", pmask);
     r.kvi("masks", user_mask_count(state, &target_uuid));
     r.kvi("peers", linked_peer_count(state));
     r.kvi("bots", local_bot_count(state));
@@ -4017,10 +4228,7 @@ fn add_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
 }
 
 fn del_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
-    // sscanf("%63[^|]|%255s") < 2, or a third field (C: a second '|')
-    let f = split_fields(payload, 3);
-    let mask = f.get(1).and_then(|m| scan_word(m, MAX_MASK_LEN - 1));
-    if f.len() != 2 || !scan_ok(f[0], 63) || mask.is_none() {
+    let Some((pname, pmask)) = mask_fields(payload) else {
         return admin_err(
             state,
             ci,
@@ -4028,11 +4236,9 @@ fn del_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
             "say which user and mask",
             Some("user mask del <name> <mask>"),
         );
-    }
-    let pname = f[0].to_string();
-    let pmask = mask.unwrap_or_default();
-    let Some(ui) = user_by_name(state, &pname) else {
-        let m = format!("no user called \"{}\"", trunc_string(&pname, 64));
+    };
+    let Some(ui) = user_by_name(state, pname) else {
+        let m = format!("no user called \"{}\"", trunc_string(pname, 64));
         return admin_err(state, ci, "user.not_found", &m, Some("user list"));
     };
     let target_uuid = state.user_records[ui].uuid.clone();
@@ -4040,7 +4246,7 @@ fn del_usermask(state: &mut HubState, ci: usize, payload: &str) -> bool {
     let Some(mi) = state
         .mask_records
         .iter()
-        .position(|m| m.is_active && m.uuid == target_uuid && m.mask.eq_ignore_ascii_case(&pmask))
+        .position(|m| m.is_active && m.uuid == target_uuid && m.mask.eq_ignore_ascii_case(pmask))
     else {
         let m = format!("{} has no such mask", trunc_string(&target_name, 64));
         return admin_err(
@@ -4075,20 +4281,30 @@ fn set_userkey(state: &mut HubState, ci: usize, payload: &str) -> bool {
     // Payload: name|pubkey_b64 — replace a user's key (rotation, a lost key,
     // or giving a legacy keyless user one).  UUID, masks and history stay;
     // the old key stops working for the console and every bot at sync speed.
-    // sscanf("%63[^|]|%89s") < 2
-    let f = split_fields(payload, 2);
-    let key = f.get(1).and_then(|k| scan_word(k, COMBINED_KEY_B64 + 1));
-    if f.len() < 2 || !scan_ok(f[0], 63) || key.is_none() {
-        return admin_err(
-            state,
-            ci,
-            "user.usage",
-            "say which user and the key",
-            Some("user set <name> key <key>"),
-        );
-    }
-    let pname = f[0].to_string();
-    let ppub = key.unwrap_or_default();
+    const CAPS: [usize; 2] = [64, COMBINED_KEY_B64 + 2];
+    let f = match wire_fields_exact(payload, &CAPS, 2) {
+        Ok(f) => f,
+        Err(Exact::TooLong(i)) => {
+            return too_long_err(
+                state,
+                ci,
+                if i == 0 { "name" } else { "key" },
+                CAPS[i],
+                "user set <name> key <key>",
+            );
+        }
+        Err(Exact::Usage) => {
+            return admin_err(
+                state,
+                ci,
+                "user.usage",
+                "say which user and the key",
+                Some("user set <name> key <key>"),
+            );
+        }
+    };
+    let pname = f[0].clone();
+    let ppub = f[1].clone();
     let Some(praw) = crypto::pubkey_b64_decode(&ppub) else {
         return admin_err(
             state,
@@ -4280,6 +4496,16 @@ fn add_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
             None,
         );
     }
+    if key.starts_with(':') {
+        // a leading colon is read as the trailing parameter on IRC
+        return admin_err(
+            state,
+            ci,
+            "channel.bad_key",
+            "a channel key does not start with a colon",
+            None,
+        );
+    }
     let old = chan_active_key(state, &chan);
     let existed = old.is_some();
     let old_key = zeroize::Zeroizing::new(old.unwrap_or_default());
@@ -4318,8 +4544,10 @@ fn del_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
             Some("channel del <#chan>"),
         );
     }
-    // HL3-5: no junk tombstone
-    if !chan_name_valid(payload) {
+    // HL3-5: no junk tombstone; but a stored channel 2.5.6 accepted (one with
+    // ':') can still be deleted: only adding stays refused
+    let existed = chan_active_key(state, payload).is_some();
+    if !existed && !chan_name_valid(payload) {
         return admin_err(
             state,
             ci,
@@ -4328,7 +4556,6 @@ fn del_channel(state: &mut HubState, ci: usize, payload: &str) -> bool {
             Some("channel del #name"),
         );
     }
-    let existed = chan_active_key(state, payload).is_some();
     // One stamp past the channel's c|, C| and every B| line, so the delete
     // beats all of them: the settings and bans go with the channel.
     let t = storage::chan_del_stamp(state, payload);
@@ -4543,6 +4770,9 @@ fn mf_parse_modes(modes: &str, args: &[String]) -> Result<MfModes, &'static str>
                 ai += 1;
                 if k.is_empty() || k.len() > 30 {
                     return Err("a key is 1-30 bytes");
+                }
+                if k.starts_with(':') {
+                    return Err("a key does not start with a colon");
                 }
                 if k.bytes().any(|b| b <= 0x20 || b == b',' || b == 0x7f) {
                     return Err("a key has no spaces, commas or control characters");
@@ -5010,13 +5240,19 @@ fn admin_cron_set(state: &mut HubState, ci: usize, payload: &str) -> bool {
         wire_field(payload, 1, 80),
         wire_field(payload, 2, 8),
     );
-    let (Some(prod), Some(target), Some(val)) = (prod, target, val) else {
+    let is_hub = prod.as_deref() == Some("hubcron");
+    let word = if is_hub {
+        "hub set cron <global|#|uuid|name> <on|off>"
+    } else {
+        "bot set cron <global|nick|uuid> <on|off>"
+    };
+    let (Some(_), Some(target), Some(val)) = (prod, target, val) else {
         return admin_err(
             state,
             ci,
             "cron.usage",
             "cron takes a node, or global, and on or off",
-            Some("bot set cron <global|nick> <on|off>"),
+            Some(word),
         );
     };
     if val != "on" && val != "off" {
@@ -5025,17 +5261,11 @@ fn admin_cron_set(state: &mut HubState, ci: usize, payload: &str) -> bool {
             ci,
             "cron.usage",
             "cron takes a node, or global, and on or off",
-            Some("bot set cron <global|nick> <on|off>"),
+            Some(word),
         );
     }
-    let is_hub = prod == "hubcron";
     let kind = if is_hub { 'h' } else { 'b' };
     let on = val == "on";
-    let word = if is_hub {
-        "hub set cron <global|#|uuid|name> <on|off>"
-    } else {
-        "bot set cron <global|nick|uuid> <on|off>"
-    };
     let mut r = Reply::new();
     if target.eq_ignore_ascii_case("global") {
         let name = if is_hub { "hubcron" } else { "botcron" };
@@ -5461,6 +5691,44 @@ fn pool_rec_kv(r: &mut Reply, s: &crate::pool_rec::PoolSrv) {
     }
 }
 
+/// A server's TLS setting and what the bots last saw of its certificate
+/// (2.5.7).  tls is verify | noverify | off | checking (no J| record on the
+/// TLS port: TLS, any certificate, the result reported).  C `pool_tls_kv`.
+fn pool_tls_kv(r: &mut Reply, state: &HubState, s: &crate::pool_rec::PoolSrv) {
+    let v = crate::pool::tls_view(state, s);
+    r.kv(
+        "tls",
+        if v.checking {
+            "checking"
+        } else {
+            crate::pool_rec::tls_mode_name(v.mode)
+        },
+    );
+    r.kv(
+        "tls_by",
+        if v.have {
+            if v.by_auto { "auto" } else { "admin" }
+        } else {
+            ""
+        },
+    );
+    r.kv("tls_last", v.last);
+    if !v.reason.is_empty() {
+        r.kv("tls_reason", &v.reason);
+    }
+    if !v.names.is_empty() {
+        r.kv("tls_names", &v.names);
+    }
+    if v.last_at != 0 {
+        r.kvi("tls_at", v.last_at);
+    }
+    if v.first_ok != 0 {
+        r.kvi("tls_ok_since", v.first_ok);
+    }
+    r.kvb("tls_bad_seen", v.bad_seen);
+    r.kvb("needs_tls", v.needs);
+}
+
 fn pool_effects(state: &mut HubState, ci: usize, r: &mut Reply) -> bool {
     r.kvi("bots", local_bot_count(state));
     r.kvi("peers", linked_peer_count(state));
@@ -5590,33 +5858,46 @@ fn admin_network(state: &mut HubState, ci: usize, payload: &str) -> bool {
         return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
     // 2.5.6: a host name is looked up first (the join runs again then)
-    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_NETWORK, payload, &ip) {
+    if let Some(done) = addr_lookup_gate(state, ci, CMD_ADMIN_NETWORK, payload, &ip, None) {
         return done;
     }
     if let Err(e) = peer_add(state, &ip, port, &uuid, &name, &key) {
         return admin_err(state, ci, e.code, &e.msg, e.hint);
     }
-    // the synced store goes: what the network holds replaces it on the
-    // first full sync, and nothing made here leaks into it
+    network_join_forget(state, &hex);
+    if !crate::config::write(state) {
+        state.config_dirty = true; // retried by the main loop
+    }
+    r.ok("network.join");
+    r.kv("id", &hex);
+    r.kv("via", if name.is_empty() { &ip } else { &name });
+    r.kvi("port", i64::from(port));
+    send_reply(state, ci, &mut r)
+}
+
+/// The synced store goes on a network join: what the network holds replaces
+/// it on the first full sync, and nothing made here leaks into it.
+fn network_join_forget(state: &mut HubState, hex: &str) {
     state.global_entries.clear();
     crate::storage::global_reindex(state);
+    // what the bots said of a server's certificate belonged to the old pool
+    crate::pool::tls_reset(state);
     state.chan_learned.clear();
     state.user_records.clear();
     state.mask_records.clear();
     state.uflag_records.clear();
     state.uchan_records.clear();
     state.cron_recs.clear();
+    // hs| values and stamps (the old network's must not win in the new one),
+    // gx| entries with their tombstones, and the old network's upgrade runs
+    crate::revoke::gsettings_reset(state);
+    state.gacl.clear();
+    state.uhist.clear();
     state.opt_flags.clear();
     state.opt_flags_ts = 0;
     state.bot_cron_ts = 0;
     state.hub_cron_ts = 0;
-    crate::netid::join_reset(state, &hex);
-    crate::config::write(state);
-    r.ok("network.join");
-    r.kv("id", &hex);
-    r.kv("via", if name.is_empty() { &ip } else { &name });
-    r.kvi("port", i64::from(port));
-    send_reply(state, ci, &mut r)
+    crate::netid::join_reset(state, hex);
 }
 
 fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
@@ -5690,6 +5971,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
             r.rec("server");
             pool_rec_kv(&mut r, s);
+            pool_tls_kv(&mut r, state, s);
             r.kvi("up", up);
             r.kvi("connecting", conn);
             r.kvi("assigned", crate::pool::order_first_count(state, &s.uuid));
@@ -5989,6 +6271,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
         r.kvi("pace", i64::from(net.pace_gap));
         if state.rebalance.active {
             r.kvi("moved", state.rebalance.moved);
+            r.kvi("queued", state.rebalance.queued);
             r.kvi("waves", state.rebalance.waves);
         }
         return send_reply(state, ci, &mut r);
@@ -6005,7 +6288,9 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
 
     if sub == "add" {
-        let Some((host, port)) = crate::pool_rec::hostport_parse(&what) else {
+        let Some((host, port)) = crate::pool_rec::hostport_parse(&what)
+            .filter(|(h, _)| crate::pool_rec::host_dialable(h))
+        else {
             return admin_err(
                 state,
                 ci,
@@ -6014,12 +6299,12 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 Some("server add irc.example.net:6697"),
             );
         };
-        if !kv.is_empty() && !pool_kv_known(&kv, "weight max") {
+        if !kv.is_empty() && !pool_kv_known(&kv, "weight max tls") {
             return admin_err(
                 state,
                 ci,
                 "pool.usage",
-                "server add <host[:port]> [weight=<1-100>] [max=<0-100>]",
+                "server add <host[:port]> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>]",
                 Some("help server add"),
             );
         }
@@ -6058,6 +6343,23 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 }
             }
         }
+        // 2.5.7: no tls= means off, on every port, 6697 too; the answer says so
+        let tls_val = pool_kv(&kv, "tls", 16);
+        let tmode = match &tls_val {
+            Some(v) => match crate::pool_rec::tls_mode_parse(v) {
+                Some(m) => m,
+                None => {
+                    return admin_err(
+                        state,
+                        ci,
+                        "pool.bad_value",
+                        "tls is verify, noverify or off",
+                        Some("help server add"),
+                    );
+                }
+            },
+            None => crate::pool_rec::PoolTlsMode::Off,
+        };
         s.state = PoolState::Ok;
         if !crate::pool::srv_put(state, &s) {
             return admin_err(
@@ -6069,8 +6371,17 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             );
         }
         crate::pool::strikes_clear(state, &s.uuid);
+        if !crate::pool::tls_admin(state, &s.uuid, tmode) {
+            crate::hlog_warning!(
+                "[POOL] Could not store the TLS setting of server {}:{}\n",
+                s.host,
+                s.port
+            );
+        }
         r.ok("pool.added");
         pool_rec_kv(&mut r, &s);
+        pool_tls_kv(&mut r, state, &s);
+        r.kvb("tls_default", tls_val.is_none());
         r.kvb("revived", have);
         return pool_effects(state, ci, &mut r);
     }
@@ -6086,15 +6397,67 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
     };
 
     if sub == "set" {
-        if kv.is_empty() || !pool_kv_known(&kv, "weight max enabled port force") {
+        if kv.is_empty() || !pool_kv_known(&kv, "weight max enabled port force tls tlsyes") {
             return admin_err(
                 state,
                 ci,
                 "pool.usage",
-                "server set <host[:port]|uuid> [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]",
+                "server set <host[:port]|uuid> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]",
                 Some("help server set"),
             );
         }
+        let tls_val = pool_kv(&kv, "tls", 16);
+        let tmode = match &tls_val {
+            Some(v) => match crate::pool_rec::tls_mode_parse(v) {
+                Some(m) => m,
+                None => {
+                    return admin_err(
+                        state,
+                        ci,
+                        "pool.bad_value",
+                        "tls is verify, noverify or off",
+                        Some("help server set"),
+                    );
+                }
+            },
+            None => crate::pool_rec::PoolTlsMode::Off,
+        };
+        let tls_given = tls_val.is_some();
+        if tls_given
+            && tmode == crate::pool_rec::PoolTlsMode::Verify
+            && !kv.contains("force=1")
+            && !kv.contains("tlsyes=1")
+        {
+            // the last check of this server's certificate failed: verify would
+            // refuse every bot (the console asks y/N first and then says tlsyes=1:
+            // its own word, so the answer never also forces enabled=off)
+            let tv = crate::pool::tls_view(state, &s);
+            if tv.last == "bad" || tv.last == "err" {
+                let msg = trunc_string(
+                    &format!(
+                        "the last certificate check of {}:{} failed ({}): with verify no bot can connect to it",
+                        crate::cstr::trunc(&s.host, 120),
+                        s.port,
+                        if tv.reason.is_empty() {
+                            "no reason given"
+                        } else {
+                            &tv.reason
+                        }
+                    ),
+                    320,
+                );
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.tls_failed",
+                    &msg,
+                    Some("fix the certificate, or repeat with force"),
+                );
+            }
+        }
+        let s_changed = ["weight", "max", "enabled"]
+            .iter()
+            .any(|k| pool_kv(&kv, k, 16).is_some());
         let mut port = s.port;
         if let Some(v) = pool_kv(&kv, "port", 16) {
             match pool_num(&v, 1, 65535) {
@@ -6194,6 +6557,23 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                     Some("server del one first"),
                 );
             }
+            // the TLS setting moves with the entry, stored before the old entry
+            // goes: an automatic one is stamped past any record already held for
+            // the new port (a deletion mark there beats the oldest stamp), an
+            // admin one now; tls= in the same line wins.  If the store refuses,
+            // undo the add.
+            if !crate::pool::tls_move(state, &s.uuid, &n.uuid, tls_given, tmode) {
+                let mut undo = n.clone();
+                undo.deleted = true;
+                crate::pool::srv_put(state, &undo);
+                return admin_err(
+                    state,
+                    ci,
+                    "pool.bad_value",
+                    "the TLS setting could not be moved to the new port; nothing changed",
+                    Some("try again, or set tls= in the same command"),
+                );
+            }
             let mut old = s.clone();
             old.deleted = true;
             if !crate::pool::srv_put(state, &old) {
@@ -6207,6 +6587,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             }
             crate::pool::strikes_clear(state, &old.uuid);
             crate::pool::strikes_clear(state, &n.uuid);
+            crate::pool::tls_forget(state, &old.uuid);
             crate::hlog_info!(
                 "[POOL] Server {}:{} moved to port {} by {}\n",
                 s.host,
@@ -6216,10 +6597,11 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             );
             r.ok("pool.set");
             pool_rec_kv(&mut r, &n);
+            pool_tls_kv(&mut r, state, &n);
             r.kvi("was_port", i64::from(s.port));
             return pool_effects(state, ci, &mut r);
         }
-        if !crate::pool::srv_put(state, &s) {
+        if s_changed && !crate::pool::srv_put(state, &s) {
             return admin_err(
                 state,
                 ci,
@@ -6228,9 +6610,28 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 None,
             );
         }
+        if tls_given && !crate::pool::tls_admin(state, &s.uuid, tmode) {
+            return admin_err(
+                state,
+                ci,
+                "pool.bad_value",
+                "the TLS setting could not be stored",
+                None,
+            );
+        }
         r.ok("pool.set");
         pool_rec_kv(&mut r, &s);
+        pool_tls_kv(&mut r, state, &s);
         return pool_effects(state, ci, &mut r);
+    }
+
+    if sub == "tlscheck" {
+        // the console's read before `server set ... tls=verify`: what the last
+        // certificate check said
+        r.ok("pool.tlscheck");
+        pool_rec_kv(&mut r, &s);
+        pool_tls_kv(&mut r, state, &s);
+        return send_reply(state, ci, &mut r);
     }
 
     if sub == "clear" {
@@ -6291,6 +6692,7 @@ fn admin_pool(state: &mut HubState, ci: usize, payload: &str) -> bool {
             );
         }
         crate::pool::strikes_clear(state, &s.uuid);
+        crate::pool::tls_forget(state, &s.uuid); // its TLS setting goes with it (a tombstone)
         r.ok("pool.removed");
         pool_rec_kv(&mut r, &s);
         r.kvb("last", last);
@@ -6352,15 +6754,17 @@ fn admin_ban(state: &mut HubState, ci: usize, payload: &str) -> bool {
     }
     let mut r = Reply::new();
     if list {
-        let b = modes::ban_list(
+        let mut b = modes::ban_list(
             state,
             if chan.is_empty() { None } else { Some(&cname) },
-            MF_BANS_LIST_MAX,
+            MF_BANS_LIST_MAX + 1,
         );
+        let truncated = b.len() > MF_BANS_LIST_MAX;
+        b.truncate(MF_BANS_LIST_MAX);
         r.ok("ban.list");
         r.kv("chan", if chan.is_empty() { "" } else { &cname });
         r.kvi("count", b.len() as i64);
-        r.kvb("truncated", b.len() >= MF_BANS_LIST_MAX);
+        r.kvb("truncated", truncated);
         for x in &b {
             r.rec("ban");
             r.kv("chan", &x.chan);
@@ -6454,6 +6858,39 @@ fn admin_ban(state: &mut HubState, ci: usize, payload: &str) -> bool {
         r.kv("why", "too many channel requests in flight");
     }
     send_reply(state, ci, &mut r)
+}
+
+/// 2.5.7: with this hub's clock off from most of its linked hubs, the console
+/// changes nothing that replicates with a stamp: every such record would carry
+/// a time the other hubs refuse (300 s past theirs) or lose to (behind theirs).
+/// The set is `admin_cmd_mutates_config` (what writes the replicated store)
+/// less what repairs the hub, plus the stamped changes that list leaves out:
+///   allowed, though they write: network join (wipes the store, takes the
+///   network's), hub add/del/set key/set address, hub key set/regen: local
+///   peer config and the hub's own key, no stamped record -- how a hub's links
+///   are put right.
+///   refused, though not in that list: option set (opt| is stamped), bot move,
+///   upgrade start/continue/keep (a run's stamps, uhist `started`).
+///   always allowed: every read, upgrade abort/forget, hub name/bind/log/ssh
+///   settings, allow/deny lists (local forms), flood clear, op/invite/kick
+///   (runtime channel actions, no record), bot resync, hub sync.
+pub(crate) fn clock_gated_cmd(cmd: u8, payload: &str) -> bool {
+    match cmd {
+        CMD_ADMIN_NETWORK
+        | CMD_ADMIN_ADD_PEER
+        | CMD_ADMIN_DEL_PEER
+        | CMD_ADMIN_SET_PEER_PUBKEY
+        | CMD_ADMIN_SET_PEER_ADDR
+        | CMD_ADMIN_SET_PUBKEY
+        | CMD_ADMIN_REGEN_KEYS => false,
+        CMD_ADMIN_SET_OPT_FLAGS | CMD_ADMIN_BOT_MOVE | CMD_ADMIN_UPGRADE_NET => true,
+        // continue and keep change what a run or its history holds; abort and
+        // forget end or drop it and stay open
+        CMD_ADMIN_UPGRADE_STATUS => {
+            crate::cstr::eq_ic(payload, "continue") || payload.starts_with("keep|")
+        }
+        _ => upgrade::admin_cmd_mutates_config(cmd) && mf_payload_mutates(cmd, payload),
+    }
 }
 
 /// While an upgrade holds the config still, only the changing forms of the
@@ -6678,7 +7115,7 @@ fn user_access(state: &mut HubState, ci: usize, payload: &str) -> bool {
                     state,
                     ci,
                     "user.bad_flags",
-                    "flags are +a (full admin) or letters from bchou; +x-y changes some",
+                    "flags are +a (full admin) or letters from bchosu; +x-y changes some",
                     Some("+a, +chu, +b-u · help user set lists the flags"),
                 );
             }
@@ -6981,15 +7418,20 @@ fn upgrade_status_cmd(state: &mut HubState, ci: usize, payload: &str) -> bool {
                 )
             })
             .count() as i64;
-        let moved = if run { moved } else { 0 };
+        let mut moved = if run { moved } else { 0 };
         let id = if run {
             state.upgrade.id.clone()
         } else {
             String::new()
         };
         let admin_fd = state.clients[ci].fd;
+        // Only the nodes that had moved and were sent an ABORT are "rolling
+        // back": a node behind a lost link got none, a node still staging has
+        // nothing to undo, and no node has reported yet.
         if run {
-            upgrade::abort(state, "aborted by admin");
+            moved = upgrade::abort(state, "aborted by admin") as i64;
+        } else {
+            upgrade::cancel_own_wait(state, crate::cstr::now(), "aborted by admin");
         }
         if state.plan.active {
             upgrade::plan_stop(
@@ -6999,6 +7441,7 @@ fn upgrade_status_cmd(state: &mut HubState, ci: usize, payload: &str) -> bool {
         }
         let told = upgrade::cancel_flood(state);
         upgrade::plan_cancelled(state, crate::cstr::now());
+        upgrade::start_wait_cancel(state, 0);
         let Some(ci) = refind(state, admin_fd) else {
             return false;
         };
@@ -7061,7 +7504,7 @@ fn upgrade_status_cmd(state: &mut HubState, ci: usize, payload: &str) -> bool {
             ci,
             "upg.usage",
             "unknown upgrade request",
-            Some("upgrade status · releases · history · keep · abort · forget"),
+            Some("upgrade status · releases · history · keep · continue · abort · forget"),
         );
     }
     let mut r = Reply::new();
@@ -7103,6 +7546,32 @@ fn stats_load(state: &HubState, r: &mut Reply) {
         r.kvu("bad", p.c_dbad);
         r.kvu("storms", p.c_dstorms);
         r.kvu("views", p.c_dviews);
+    }
+    // 2.5.7 clock check: each linked hub's clock against ours (clock.rs).
+    {
+        let rf = crate::clock::refused(state);
+        if rf.linked > 0 {
+            r.rec("clock");
+            r.kvb("refused", rf.refused);
+            r.kvi("known", rf.known as i64);
+            r.kvi("linked", rf.linked as i64);
+            if rf.known > 0 {
+                r.kvi("mid_ms", rf.mid_ms);
+            }
+            for (ci, c) in state.clients.iter().enumerate() {
+                if c.typ != ClientType::Hub || !crate::presence2::digest_keepalive(state, c) {
+                    continue;
+                }
+                r.rec("skew");
+                r.kv("who", &state.who_client(ci));
+                r.kvb("known", c.skew.known);
+                r.kvi("samples", c.skew.n as i64);
+                if c.skew.known {
+                    r.kvi("ms", c.skew.med_ms);
+                }
+                r.kvb("warn", c.skew.warned);
+            }
+        }
     }
     let t = now();
     let (mut bots, mut peers, mut consoles, mut authing) = (0i64, 0i64, 0i64, 0i64);
@@ -7261,6 +7730,7 @@ pub(crate) fn upgrade_start(
                 rc,
                 admin_fd: state.clients[ci].fd,
                 admin_serial: state.clients[ci].conn_serial,
+                asked: crate::cstr::now(),
                 payload: payload.to_string(),
             };
             return true;
@@ -7399,6 +7869,39 @@ pub fn handle_admin_command(
             "the config is frozen while an upgrade runs",
             Some("upgrade status; a stale freeze is lifted with option set"),
         );
+    }
+
+    // 2.5.7: a clock off from most linked hubs refuses the changes that carry
+    // a replicated stamp (clock_gated_cmd), with the reason and the fix.
+    if clock_gated_cmd(cmd, payload) {
+        let rf = crate::clock::refused(state);
+        if rf.refused {
+            // the peers' view of us: its negative
+            let sp = crate::clock::span_text(rf.mid_ms);
+            crate::hlog_warning!(
+                "[CLOCK] Refused admin command 0x{:02x}: this hub's clock is off\n",
+                cmd
+            );
+            let msg = format!(
+                "this hub's clock is about {sp} {} the hubs it is linked to ({} of {} measured, \
+                 most off by more than {} s): a change made now would carry a time they refuse \
+                 or ignore",
+                if rf.mid_ms > 0 { "behind" } else { "ahead of" },
+                rf.known,
+                rf.linked,
+                SKEW_REFUSE_MS / 1000
+            );
+            return admin_err(
+                state,
+                ci,
+                "clock.skew",
+                &msg,
+                Some(
+                    "set this host's clock (ntp/chrony), then retry; views, hub settings, hub \
+                     and network commands and upgrade abort still work",
+                ),
+            );
+        }
     }
 
     match cmd {
@@ -7549,12 +8052,12 @@ pub fn handle_admin_command(
                 nick = presence::bot_nick_from_config(state, &target);
             }
             let admin_fd = state.clients[ci].fd;
-            let here = client::cfg_resync_local(state, &target);
+            let (matched, here) = client::cfg_resync_local(state, &target);
             let id = opflow::generate_request_id();
             opflow::forward_seen_check_and_add(state, &id);
             let fwd = format!("{id}|{}|{target}", crate::cstr::now());
             // A bot connected here needs no other hub; all, or one elsewhere, floods.
-            let told = if all || here == 0 {
+            let told = if all || matched == 0 {
                 client::cfg_resync_flood(state, None, &fwd)
             } else {
                 0
@@ -7566,6 +8069,15 @@ pub fn handle_admin_command(
             let Some(ci) = refind(state, admin_fd) else {
                 return false;
             };
+            if !all && matched > 0 && here == 0 {
+                return admin_err(
+                    state,
+                    ci,
+                    "bot.resync_not_queued",
+                    "the bot is on this hub, but no config could be queued to it now",
+                    Some("try again in a few seconds"),
+                );
+            }
             let mut r = Reply::new();
             r.ok("bot.resync");
             r.kv("uuid", if all { "all" } else { &target });
@@ -7589,6 +8101,8 @@ pub fn handle_admin_command(
             }
             let nick = presence::bot_nick_from_config(state, payload);
             let admin_fd = state.clients[ci].fd;
+            // Taken from the target's own session, before the delete retires it.
+            let was_online = bot_session_here(state, payload);
             let Some(del_ts) = storage::delete(state, payload) else {
                 return admin_err(
                     state,
@@ -7601,7 +8115,7 @@ pub fn handle_admin_command(
             // The tombstone put it on the revoke list (storage::update_entry).
             // Connected here: told to wipe its config and exit; a hub that
             // holds it does the same when this delete reaches it.
-            let was_online = auth::retire_revoked_bots(state) > 0;
+            auth::retire_revoked_bots(state);
             // Peers store the same tombstone (same stamp); every bot gets a
             // config that no longer lists the deleted bot and ends in the T|
             // marker, so it drops the bot from its trusted list (no more ~B2
@@ -7627,7 +8141,7 @@ pub fn handle_admin_command(
 
         CMD_ADMIN_SYNC_MESH => {
             let full_sync = mesh::generate_sync_packet(state);
-            mesh::broadcast_sync_to_peers(state, &full_sync, -1);
+            let ok_fds = mesh::broadcast_sync_report(state, &full_sync, -1);
             let records = full_sync.bytes().filter(|&b| b == b'\n').count() as i64;
             let mut r = Reply::new();
             r.ok("mesh.synced");
@@ -7639,7 +8153,9 @@ pub fn handle_admin_command(
                 r.kvi("n", i as i64 + 1);
                 opt(&mut r, "uuid", &p.uuid);
                 opt(&mut r, "name", &p.friendly_name);
-                r.kvb("sent", peer_client(state, p).is_some());
+                let sent =
+                    peer_client(state, p).is_some_and(|c| ok_fds.contains(&state.clients[c].fd));
+                r.kvb("sent", sent);
             }
             send_reply(state, ci, &mut r)
         }
@@ -7865,7 +8381,7 @@ pub fn handle_admin_command(
                         Some("hub purge <now|days>"),
                     );
                 };
-                cutoff = t - (udays as i64) * 86400;
+                cutoff = (t - (udays as i64) * 86400).max(1); // 0 means everything, a negative one a malformed PURGE|
                 days = udays;
             }
             let admin_fd = state.clients[ci].fd;
@@ -7875,17 +8391,28 @@ pub fn handle_admin_command(
             let Some(ci) = refind(state, admin_fd) else {
                 return false;
             };
-            if !sent {
+            let Some(sent) = sent else {
                 let m = format!(
                     "purged {purged_count} tombstones here, but the purge could not be sent to peers"
                 );
                 return admin_err(state, ci, "tomb.not_sent", &m, None);
-            }
+            };
             let mut r = Reply::new();
             r.ok("tomb.purged");
             r.kvi("count", i64::from(purged_count));
             r.kvi("days", days as i64);
-            r.kvi("peers", linked_peer_count(state));
+            r.kvi("peers", i64::from(sent.linked));
+            r.kvi("queued", i64::from(sent.queued));
+            r.kvi("held", i64::from(sent.held));
+            if sent.queued + sent.held < sent.linked {
+                crate::hlog_warning!(
+                    "[PURGE] Purge reached {} of {} linked hub(s); {} wait for their version, {} could not be queued\n",
+                    sent.queued,
+                    sent.linked,
+                    sent.held,
+                    sent.linked - sent.queued - sent.held
+                );
+            }
             // the tomb| records the purge collected, after the result line
             let mut all = r.text().to_string();
             let t = tombs.text();
@@ -8129,16 +8656,32 @@ pub fn handle_admin_command(
         }
 
         CMD_ADMIN_SET_OPT_FLAGS => {
-            // Payload: a bare flag string ([a-zA-Z0-9]+), or empty to clear.
+            // Only a zero-length frame clears the flags.
             let mut dedup = String::new();
-            for c in payload
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .take(MAX_OPT_FLAGS)
-            {
-                if !dedup.contains(c) && dedup.len() < MAX_OPT_FLAGS {
-                    dedup.push(c);
+            for &byte in &raw[..raw_len] {
+                if !byte.is_ascii_alphanumeric() {
+                    return admin_err(
+                        state,
+                        ci,
+                        "option.bad_flags",
+                        "flags must be ASCII letters or digits",
+                        Some("option set <flags|->"),
+                    );
                 }
+                let flag = char::from(byte);
+                if dedup.contains(flag) {
+                    continue;
+                }
+                if dedup.len() == MAX_OPT_FLAGS {
+                    return admin_err(
+                        state,
+                        ci,
+                        "option.bad_flags",
+                        "at most 32 distinct flags",
+                        Some("option set <flags|->"),
+                    );
+                }
+                dedup.push(flag);
             }
             let old = std::mem::replace(&mut state.opt_flags, dedup);
             // Past the previous stamp: a set and a clear in the same second
@@ -8177,11 +8720,24 @@ pub fn handle_admin_command(
             let name = (payload != "*").then_some(payload);
             list_users(state, ci, "user.show", None, name)
         }
-        CMD_ADMIN_ADD_ADMIN => add_user_record(state, ci, payload, 'a'),
-        CMD_ADMIN_ADD_OPER_RECORD => add_user_record(state, ci, payload, 'o'),
+        CMD_ADMIN_ADD_ADMIN | CMD_ADMIN_ADD_OPER_RECORD => {
+            let payload = if raw.contains(&0) { "" } else { payload };
+            add_user_record(
+                state,
+                ci,
+                payload,
+                if cmd == CMD_ADMIN_ADD_ADMIN { 'a' } else { 'o' },
+            )
+        }
         CMD_ADMIN_DEL_ADMIN | CMD_ADMIN_DEL_OPER_RECORD => del_user_record(state, ci, payload),
-        CMD_ADMIN_ADD_USERMASK => add_usermask(state, ci, payload),
-        CMD_ADMIN_DEL_USERMASK => del_usermask(state, ci, payload),
+        CMD_ADMIN_ADD_USERMASK | CMD_ADMIN_DEL_USERMASK => {
+            let payload = if raw.contains(&0) { "" } else { payload };
+            if cmd == CMD_ADMIN_ADD_USERMASK {
+                add_usermask(state, ci, payload)
+            } else {
+                del_usermask(state, ci, payload)
+            }
+        }
         CMD_ADMIN_SET_USERKEY => set_userkey(state, ci, payload),
         CMD_ADMIN_USER_ACCESS => user_access(state, ci, payload),
 
@@ -8221,6 +8777,703 @@ mod sendq_tests {
         assert_eq!(
             mf_value_hint("sendq", "sendq"),
             "sendq takes B:I (B 1-100 lines, I 0-10000 ms)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod admin_input_tests {
+    fn console_state() -> HubState {
+        let mut state = HubState::new();
+        let mut c = crate::state::HubClient::new_detached(1, "local", 16);
+        c.typ = ClientType::Admin;
+        c.internal = true;
+        c.console = Some(Box::new(console::ConsoleLink::test_link()));
+        state.clients.push(c);
+        state
+    }
+
+    fn reply_text(state: &mut HubState) -> String {
+        state.clients[0].console.as_mut().unwrap().test_reply()
+    }
+
+    /// 2026-12-22 MEDIUM (hub_logic.c:17067): `upgrade abort` typed on a console
+    /// cancels a start still waiting for its roll call and tells that console.
+    #[test]
+    fn local_abort_cancels_a_waiting_start() {
+        let _g = crate::config::NoSave::new();
+        let mut state = console_state();
+        let mut w = crate::state::HubClient::new_detached(2, "local", 16);
+        w.typ = ClientType::Admin;
+        w.internal = true;
+        w.conn_serial = 7;
+        w.console = Some(Box::new(console::ConsoleLink::test_link()));
+        state.clients.push(w);
+        state.upg_start_wait = crate::state::UpgStartWait {
+            active: true,
+            admin_fd: 2,
+            admin_serial: 7,
+            asked: crate::cstr::now(),
+            ..Default::default()
+        };
+        assert!(upgrade_status_cmd(&mut state, 0, "abort"));
+        assert!(!state.upg_start_wait.active);
+        let said = state.clients[1].console.as_mut().unwrap().test_reply();
+        assert!(said.contains("upg.start_cancelled"), "{said}");
+        assert!(reply_text(&mut state).starts_with("ok|upg.abort_sent"));
+    }
+
+    /// DL-19: a stored channel with ':' (2.5.6 accepted it) can be deleted; adding one
+    /// and a tombstone for an unknown junk name stay refused.
+    #[test]
+    fn channel_with_colon_can_be_deleted() {
+        let _g = crate::config::NoSave::new();
+        let mut state = console_state();
+        assert!(chan_store(&mut state, "#a:b", ""));
+        assert!(chan_active_key(&state, "#a:b").is_some());
+        let n = state.global_entries.len();
+        assert!(add_channel(&mut state, 0, "#c:d"));
+        assert!(reply_text(&mut state).contains("channel.bad_name"));
+        assert!(chan_active_key(&state, "#c:d").is_none());
+        assert!(del_channel(&mut state, 0, "#nope:x"));
+        assert!(reply_text(&mut state).contains("channel.bad_name"));
+        assert_eq!(state.global_entries.len(), n);
+        assert!(del_channel(&mut state, 0, "#a:b"));
+        assert!(reply_text(&mut state).starts_with("ok|channel.removed"));
+        assert!(chan_active_key(&state, "#a:b").is_none());
+    }
+
+    #[test]
+    fn local_count_skips_replaced_session() {
+        let mut state = HubState::new();
+        for superseded in [true, false] {
+            let mut c = crate::state::HubClient::new_detached(1, "local", 16);
+            c.authenticated = true;
+            c.superseded = superseded;
+            c.id = "same".into();
+            state.clients.push(c);
+        }
+        assert_eq!(local_bot_count(&state), 1);
+        assert_eq!(local_bot_client(&state, "same"), Some(1));
+    }
+
+    #[test]
+    fn global_oper_uses_one_binding_slot() {
+        let mut state = console_state();
+        state
+            .uchan_records
+            .resize(MAX_HUB_CHAN_BINDS - 1, Default::default());
+        let (_, public) = crypto::generate_combined_keypair().unwrap();
+        let key = crypto::b64_encode(&public);
+        assert!(add_user_record(
+            &mut state,
+            0,
+            &format!("oper|{key}|n!u@h|*"),
+            'o'
+        ));
+        assert!(reply_text(&mut state).starts_with("ok|user.added"));
+        assert_eq!(state.uchan_records.len(), MAX_HUB_CHAN_BINDS);
+    }
+
+    #[test]
+    fn ban_list_reports_only_actual_truncation() {
+        let mut state = console_state();
+        for i in 0..601 {
+            state.global_entries.push(crate::state::ConfigEntry {
+                key: "B".into(),
+                value: format!("*|*!u@h{i}|0||admin|reason|add"),
+                timestamp: 1,
+                ..Default::default()
+            });
+            if i >= 598 {
+                assert!(admin_ban(&mut state, 0, "list"));
+                let reply = reply_text(&mut state);
+                assert!(reply.lines().next().unwrap().contains(&format!(
+                    "count={}|truncated={}",
+                    (i + 1).min(600),
+                    u8::from(i == 600)
+                )));
+                assert_eq!(
+                    reply.lines().filter(|l| l.starts_with("ban|")).count(),
+                    (i + 1).min(600)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flag_error_lists_all_partial_admin_flags() {
+        let mut state = console_state();
+        state.user_records.push(UserRecord {
+            uuid: "u".into(),
+            name: "admin".into(),
+            typ: 'a',
+            is_active: true,
+            ..Default::default()
+        });
+        assert!(user_access(&mut state, 0, "flags|admin|+z"));
+        let reply = reply_text(&mut state);
+        assert!(reply.contains(&format!(
+            "letters from {};",
+            USER_FLAG_LETTERS.trim_start_matches('a')
+        )));
+        assert!(add_user_record(&mut state, 0, "new|testkey|n!u@h|+z", 'a'));
+        assert!(reply_text(&mut state).contains(&format!(
+            "letters from {}",
+            USER_FLAG_LETTERS.trim_start_matches('a')
+        )));
+    }
+
+    #[test]
+    fn cron_usage_uses_product_hint() {
+        let mut state = console_state();
+        for payload in ["hubcron", "hubcron|global|bad"] {
+            assert!(admin_cron_set(&mut state, 0, payload));
+            let reply = reply_text(&mut state);
+            assert!(
+                reply.contains("hub set cron <global%7C#%7Cuuid%7Cname> <on%7Coff>"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_port_must_be_an_entire_bounded_decimal() {
+        for ip in ["127.0.0.1", "[::1]"] {
+            for fields in ["uuid:name:key", ":name:key"] {
+                for port in ["123x", "+123", "-1", "65536", "123 ", "00000000001"] {
+                    assert!(peer_payload_parse(&format!("{ip}:{port}:{fields}")).is_none());
+                }
+                assert_eq!(
+                    peer_payload_parse(&format!("{ip}:65535:{fields}"))
+                        .unwrap()
+                        .1,
+                    65535
+                );
+            }
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_mutations_before_changing_records() {
+        let mut state = HubState::new();
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        state.user_records.push(UserRecord {
+            uuid: uuid.to_string(),
+            name: "admin".to_string(),
+            typ: 'a',
+            is_active: true,
+            ..UserRecord::default()
+        });
+        assert!(access::uflag_put(&mut state, uuid, "a", 1));
+        let mut admin = crate::state::HubClient::new_detached(1, "local", 16);
+        admin.id = "ADMIN:admin".to_string();
+        state.clients.push(admin);
+        state.opt_flags = "old".to_string();
+        state.opt_flags_ts = 1;
+        let mask = format!("nick!u@{}", "x".repeat(248));
+        assert_eq!(mask.len(), MAX_MASK_LEN - 1);
+        state.mask_records.push(crate::state::MaskRecord {
+            uuid: uuid.to_string(),
+            mask: mask.clone(),
+            is_active: true,
+            last_used: 0,
+            timestamp: 1,
+        });
+        state.config_dirty = false;
+
+        for value in [
+            format!("admin|{mask}x"),
+            format!("admin|{mask} suffix"),
+            "admin|nick!u@host\textra".to_string(),
+        ] {
+            for cmd in [CMD_ADMIN_ADD_USERMASK, CMD_ADMIN_DEL_USERMASK] {
+                assert!(handle_admin_command(
+                    &mut state,
+                    0,
+                    cmd,
+                    &value,
+                    value.as_bytes(),
+                    value.len()
+                ));
+                assert_eq!(state.mask_records.len(), 1);
+                assert!(state.mask_records[0].is_active);
+                assert_eq!(state.mask_records[0].timestamp, 1);
+                assert!(!state.config_dirty);
+            }
+        }
+
+        for value in [
+            b"--".as_slice(),
+            b"A!",
+            b"\0",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
+        ] {
+            assert!(handle_admin_command(
+                &mut state,
+                0,
+                CMD_ADMIN_SET_OPT_FLAGS,
+                std::str::from_utf8(value).unwrap(),
+                value,
+                value.len()
+            ));
+            assert_eq!(state.opt_flags, "old");
+            assert_eq!(state.opt_flags_ts, 1);
+            assert!(!state.config_dirty);
+        }
+
+        let flags = format!("{}B", "A".repeat(MAX_OPT_FLAGS));
+        assert!(handle_admin_command(
+            &mut state,
+            0,
+            CMD_ADMIN_SET_OPT_FLAGS,
+            &flags,
+            flags.as_bytes(),
+            flags.len()
+        ));
+        assert_eq!(state.opt_flags, "AB");
+        assert!(state.opt_flags_ts > 1);
+        assert!(state.config_dirty);
+        let stamp = state.opt_flags_ts;
+        assert!(handle_admin_command(
+            &mut state,
+            0,
+            CMD_ADMIN_SET_OPT_FLAGS,
+            "",
+            b"",
+            0
+        ));
+        assert!(state.opt_flags.is_empty());
+        assert!(state.opt_flags_ts > stamp);
+    }
+
+    #[test]
+    fn validates_new_user_names_without_server_prefixes() {
+        for name in ["Admin", "legacy~name", "x#y", "x&y", &"x".repeat(63)] {
+            assert!(user_name_valid(name), "{name}");
+        }
+        for name in [
+            "",
+            "#admin",
+            "&oper",
+            "bad?",
+            "a b",
+            "a,b",
+            "é",
+            &"x".repeat(64),
+        ] {
+            assert!(!user_name_valid(name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::HubClient;
+
+    fn client(fd: i32, typ: ClientType, id: &str) -> HubClient {
+        let mut c = HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
+        c.typ = typ;
+        c.authenticated = true;
+        c.id = id.into();
+        c
+    }
+
+    #[test]
+    fn bot_move_flood_tells_eligible_from_queued() {
+        let mut state = HubState::new();
+        assert_eq!(
+            bot_move_mesh_flood(&mut state, None, CMD_BOT_MOVE_REQ, "x"),
+            (0, 0)
+        );
+        state.clients.push(client(40, ClientType::Hub, "h1"));
+        state.clients.push(client(41, ClientType::Hub, "h2"));
+        assert_eq!(
+            bot_move_mesh_flood(&mut state, None, CMD_BOT_MOVE_REQ, "x"),
+            (2, 2)
+        );
+        // A full queue is a failed send, not an absent link.
+        state.clients[0].out_total_bytes = MAX_QUEUED_BYTES_PER_PEER;
+        state.clients[1].out_total_bytes = MAX_QUEUED_BYTES_PER_PEER;
+        assert_eq!(
+            bot_move_mesh_flood(&mut state, None, CMD_BOT_MOVE_REQ, "x"),
+            (2, 0)
+        );
+        assert_eq!(
+            bot_move_mesh_flood(&mut state, Some(0), CMD_BOT_MOVE_REQ, "x"),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn bot_session_here_is_the_targets_own_session() {
+        let mut state = HubState::new();
+        state.clients.push(client(40, ClientType::Bot, "other"));
+        assert!(!bot_session_here(&state, "target"));
+        state.clients.push(client(41, ClientType::Bot, "target"));
+        assert!(bot_session_here(&state, "target"));
+        state.clients[1].authenticated = false;
+        assert!(!bot_session_here(&state, "target"));
+    }
+}
+
+/// 2026-12-22 review, medium findings A (access, joining) and B (save, target).
+#[cfg(test)]
+mod med1222_tests {
+    use super::*;
+    use crate::state::{HubClient, HubGacl, PeerConfig};
+    use crate::uhist::UhistRec;
+
+    fn console_state() -> HubState {
+        let mut state = HubState::new();
+        let mut c = HubClient::new_detached(1, "local", 16);
+        c.typ = ClientType::Admin;
+        c.internal = true;
+        c.console = Some(Box::new(console::ConsoleLink::test_link()));
+        c.id = "ADMIN:root".into();
+        state.clients.push(c);
+        let uuid = "a0000000-0000-4000-8000-000000000001";
+        state.user_records.push(UserRecord {
+            uuid: uuid.into(),
+            name: "root".into(),
+            typ: 'a',
+            is_active: true,
+            timestamp: now() - 100,
+            ..Default::default()
+        });
+        assert!(access::uflag_put(&mut state, uuid, "a", now() - 100));
+        state
+    }
+
+    fn reply_text(state: &mut HubState) -> String {
+        state.clients[0].console.as_mut().unwrap().test_reply()
+    }
+
+    /// A: `network join` forgets the old network's settings, global denies and
+    /// upgrade runs, keeps what is this hub's own, and the first full sync
+    /// carries none of it.
+    #[test]
+    fn network_join_forgets_the_old_networks_settings() {
+        let mut s = HubState::new();
+        let t = now();
+        s.maxperhost_setting = 9;
+        s.maxperhost_ts = t + 5;
+        s.purge_days_setting = 30;
+        s.purge_days_ts = t;
+        s.uhist_keep_setting = 4;
+        s.uhist_keep_ts = t;
+        s.bot_cron_setting = 1;
+        s.bot_cron_ts = t;
+        s.hub_cron_setting = 1;
+        s.hub_cron_ts = t;
+        s.gacl.push(HubGacl {
+            add_ts: t - 10,
+            del_ts: t - 5, // a tombstone
+            ..Default::default()
+        });
+        s.uhist.push(UhistRec {
+            id: "run1".into(),
+            ..Default::default()
+        });
+        s.trust_loopback = true;
+        network_join_forget(&mut s, "0123456789abcdef0123456789abcdef");
+        assert_eq!((s.maxperhost_setting, s.maxperhost_ts), (0, 0));
+        assert_eq!((s.purge_days_setting, s.purge_days_ts), (0, 0));
+        assert_eq!((s.uhist_keep_setting, s.uhist_keep_ts), (0, 0));
+        assert_eq!((s.bot_cron_setting, s.hub_cron_setting), (0, 0));
+        assert!(s.gacl.is_empty() && s.uhist.is_empty());
+        assert!(s.trust_loopback, "a hub-local setting stays");
+        let sync = mesh::generate_sync_packet(&s);
+        assert!(!sync.contains("hs|") && !sync.contains("gx|"), "{}", *sync);
+    }
+
+    /// A: an admin's key change beats a learned key with a later stamp.
+    #[test]
+    fn key_change_is_stamped_past_a_learned_key() {
+        let t = now();
+        for ahead in [20, LWW_MAX_FUTURE] {
+            let mut s = HubState::new();
+            assert!(storage::update_global_entry(
+                &mut s,
+                "c",
+                "#x",
+                "adminkey|0",
+                "add",
+                t - 100
+            ));
+            assert!(storage::learned_put(&mut s, "#x", "learned", 0, t + ahead));
+            assert_eq!(chan_effective_key(&s, "#x").as_deref(), Some("learned"));
+            assert!(chan_store(&mut s, "#x", "newkey"));
+            assert_eq!(
+                chan_effective_key(&s, "#x").as_deref(),
+                Some("newkey"),
+                "learned {ahead} s ahead"
+            );
+            assert!(storage::global_ts(&s, "c", "#x") <= now() + LWW_MAX_FUTURE);
+        }
+    }
+
+    /// A: no `user add` field is cut to fit; an over-long one is refused.
+    #[test]
+    fn user_add_refuses_a_field_that_does_not_fit() {
+        let mut state = console_state();
+        let t = now() - 50;
+        // eight 62-byte names, each with a comma, then #abcdefg: 512 bytes, which
+        // a 511-byte cut ends on #abcdef
+        let mut names: Vec<String> = (0..8).map(|i| format!("#n{i}{}", "x".repeat(59))).collect();
+        for n in names
+            .iter()
+            .chain(["#abcdef".to_string(), "#abcdefg".to_string()].iter())
+        {
+            assert!(storage::update_global_entry(
+                &mut state, "c", n, "|0", "add", t
+            ));
+        }
+        names.push("#abcdefg".into());
+        let list = names.join(",");
+        assert_eq!(list.len(), 512);
+        let (_, public) = crypto::generate_combined_keypair().unwrap();
+        let key = crypto::b64_encode(&public);
+        let before = state.user_records.len();
+        add_user_record(
+            &mut state,
+            0,
+            &format!("bob|{key}|bob!*@*.example|{list}"),
+            'o',
+        );
+        assert_eq!(
+            state.user_records.len(),
+            before,
+            "the long list was accepted"
+        );
+        assert!(reply_text(&mut state).contains("user.too_long"));
+        // a name, a mask: refused as well
+        let long = "a".repeat(64);
+        add_user_record(&mut state, 0, &format!("{long}|{key}|bob!*@*|*"), 'o');
+        assert_eq!(state.user_records.len(), before);
+        assert!(reply_text(&mut state).contains("user.too_long"));
+        let mask = format!("b!*@{}", "h".repeat(260));
+        add_user_record(&mut state, 0, &format!("bob|{key}|{mask}|*"), 'o');
+        assert_eq!(state.user_records.len(), before);
+        assert!(reply_text(&mut state).contains("user.too_long"));
+        // a field too many is a usage error, not silently dropped
+        add_user_record(&mut state, 0, &format!("bob|{key}|bob!*@*|*|extra"), 'o');
+        assert_eq!(state.user_records.len(), before);
+        assert!(reply_text(&mut state).contains("user.usage"));
+        // user set key: a cut name is not looked up
+        set_userkey(&mut state, 0, &format!("{long}|{key}"));
+        assert!(reply_text(&mut state).contains("user.too_long"));
+        // what fits is added
+        add_user_record(
+            &mut state,
+            0,
+            &format!("bob|{key}|bob!*@*.example|#abcdef,#abcdefg"),
+            'o',
+        );
+        assert_eq!(state.user_records.len(), before + 1);
+    }
+
+    /// B: a failed save keeps the old identity and every link, and says so.
+    #[test]
+    fn failed_rekey_save_keeps_the_key_and_the_links() {
+        let mut state = console_state();
+        let (priv64, pub64) = crypto::generate_combined_keypair().unwrap();
+        state.set_hub_priv(&priv64);
+        state.set_hub_pub(&pub64);
+        state.hub_keys_loaded = true;
+        let mut peer = HubClient::new_detached(40, "192.0.2.7", MAX_BUFFER);
+        peer.typ = ClientType::Hub;
+        peer.authenticated = true;
+        state.clients.push(peer);
+        let old_priv = *state.hub_priv_combined();
+        let old_pub = state.hub_pub_combined();
+        assert!(regen_keys_with(&mut state, 0, |_| false));
+        assert_eq!(*state.hub_priv_combined(), old_priv);
+        assert_eq!(state.hub_pub_combined(), old_pub);
+        assert_eq!(state.clients.len(), 2, "no link was dropped");
+        assert!(reply_text(&mut state).contains("hub.save_failed"));
+    }
+
+    fn peer(uuid: &str, ip: &str) -> PeerConfig {
+        PeerConfig {
+            uuid: uuid.into(),
+            ip: ip.into(),
+            port: 7000,
+            fd: -1,
+            ..Default::default()
+        }
+    }
+
+    /// B: a `hub set address` that waits for DNS keeps its hub when another
+    /// console removes a hub meanwhile.
+    #[test]
+    fn delayed_address_change_keeps_its_hub() {
+        for removed in [false, true] {
+            let mut state = console_state();
+            state
+                .peers
+                .push(peer("aaaaaaaa-0000-4000-8000-00000000000a", "192.0.2.1"));
+            state
+                .peers
+                .push(peer("bbbbbbbb-0000-4000-8000-00000000000b", "192.0.2.2"));
+            set_peer_addr(&mut state, 0, "1|new.example.org|");
+            let slot = state.addr_wait.iter().position(|w| w.active).unwrap();
+            if removed {
+                state.peers.remove(0); // hub #1 goes while the name is looked up
+            }
+            let res = crate::resolve::Resolved {
+                id: state.addr_wait[slot].job,
+                name: "new.example.org".into(),
+                err: crate::resolve::OK,
+                addr: vec!["198.51.100.5".into()],
+            };
+            assert!(addr_wait_answer(&mut state, &res));
+            if removed {
+                assert_eq!(
+                    state.peers[0].ip, "192.0.2.2",
+                    "another hub got the address"
+                );
+                assert!(reply_text(&mut state).contains("peer.gone"));
+            } else {
+                assert_eq!(state.peers[0].ip, "new.example.org");
+                assert_eq!(state.peers[1].ip, "192.0.2.2");
+            }
+        }
+    }
+}
+
+/// 2026-12-22 TLS setting (tls1222_hub_probe console_ops): `server add/set/del`
+/// and the tls= word on the admin pool path.
+#[cfg(test)]
+mod tls1222_tests {
+    use super::*;
+    use crate::pool_rec::{self, POOL_AUTO_TS, POOL_DEFAULT_NET, PoolTlsMode, srv_uuid};
+    use crate::state::HubClient;
+
+    fn console_state() -> HubState {
+        let mut state = HubState::new();
+        crate::pool::tls_reset(&mut state);
+        let mut c = HubClient::new_detached(1, "local", 16);
+        c.typ = ClientType::Admin;
+        c.internal = true;
+        c.console = Some(Box::new(console::ConsoleLink::test_link()));
+        c.id = "ADMIN:root".into();
+        state.clients.push(c);
+        let uuid = "a0000000-0000-4000-8000-000000000001";
+        state.user_records.push(UserRecord {
+            uuid: uuid.into(),
+            name: "root".into(),
+            typ: 'a',
+            is_active: true,
+            timestamp: now() - 100,
+            ..Default::default()
+        });
+        assert!(access::uflag_put(&mut state, uuid, "a", now() - 100));
+        state
+    }
+
+    fn pool(s: &mut HubState, payload: &str) -> String {
+        assert!(admin_pool(s, 0, payload), "{payload}");
+        s.clients[0].console.as_mut().unwrap().test_reply()
+    }
+
+    fn uu(host: &str, port: i32) -> String {
+        srv_uuid(POOL_DEFAULT_NET, host, port).unwrap()
+    }
+
+    fn jmode(s: &HubState, host: &str, port: i32) -> Option<(PoolTlsMode, bool, i64)> {
+        crate::pool::tls_get(s, &uu(host, port)).map(|(t, ts)| (t.mode, t.by_auto, ts))
+    }
+
+    #[test]
+    fn tls_console_add_set_move_del() {
+        let mut s = console_state();
+        // no tls= writes off, port 6697 included
+        pool(&mut s, "add|irc1.example.net:6697|");
+        assert_eq!(
+            jmode(&s, "irc1.example.net", 6697).map(|j| (j.0, j.1)),
+            Some((PoolTlsMode::Off, false))
+        );
+        // tls= on add
+        pool(&mut s, "add|irc2.example.net:9999|tls=verify");
+        assert_eq!(
+            jmode(&s, "irc2.example.net", 9999).unwrap().0,
+            PoolTlsMode::Verify
+        );
+        // set tls=, then move the server: the record moves with it
+        pool(&mut s, "set|irc2.example.net|tls=noverify");
+        assert_eq!(
+            jmode(&s, "irc2.example.net", 9999).unwrap().0,
+            PoolTlsMode::Noverify
+        );
+        pool(&mut s, "set|irc2.example.net|port=7000");
+        let m = jmode(&s, "irc2.example.net", 7000).unwrap();
+        assert!(m.0 == PoolTlsMode::Noverify && !m.1);
+        assert!(jmode(&s, "irc2.example.net", 9999).is_none());
+        assert!(crate::pool::tls_get(&s, &uu("irc2.example.net", 9999)).is_none());
+        // the move and a tls= in one line: the typed tls wins
+        pool(&mut s, "set|irc2.example.net:7000|port=7001,tls=verify");
+        assert_eq!(
+            jmode(&s, "irc2.example.net", 7001).unwrap().0,
+            PoolTlsMode::Verify
+        );
+        // an automatic record moves with its server and stays automatic and oldest
+        pool(&mut s, "add|irc3.example.net:6697|");
+        let u = uu("irc3.example.net", 6697);
+        assert!(crate::pool::tls_forget(&mut s, &u));
+        let tomb = storage::global_find(&s, "J", &u)
+            .map(|i| s.global_entries[i].timestamp)
+            .unwrap();
+        assert!(storage::put_record(
+            &mut s,
+            "J",
+            &format!("{u}|noverify|auto|add"),
+            tomb + 1
+        ));
+        pool(&mut s, "set|irc3.example.net|port=6698");
+        let m = jmode(&s, "irc3.example.net", 6698).unwrap();
+        assert!(m.0 == PoolTlsMode::Noverify && m.1 && m.2 == POOL_AUTO_TS);
+        // tls=verify after a failed check is refused without tlsyes, allowed with it
+        pool(&mut s, "add|irc4.example.net:6697|tls=noverify");
+        let srv = crate::pool::srv_get(&s, &uu("irc4.example.net", 6697)).unwrap();
+        let d = pool_rec::tls_detail_format("self-signed certificate", "irc4.example.net", 256)
+            .unwrap();
+        crate::pool::report_apply_for_test(&mut s, &srv, "tlsbad", &d);
+        pool(&mut s, "set|irc4.example.net|tls=verify");
+        assert_eq!(
+            jmode(&s, "irc4.example.net", 6697).unwrap().0,
+            PoolTlsMode::Noverify
+        );
+        pool(&mut s, "set|irc4.example.net|tls=verify,tlsyes=1");
+        assert_eq!(
+            jmode(&s, "irc4.example.net", 6697).unwrap().0,
+            PoolTlsMode::Verify
+        );
+        // tlscheck reads the last result
+        let r = pool(&mut s, "tlscheck|irc4.example.net");
+        assert!(
+            r.starts_with("ok|pool.tlscheck") && r.contains("tls_last=bad"),
+            "{r}"
+        );
+        // an unusable tls word is refused and changes nothing
+        assert!(admin_pool(&mut s, 0, "set|irc4.example.net|tls=maybe"));
+        s.clients[0].console.as_mut().unwrap().test_reply();
+        assert_eq!(
+            jmode(&s, "irc4.example.net", 6697).unwrap().0,
+            PoolTlsMode::Verify
+        );
+        // del takes the record (tombstone); a revive starts over at off
+        pool(&mut s, "del|irc4.example.net|");
+        let u4 = uu("irc4.example.net", 6697);
+        assert!(crate::pool::tls_get(&s, &u4).is_none());
+        assert!(storage::global_find(&s, "J", &u4).is_some());
+        pool(&mut s, "add|irc4.example.net:6697|");
+        assert_eq!(
+            jmode(&s, "irc4.example.net", 6697).unwrap().0,
+            PoolTlsMode::Off
         );
     }
 }

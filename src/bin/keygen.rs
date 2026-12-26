@@ -213,7 +213,7 @@ fn unb64_64(s: &[u8], out: &mut [u8; 64]) -> bool {
 /// First line of a key file, trailing CR/LF removed.  Read with read(2) a byte
 /// at a time straight into a wiped buffer: no buffered reader left in freed
 /// heap holding a plain private key (review KG-3), and a symlink is refused.
-fn read_key_line(path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
+fn read_key_line(path: &str, cap: usize, quiet: bool) -> Option<Zeroizing<Vec<u8>>> {
     let f = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
@@ -221,14 +221,21 @@ fn read_key_line(path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("keygen: cannot open {path}: {}", strerror(&e));
+            if !quiet {
+                eprintln!("keygen: cannot open {path}: {}", strerror(&e));
+            }
             return None;
         }
     };
-    read_key_line_from(f, path, cap)
+    read_key_line_from(f, path, cap, quiet)
 }
 
-fn read_key_line_from(mut f: impl Read, path: &str, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
+fn read_key_line_from(
+    mut f: impl Read,
+    path: &str,
+    cap: usize,
+    quiet: bool,
+) -> Option<Zeroizing<Vec<u8>>> {
     let mut line = Zeroizing::new(Vec::with_capacity(cap));
     let mut n = 0usize;
     let mut c = [0u8; 1];
@@ -245,14 +252,18 @@ fn read_key_line_from(mut f: impl Read, path: &str, cap: usize) -> Option<Zeroiz
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 c.zeroize();
-                eprintln!("keygen: cannot read {path}: {}", strerror(&e));
+                if !quiet {
+                    eprintln!("keygen: cannot read {path}: {}", strerror(&e));
+                }
                 return None;
             }
         }
     }
     c.zeroize();
     if n == 0 {
-        eprintln!("keygen: {path} is empty");
+        if !quiet {
+            eprintln!("keygen: {path} is empty");
+        }
         return None;
     }
     let end = line
@@ -706,19 +717,19 @@ fn load_private(
     old_file: Option<&str>,
     tty: &LazyTty,
     priv_key: &mut [u8; 64],
-) -> Option<bool> {
+) -> Option<(bool, Zeroizing<Vec<u8>>)> {
     if let Ok(md) = std::fs::metadata(path)
         && md.permissions().mode() & 0o077 != 0
     {
         eprintln!("keygen: warning: {path} is readable by others — chmod 600 it");
     }
-    let line = read_key_line(path, IRCKEY_LINE_MAX + 2)?;
+    let line = read_key_line(path, IRCKEY_LINE_MAX + 2, false)?;
     if !is_irckey(&line) {
         if !unb64_64(&line, priv_key) {
             eprintln!("keygen: {path} does not hold a private key");
             return None;
         }
-        return Some(false);
+        return Some((false, line));
     }
     let Some(k) = irckey_parse(&line) else {
         eprintln!("keygen: {path}: unreadable or out-of-range irckey-v2 line");
@@ -746,7 +757,7 @@ fn load_private(
             break;
         }
         if irckey_open(&k, pass.bytes(), priv_key) {
-            return Some(true);
+            return Some((true, line));
         }
         eprintln!("keygen: wrong passphrase (or a damaged key file)");
     }
@@ -773,7 +784,7 @@ fn ssh_fingerprint(pub_key: &[u8; 32]) -> String {
 }
 
 fn cmd_ssh_fingerprint(path: &str) -> i32 {
-    let Some(line) = read_key_line(path, 256) else {
+    let Some(line) = read_key_line(path, 256, false) else {
         return 1;
     };
     if path
@@ -881,63 +892,201 @@ fn openssh_pub(pub_key: &[u8; 32], comment: &str) -> String {
 
 // ---- files ---------------------------------------------------------------
 
-/// Write text + "\n" to path with `mode`.  replace = false: create it
-/// exclusively (never replaces a file, never follows a symlink).  replace =
-/// true: write a temporary file next to it and rename it over path.
-fn write_file(path: &str, mode: u32, text: &[u8], replace: bool) -> bool {
-    let target = if replace {
-        let mut r = [0u8; 6];
-        if getrandom::fill(&mut r).is_err() {
-            return false;
-        }
-        const CH: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let sfx: String = r.iter().map(|&b| CH[b as usize % 62] as char).collect();
-        format!("{path}.{sfx}")
-    } else {
-        path.to_string()
-    };
+/// Write text + newline to an exclusively created file and sync its contents.
+fn write_file(path: &str, mode: u32, text: &[u8]) -> bool {
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(if replace { 0o600 } else { mode })
+        .mode(mode)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(&target);
+        .open(path);
     let mut f = match f {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("keygen: cannot create {target}: {}", strerror(&e));
+            eprintln!("keygen: cannot create {path}: {}", strerror(&e));
             return false;
         }
     };
-    // Independent of the caller's umask.
-    let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
-    // the first error is kept: nothing later may overwrite it (KG-7)
-    let mut res = f
-        .write_all(text)
+    let res = f
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .and_then(|()| f.write_all(text))
         .and_then(|()| f.write_all(b"\n"))
         .and_then(|()| f.sync_all());
-    drop(f);
-    if res.is_ok() && replace {
-        res = std::fs::rename(&target, path);
+    let closed = nix::unistd::close(f).map_err(std::io::Error::from);
+    if let Err(e) = res.and(closed) {
+        eprintln!("keygen: writing {path} failed: {}", strerror(&e));
+        let _ = std::fs::remove_file(path);
+        return false;
     }
-    if res.is_ok() && replace {
-        // the rename itself survives a crash: fsync the directory (best effort)
-        let dir = match std::path::Path::new(path).parent() {
-            Some(d) if !d.as_os_str().is_empty() => d,
-            _ => std::path::Path::new("."),
-        };
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    true
+}
+
+/// Stage the full new key set and hard-link existing originals into a private
+/// directory before the first replacement. A failure restores every committed
+/// path; if restoration fails, keep the corresponding original for recovery.
+/// Returns 0 = failed (originals in place), 1 = done, 2 = done but a leftover in
+/// the staging directory (possibly the OLD plaintext key) could not be removed.
+fn replace_key_files(
+    files: [(&str, u32, &[u8]); 3],
+    original_line: &[u8],
+    mut replace: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> u8 {
+    use std::fs;
+    use std::path::Path;
+    let dir = Path::new(files[0].0)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = match fs::File::open(dir).and_then(|f| {
+        f.lock()?;
+        Ok(f)
+    }) {
+        Ok(parent) => parent,
+        Err(e) => {
+            eprintln!("keygen: cannot lock {}: {}", dir.display(), strerror(&e));
+            return 0;
+        }
+    };
+    let path = files[2].0;
+    if read_key_line(path, IRCKEY_LINE_MAX + 2, true)
+        .as_deref()
+        .map(Vec::as_slice)
+        != Some(original_line)
+    {
+        eprintln!(
+            "keygen: {path} changed while keygen was running; nothing was written, run it again"
+        );
+        return 0;
     }
-    let ok = res.is_ok();
-    let err = res
-        .err()
-        .map(|e| strerror(&e).to_string())
-        .unwrap_or_default();
+    let mut random = [0u8; 16];
+    if getrandom::fill(&mut random).is_err() {
+        eprintln!(
+            "keygen: cannot stage keys in {}: random generation failed",
+            dir.display()
+        );
+        return 0;
+    }
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let work = dir.join(format!(".keygen-passwd.{suffix}"));
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&work) {
+        eprintln!(
+            "keygen: cannot stage keys in {}: {}",
+            dir.display(),
+            strerror(&e)
+        );
+        return 0;
+    }
+    let staged: [_; 3] = std::array::from_fn(|i| work.join(format!("new{i}")));
+    let backup: [_; 3] = std::array::from_fn(|i| work.join(format!("old{i}")));
+    let mut existed = [false; 3];
+    let mut keep = [false; 3];
+    let mut committed = 0;
+    let ok = (|| {
+        for (i, (_, mode, text)) in files.iter().enumerate() {
+            if !write_file(&staged[i].to_string_lossy(), *mode, text) {
+                return false;
+            }
+        }
+        for (i, (path, _, _)) in files.iter().enumerate() {
+            let result = match fs::symlink_metadata(path) {
+                Ok(md) if md.is_file() || md.is_symlink() => fs::hard_link(path, &backup[i]),
+                Ok(md) => Err(std::io::Error::from_raw_os_error(if md.is_dir() {
+                    nix::libc::EISDIR
+                } else {
+                    nix::libc::EINVAL
+                })),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                eprintln!("keygen: cannot back up {path}: {}", strerror(&e));
+                return false;
+            }
+            existed[i] = true;
+        }
+        if let Err(e) = fs::File::open(&work)
+            .and_then(|d| d.sync_all())
+            .and_then(|()| parent.sync_all())
+        {
+            eprintln!(
+                "keygen: cannot sync staged keys in {}: {}",
+                dir.display(),
+                strerror(&e)
+            );
+            return false;
+        }
+        for (i, (path, _, _)) in files.iter().enumerate() {
+            if let Err(e) = replace(&staged[i], Path::new(path)) {
+                eprintln!("keygen: writing {path} failed: {}", strerror(&e));
+                return false;
+            }
+            committed += 1;
+        }
+        if let Err(e) = parent.sync_all() {
+            eprintln!("keygen: cannot sync {}: {}", dir.display(), strerror(&e));
+            return false;
+        }
+        true
+    })();
     if !ok {
-        eprintln!("keygen: writing {path} failed: {err}");
-        let _ = std::fs::remove_file(&target);
+        for i in (0..committed).rev() {
+            let path = files[i].0;
+            let res = if existed[i] {
+                fs::rename(&backup[i], path)
+            } else {
+                fs::remove_file(path)
+            };
+            if let Err(e) = res {
+                eprintln!("keygen: rollback failed for {path}: {}", strerror(&e));
+                if existed[i] {
+                    eprintln!("keygen: original retained at {}", backup[i].display());
+                    keep[i] = true;
+                }
+            }
+        }
+        if let Err(e) = parent.sync_all() {
+            eprintln!(
+                "keygen: cannot sync rollback in {}: {}",
+                dir.display(),
+                strerror(&e)
+            );
+        }
     }
-    ok
+    let mut dirty = false;
+    let mut remove = |p: &std::path::Path| {
+        if let Err(e) = fs::remove_file(p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("keygen: cannot remove {}: {}", p.display(), strerror(&e));
+            dirty = true;
+        }
+    };
+    for i in 0..3 {
+        remove(&staged[i]);
+        if !keep[i] {
+            remove(&backup[i]);
+        }
+    }
+    if !keep.iter().any(|&v| v)
+        && let Err(e) = fs::remove_dir(&work)
+    {
+        eprintln!("keygen: cannot remove {}: {}", work.display(), strerror(&e));
+        dirty = true;
+    }
+    if let Err(e) = parent.sync_all() {
+        eprintln!("keygen: cannot sync {}: {}", dir.display(), strerror(&e));
+    }
+    if ok && dirty {
+        eprintln!(
+            "keygen: the new keys are in place, but {} may still hold the OLD private key; delete that directory",
+            work.display()
+        );
+    }
+    match (ok, dirty) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
 }
 
 /// `<dir>` exists as a directory, or is created 0700 (one level).
@@ -962,6 +1111,16 @@ fn ensure_dir(dir: &str) -> bool {
     }
 }
 
+/// `p` as one shell word: plain paths unchanged, else '...' with ' as '\''.
+fn shell_word(p: &str) -> String {
+    if p.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_./-+:@%,=~".contains(&b))
+    {
+        return p.to_string();
+    }
+    format!("'{}'", p.replace('\'', "'\\''"))
+}
+
 /// The ssh/ssh-add lines keygen prints after writing an SSH key.
 fn print_ssh_help(key_path: &str, name: &str, enc: bool) {
     let p = std::fs::canonicalize(key_path)
@@ -976,7 +1135,10 @@ fn print_ssh_help(key_path: &str, name: &str, enc: bool) {
     println!("      IdentitiesOnly yes");
     println!("then: ssh irchub-<hub>");
     if enc {
-        println!("Unlock it for an hour at a time with: ssh-add -t 1h {p}");
+        println!(
+            "Unlock it for an hour at a time with: ssh-add -t 1h {}",
+            shell_word(&p)
+        );
     }
     println!("PuTTY: load {p} in PuTTYgen and save it as a .ppk.");
 }
@@ -1026,7 +1188,8 @@ fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
 
     let tty = LazyTty(std::cell::OnceCell::new());
     let mut priv_key = Locked::<64>::new();
-    let Some(was_enc) = load_private(path, old_file, &tty, &mut priv_key.buf) else {
+    let Some((was_enc, original_line)) = load_private(path, old_file, &tty, &mut priv_key.buf)
+    else {
         return 1;
     };
     let mut pub_key = [0u8; 64];
@@ -1057,11 +1220,13 @@ fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
         return 1;
     };
     let pub_line = openssh_pub(&ed, &name);
-    // SSH pair first: if it fails, the IRC key is still the old one.
-    if !write_file(&key_path, 0o600, pem.as_bytes(), true)
-        || !write_file(&kpub_path, 0o644, pub_line.as_bytes(), true)
-        || !write_file(path, 0o600, priv_line.as_bytes(), true)
-    {
+    let files = [
+        (&*key_path, 0o600, pem.as_bytes()),
+        (&*kpub_path, 0o644, pub_line.as_bytes()),
+        (path, 0o600, priv_line.as_bytes()),
+    ];
+    let rk = replace_key_files(files, &original_line, |from, to| std::fs::rename(from, to));
+    if rk == 0 {
         return 1;
     }
     let what = match (n > 0, was_enc) {
@@ -1078,7 +1243,8 @@ fn cmd_passwd(path: &str, old_file: Option<&str>, src: &PassSrc) -> i32 {
     println!("The public key is unchanged; nothing on the hubs or bots needs updating.");
     println!("Load the new file in your IRC client script (or /botlock + /botunlock).\n");
     print_ssh_help(&key_path, &name, n > 0);
-    0
+    // 2: changed, but an old key copy could not be removed
+    if rk == 2 { 2 } else { 0 }
 }
 
 fn usage(to_stdout: bool) {
@@ -1263,13 +1429,29 @@ fn run() -> i32 {
         (&kpub_path, 0o644, ssh_pub_line.as_bytes()),
     ];
     for (i, (p, mode, text)) in files.iter().enumerate() {
-        if !write_file(p, *mode, text, false) {
+        if !write_file(p, *mode, text) {
             // never leave half a set
             for (q, _, _) in &files[..i] {
                 let _ = std::fs::remove_file(q);
             }
             return 1;
         }
+    }
+    // the names must survive a crash too
+    let dir_path = std::path::Path::new(&priv_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if let Err(e) = std::fs::File::open(dir_path).and_then(|d| d.sync_all()) {
+        eprintln!(
+            "keygen: cannot sync {}: {}",
+            dir_path.display(),
+            strerror(&e)
+        );
+        for (q, _, _) in &files {
+            let _ = std::fs::remove_file(q);
+        }
+        return 1;
     }
 
     let prot = if n > 0 {
@@ -1308,6 +1490,181 @@ fn main() {
 mod tests {
     use super::*;
 
+    // Each case gets its own directory and uses real rename/link operations.
+    fn transaction_case(fail_at: Option<usize>, missing: bool, block_rollback: bool, change: u8) {
+        use std::fs;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!("keygen-test-{random:02x?}"));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let paths: [String; 3] =
+            std::array::from_fn(|i| dir.join(format!("key{i}")).to_str().unwrap().into());
+        let modes = [0o600, 0o640, 0o400];
+        let new_modes = [0o600, 0o644, 0o600];
+        let old = [
+            b"original zero".as_slice(),
+            b"original one",
+            b"original two",
+        ];
+        for i in 0..3 {
+            if !(missing && i == 0) {
+                assert!(write_file(&paths[i], modes[i], old[i]));
+            }
+        }
+        let files = std::array::from_fn(|i| (paths[i].as_str(), new_modes[i], b"new".as_slice()));
+        let original = read_key_line(&paths[2], IRCKEY_LINE_MAX + 2, false).unwrap();
+        if change != 0 {
+            fs::remove_file(&paths[2]).unwrap();
+            if change == 1 {
+                assert!(write_file(&paths[2], modes[2], b"changed"));
+            }
+        }
+        let mut calls = 0;
+        let rk = replace_key_files(files, &original, |from, to| {
+            calls += 1;
+            if fail_at == Some(calls) {
+                if block_rollback {
+                    fs::remove_file(&paths[0]).unwrap();
+                    fs::create_dir(&paths[0]).unwrap();
+                }
+                return Err(std::io::Error::from_raw_os_error(nix::libc::EIO));
+            }
+            fs::rename(from, to)
+        });
+        let ok = rk == 1;
+        assert!(rk < 2);
+        assert_eq!(ok, fail_at.is_none() && change == 0);
+        if change != 0 {
+            assert_eq!(calls, 0);
+        }
+        let staging: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".keygen-passwd.")
+            })
+            .collect();
+        if block_rollback {
+            assert_eq!(staging.len(), 1);
+            assert_eq!(fs::read_dir(&staging[0]).unwrap().count(), 1);
+        } else {
+            assert!(staging.is_empty());
+        }
+        for i in 0..3 {
+            if missing && i == 0 && !ok {
+                assert!(!std::path::Path::new(&paths[i]).exists());
+                continue;
+            }
+            if i == 2 && change != 0 {
+                if change == 1 {
+                    assert_eq!(fs::read(&paths[i]).unwrap(), b"changed\n");
+                } else {
+                    assert!(!std::path::Path::new(&paths[i]).exists());
+                }
+                continue;
+            }
+            let path = if block_rollback && i == 0 {
+                staging[0].join("old0")
+            } else {
+                paths[i].as_str().into()
+            };
+            let mut expected = if ok { b"new".to_vec() } else { old[i].to_vec() };
+            expected.push(b'\n');
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                if ok { new_modes[i] } else { modes[i] }
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transaction_changed_key() {
+        transaction_case(None, false, false, 1);
+    }
+
+    #[test]
+    fn transaction_removed_key() {
+        transaction_case(None, false, false, 2);
+    }
+
+    #[test]
+    fn transaction_success() {
+        transaction_case(None, false, false, 0);
+    }
+
+    #[test]
+    fn transaction_first_rename_failure() {
+        transaction_case(Some(1), false, false, 0);
+    }
+
+    #[test]
+    fn transaction_second_rename_failure() {
+        transaction_case(Some(2), false, false, 0);
+    }
+
+    #[test]
+    fn transaction_third_rename_failure() {
+        transaction_case(Some(3), false, false, 0);
+    }
+
+    #[test]
+    fn transaction_missing_output_rollback() {
+        transaction_case(Some(3), true, false, 0);
+    }
+
+    #[test]
+    fn transaction_failed_rollback_retains_original() {
+        transaction_case(Some(2), false, true, 0);
+    }
+
+    #[test]
+    fn leftover_old_key_copy_is_reported() {
+        use std::fs;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!("keygen-test-{random:02x?}"));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let paths: [String; 3] =
+            std::array::from_fn(|i| dir.join(format!("key{i}")).to_str().unwrap().into());
+        for p in &paths {
+            assert!(write_file(p, 0o600, b"old"));
+        }
+        let original = read_key_line(&paths[2], IRCKEY_LINE_MAX + 2, false).unwrap();
+        let files = std::array::from_fn(|i| (paths[i].as_str(), 0o600, b"new".as_slice()));
+        let mut calls = 0;
+        let rk = replace_key_files(files, &original, |from, to| {
+            fs::rename(from, to)?;
+            calls += 1;
+            if calls == 3 {
+                // no more unlinks in the staging directory: the old copies stay
+                fs::set_permissions(from.parent().unwrap(), fs::Permissions::from_mode(0o500))?;
+            }
+            Ok(())
+        });
+        let work = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains(".keygen-passwd."))
+            .unwrap();
+        let left = work.join("old2").exists();
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(rk, 2);
+        assert!(left);
+    }
+
+    #[test]
+    fn shell_word_quotes_only_when_needed() {
+        assert_eq!(shell_word("/home/u/k_ed25519"), "/home/u/k_ed25519");
+        assert_eq!(shell_word("/a dir/k"), "'/a dir/k'");
+        assert_eq!(shell_word("/a'b"), "'/a'\\''b'");
+    }
+
     #[test]
     fn key_line_rejects_prefix_on_read_error() {
         struct Fail;
@@ -1318,6 +1675,6 @@ mod tests {
         }
 
         let prefix = b"partial key".as_slice();
-        assert!(read_key_line_from(prefix.chain(Fail), "test", 256).is_none());
+        assert!(read_key_line_from(prefix.chain(Fail), "test", 256, false).is_none());
     }
 }

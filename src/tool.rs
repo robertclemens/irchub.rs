@@ -8,8 +8,8 @@
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 
+use crate::secret::{InputError, Locked};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
-use zeroize::Zeroizing;
 
 /// Process hardening: keep secrets out of anything that lands on disk.
 ///
@@ -53,52 +53,55 @@ impl Drop for EchoGuard {
     }
 }
 
-pub(crate) fn hidden_line(
-    cap: usize,
-    action: SetArg,
-) -> nix::Result<Option<(Zeroizing<String>, bool)>> {
+pub(crate) fn hidden_line<const N: usize>(legacy: bool) -> Result<Locked<N>, InputError> {
     let stdin = io::stdin();
+    let mut line = Locked::new_isolated();
     let saved = match tcgetattr(stdin.as_fd()) {
         Ok(t) => t,
-        Err(nix::errno::Errno::ENOTTY) => return Ok(crate::secret::stdin_line_fit(cap)),
-        Err(e) => return Err(e),
+        Err(nix::errno::Errno::ENOTTY) => {
+            crate::secret::read_input(line.as_mut_bytes(), legacy)?;
+            return Ok(line);
+        }
+        Err(e) => return Err(InputError::Io(e)),
     };
     let mut noecho = saved.clone();
     noecho
         .local_flags
         .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
-    tcsetattr(stdin.as_fd(), action, &noecho)?;
+    let action = SetArg::TCSANOW;
     let mut guard = EchoGuard {
         saved,
         action,
         active: true,
     };
-    let line = crate::secret::stdin_line_fit(cap);
-    guard.restore()?;
+    tcsetattr(stdin.as_fd(), action, &noecho).map_err(InputError::Io)?;
+    let applied = tcgetattr(stdin.as_fd()).map_err(InputError::Io)?;
+    if applied
+        .local_flags
+        .intersects(LocalFlags::ECHO | LocalFlags::ECHONL)
+    {
+        return Err(InputError::Io(nix::errno::Errno::EIO));
+    }
+    let read = crate::secret::read_input(line.as_mut_bytes(), legacy);
+    guard.restore().map_err(InputError::Io)?;
+    read?;
     Ok(line)
 }
 
-/// read_pass_hidden(): the daemon's prompt.  Prints to stdout and reads one
-/// line with echo off.  CF2-1: a line longer than `cap`-1 bytes comes back
-/// as a lone newline, which no line read here can ever be (line ends are
-/// stripped): it fails exactly as a wrong password does, with no hint.
-pub fn read_pass_hidden(prompt: &str, cap: usize) -> nix::Result<Zeroizing<String>> {
+/// Prints the daemon's startup prompt and reads one legacy password.
+pub fn read_pass_hidden<const N: usize>(prompt: &str) -> Result<Locked<N>, InputError> {
     print!("{prompt}");
     let _ = io::stdout().flush();
-    let line = hidden_line(cap, SetArg::TCSAFLUSH)?;
-    println!();
-    Ok(match line {
-        Some((l, true)) => l,
-        Some((_, false)) => Zeroizing::new("\n".to_string()),
-        None => Zeroizing::default(),
-    })
+    let result = hidden_line(true);
+    if !matches!(result, Err(InputError::Io(_) | InputError::Invalid)) {
+        println!();
+    }
+    result
 }
 
-/// One line from stdin, without its line ending, cut to `cap`-1 bytes.
+/// One printable ASCII answer from stdin.
 pub fn read_line(cap: usize) -> String {
-    // Through the same unbuffered reader as the password prompt, so no
-    // buffered read runs ahead of it on stdin.
-    crate::secret::stdin_line(cap).map_or_else(String::new, |l| l.to_string())
+    crate::secret::stdin_answer(cap).map_or_else(|_| String::new(), |line| line.to_string())
 }
 
 /// A prompt plus [`read_line`].

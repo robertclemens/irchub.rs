@@ -1,6 +1,6 @@
 [package]
 name = "irchub"
-version = "2.5.6"
+version = "2.5.7"
 edition = "2024"
 rust-version = "1.89"
 description = "Encrypted hub mesh for ircbot (safe-Rust port of irchub.c)"
@@ -54,13 +54,14 @@ socket2 = "0.6"
 
 # HTTPS for the hub's own self-update (src/update.rs), matched to ircbot.rs so
 # both trees fetch a release the same way: rustls with the graviola provider
-# and webpki roots, no OpenSSL and no cc(1) at build time.  graviola is
+# and the host's CA list (ca_certs.rs), no OpenSSL and no cc(1) at build time.  graviola is
 # x86_64/aarch64 only and asserts on its required CPU features, so the
 # provider is installed lazily and a failure disables the updater rather than
 # taking the daemon down (see update::tls_ready).
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-graviola = "0.4"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# no built-in root list: ca_certs.rs hands ureq the host's list explicitly
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
 
 # OS integration through safe wrappers (poll, daemon, mlock, termios,
 # RLIMIT_CORE, PR_SET_DUMPABLE).

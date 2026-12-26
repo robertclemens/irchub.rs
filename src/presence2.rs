@@ -54,6 +54,8 @@ pub const P2_EPOCH_JUMP: u64 = 1024;
 /// ...and a seq jump within one epoch.
 pub const P2_SEQ_JUMP: u64 = 1 << 20;
 pub const P2_PULL_RETRY_MS: i64 = 2000;
+/// Origins remembered per link for the Y| rate limit (CL-13).
+const P2_Y_SLOTS: usize = 8;
 /// Unreachable this long = gone for decisions.
 pub const P2_GRACE_MS: i64 = 5000;
 /// Own record re-flooded at a new seq.
@@ -91,8 +93,8 @@ pub const P2_JUMP_TRUST_MS: i64 = P2_FULL_EVERY_MS + P2_LINK_TIMEOUT * 1000;
 // each origin (h hub, l peer link, b bot, i its IRC link, j its channels),
 // counted in a per-origin iseq; only on links whose peer's own S said caps d.
 /// d: detail (G1); g: global ACL (2.5.7); v: HUBv4 hello (2.5.7, pins the
-/// peer).
-pub const P2_CAPS_SELF: &str = "d,g,v";
+/// peer); h: history body fingerprints.
+pub const P2_CAPS_SELF: &str = "d,g,v,h,t";
 /// b has 9; room for later fields.
 pub const P2_BODY_FIELDS_MAX: usize = 12;
 /// The longest: a j body.
@@ -134,6 +136,8 @@ pub struct P2Rec {
     pub epoch: u64,
     pub seq: u64,
     pub caps: String,
+    /// This epoch was first learned from a delta without capabilities.
+    pub caps_missing: bool,
     pub links: Vec<String>,
     pub bots: Vec<P2Bot>,
     /// `BotRoster::p2_stamp` order at accept.
@@ -171,6 +175,8 @@ pub struct P2Ent {
 
 #[derive(Debug, Default)]
 pub struct P2State {
+    /// the epoch file could not be read at start: never replaced
+    pub epoch_keep: bool,
     pub me: P2Rec,
     pub recs: Vec<P2Rec>,
     /// Storm pending: snapshot instead of D.
@@ -272,18 +278,45 @@ fn es_sane(e: u64, s: u64) -> bool {
 
 // ---------- epoch file ----------
 
-fn epoch_read() -> u64 {
-    let Ok(text) = std::fs::read_to_string(P2_EPOCH_FILE) else {
-        return 0;
-    };
-    let line = text.lines().next().unwrap_or("");
-    match num_ok(line).filter(|v| *v < P2_EPOCH_MAX) {
-        Some(v) => v,
+/// The boot counter on disk, and whether the file may be written.  Only a
+/// missing file is a first boot (0, writable).  A file that cannot be read
+/// for any other reason leaves the counter unknown: the unix time stands in,
+/// which is above any boot count peers can hold, so they accept the new
+/// epoch; the file is kept as it is while the read error may be transient,
+/// and replaced only when its content is not a counter.  C `p2_epoch_read`.
+fn epoch_read() -> (u64, bool) {
+    epoch_read_at(P2_EPOCH_FILE)
+}
+
+fn epoch_read_at(path: &str) -> (u64, bool) {
+    use std::io::Read;
+    let clock = u64::try_from(crate::cstr::now()).unwrap_or(0);
+    let mut buf = Vec::new();
+    // At most 32 bytes: a counter is 19 digits and a newline.
+    let read = std::fs::File::open(path).and_then(|f| f.take(32).read_to_end(&mut buf));
+    match read {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, true),
+        Err(e) => {
+            crate::hlog_warning!(
+                "[PRESENCE] cannot read {path}: {e}; the file is kept, the boot counter restarts from the clock\n"
+            );
+            return (clock, false);
+        }
+    }
+    let line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    match std::str::from_utf8(line)
+        .ok()
+        .and_then(num_ok)
+        .filter(|v| *v < P2_EPOCH_MAX)
+    {
+        Some(v) => (v, true),
         None => {
             crate::hlog_warning!(
-                "[PRESENCE] {P2_EPOCH_FILE} unreadable: boot counter restarts (peers heal it)\n"
+                "[PRESENCE] {path} unreadable: boot counter restarts from the clock\n"
             );
-            0
+            (clock, true)
         }
     }
 }
@@ -350,6 +383,9 @@ fn rec_get(p: &mut P2State, o: &str) -> Option<usize> {
 
 /// `S|origin|epoch|seq|ttl|caps|links|bots`
 fn snap_frame(r: &P2Rec, ttl: u64) -> Option<String> {
+    if r.caps_missing {
+        return None;
+    }
     let mut out = format!(
         "S|{}|{}|{}|{}|{}|",
         r.origin,
@@ -415,15 +451,17 @@ fn linked(state: &HubState) -> Vec<(usize, String)> {
     out
 }
 
-fn tx(state: &mut HubState, ci: usize, frame: &str) {
+fn tx(state: &mut HubState, ci: usize, frame: &str) -> bool {
     let Some(m) = QueuedMsg::new(CMD_PRESENCE2, Lane::Delta, frame.as_bytes()) else {
-        return;
+        return false;
     };
-    if queue::enqueue(&mut state.clients[ci], m)
-        && let Some(p) = state.p2.as_mut()
-    {
+    if !queue::enqueue(&mut state.clients[ci], m) {
+        return false;
+    }
+    if let Some(p) = state.p2.as_mut() {
         p.c_tx += 1;
     }
+    true
 }
 
 /// To every linked peer but the sender, the origin and the hubs the origin
@@ -455,7 +493,7 @@ fn flood_self(state: &mut HubState) {
 fn send_digest(state: &mut HubState, ci: usize, kind: char) {
     let Some(p) = state.p2.as_ref() else { return };
     let mut out = format!("{kind}|{}:{}:{}", p.me.origin, p.me.epoch, p.me.seq);
-    for r in p.recs.iter().filter(|r| r.epoch > 0) {
+    for r in p.recs.iter().filter(|r| r.epoch > 0 && !r.caps_missing) {
         out.push_str(&format!(",{}:{}:{}", r.origin, r.epoch, r.seq));
     }
     if out.len() < P2_MAX_FRAME {
@@ -464,7 +502,7 @@ fn send_digest(state: &mut HubState, ci: usize, kind: char) {
 }
 
 /// FNV-1a 64 over "origin:epoch:seq;" (with_iseq, the K form:
-/// "origin:epoch:seq:iseq;") for us and every record with epoch > 0, sorted by
+/// "origin:epoch:seq:iseq;") for us and every complete record with epoch > 0, sorted by
 /// origin; also the entry count.
 fn hash(p: &P2State, with_iseq: bool) -> (usize, u64) {
     let mut v: Vec<(&P2Rec, u64)> = vec![(&p.me, p.iseq)];
@@ -472,7 +510,7 @@ fn hash(p: &P2State, with_iseq: bool) -> (usize, u64) {
         p.recs
             .iter()
             .zip(&p.ds)
-            .filter(|(r, _)| r.epoch > 0)
+            .filter(|(r, _)| r.epoch > 0 && !r.caps_missing)
             .map(|(r, d)| (r, rec_iseq(r, d))),
     );
     v.sort_by(|a, b| a.0.origin.cmp(&b.0.origin));
@@ -702,6 +740,11 @@ pub struct P2Dst {
     pub pull_next_ms: i64,
     /// Reached over detail hubs only.
     pub dreach: bool,
+    /// Direct equal-version snapshot repair requested after a matching K.
+    pub repair_epoch: u64,
+    pub repair_iseq: u64,
+    pub repair_hash: u64,
+    pub repair_serial: u64,
     /// A snapshot is being collected.
     pub sn_on: bool,
     pub sn_epoch: u64,
@@ -850,16 +893,18 @@ fn dflood_self(state: &mut HubState) {
     dsnap_send(state, None, &o, e, is, &own, P2_TTL_HOPS);
 }
 
-fn dpull(state: &mut HubState, ri: usize, ci: usize) {
-    let Some(p) = state.p2.as_mut() else { return };
+fn dpull(state: &mut HubState, ri: usize, ci: usize) -> bool {
+    let Some(p) = state.p2.as_mut() else {
+        return false;
+    };
     let now = now_ms();
     if now < p.ds[ri].pull_next_ms {
-        return;
+        return false;
     }
     p.ds[ri].pull_next_ms = now + P2_PULL_RETRY_MS;
     let frame = format!("Y|{}", p.recs[ri].origin);
     p.c_dpulls += 1;
-    tx(state, ci, &frame);
+    tx(state, ci, &frame)
 }
 
 fn dbucket_refill(p: &mut P2State, now: i64) {
@@ -1169,18 +1214,28 @@ fn rx_dsnap(state: &mut HubState, from: usize, f: &[&str]) {
             }
         }
     }
+    let sender = peer_uuid(state, from);
+    let serial = state.clients[from].conn_serial;
     let Some(p) = state.p2.as_mut() else { return };
     if f[1] == p.me.origin {
         return dself_claim(state, e, is);
     }
     let Some(ri) = rec_get(p, f[1]) else { return };
-    {
+    let repair = {
         let d = &p.ds[ri];
-        if !(e > d.d_epoch || (e == d.d_epoch && is > d.d_iseq)) {
+        let repair = ttl == 0
+            && e == d.d_epoch
+            && is == d.d_iseq
+            && e == d.repair_epoch
+            && is == d.repair_iseq
+            && serial == d.repair_serial
+            && sender == p.recs[ri].origin;
+        if !repair && !(e > d.d_epoch || (e == d.d_epoch && is > d.d_iseq)) {
             p.c_dstale += 1;
             return;
         }
-    }
+        repair
+    };
     if djump_refused(state, from, ri, e, is) {
         return;
     }
@@ -1231,8 +1286,15 @@ fn rx_dsnap(state: &mut HubState, from: usize, f: &[&str]) {
     };
     let complete = d.sn_mask == full;
     if complete {
+        if repair && d.sn.fnv() != d.repair_hash {
+            d.sn = P2Items::default();
+            d.sn_on = false;
+            p.c_dbad += 1;
+            return;
+        }
         d.items = std::mem::take(&mut d.sn);
         d.sn_on = false;
+        d.repair_epoch = 0;
         d.d_epoch = e;
         d.d_iseq = is;
         d.seen_epoch = e; // a forged far-ahead I cannot keep later ones out
@@ -1241,7 +1303,7 @@ fn rx_dsnap(state: &mut HubState, from: usize, f: &[&str]) {
         p.c_dsnap_ok += 1;
     }
     let out_ttl = if ttl == 0 { P2_TTL_HOPS - 1 } else { ttl - 1 };
-    if out_ttl > 0 {
+    if !repair && out_ttl > 0 {
         let frame = format!(
             "N|{}|{}|{}|{out_ttl}|{}|{}|{}",
             f[1], f[2], f[3], f[5], f[6], f[7]
@@ -1323,6 +1385,23 @@ fn rx_dpull(state: &mut HubState, from: usize, o: &str) {
     if !id_ok(o) {
         return bad(state);
     }
+    // CL-13: one full snapshot per origin and link per half retry period.  A
+    // requester asks again no sooner than P2_PULL_RETRY_MS (dpull), so a real
+    // gap is still answered; a peer that repeats Y| is not.
+    {
+        let now = now_ms();
+        let y = &mut state.clients[from].p2_y;
+        if let Some(e) = y.iter_mut().find(|e| e.0 == o) {
+            if now - e.1 < P2_PULL_RETRY_MS / 2 {
+                return;
+            }
+            e.1 = now;
+        } else if y.len() < P2_Y_SLOTS {
+            y.push((o.to_string(), now));
+        } else if let Some(e) = y.iter_mut().min_by_key(|e| e.1) {
+            *e = (o.to_string(), now);
+        }
+    }
     let Some(p) = state.p2.as_ref() else { return };
     if o == p.me.origin {
         let (e, is, own) = (p.me.epoch, p.iseq, p.own.clone());
@@ -1344,7 +1423,9 @@ fn dhandshake(state: &mut HubState, from: usize, origin: &str, caps: &str) -> bo
     if origin != peer_uuid(state, from) {
         return true;
     }
+    state.clients[from].p2_h = caps_has(caps, "h");
     state.clients[from].p2_g = caps_has(caps, "g"); // 2.5.7: gets gx| lines and digests
+    state.clients[from].p2_t = caps_has(caps, "t"); // 2.5.7: gets J| lines (a server's TLS) and digests
     if !caps_has_d(caps) {
         crate::hlog_warning!(
             "[MESH] {} at {} sends no presence detail (a hub before {MESH_MIN_VERSION}): link \
@@ -1396,8 +1477,23 @@ fn rx_k(state: &mut HubState, from: usize, f: &[&str]) {
     let Some(ri) = rec_find(p, &sender) else {
         return;
     };
-    if format!("{:016x}", p.ds[ri].items.fnv()) != f[3] {
-        dpull(state, ri, from);
+    if format!("{:016x}", p.ds[ri].items.fnv()) == f[3] {
+        p.ds[ri].repair_epoch = 0;
+        return;
+    }
+    if dpull(state, ri, from) {
+        let Some(p) = state.p2.as_mut() else { return };
+        let d = &mut p.ds[ri];
+        if d.d_epoch == p.recs[ri].epoch && d.d_epoch > 0 {
+            if d.sn_on && d.sn_epoch == d.d_epoch && d.sn_iseq == d.d_iseq {
+                d.sn = P2Items::default();
+                d.sn_on = false;
+            }
+            d.repair_epoch = d.d_epoch;
+            d.repair_iseq = d.d_iseq;
+            d.repair_hash = u64::from_str_radix(f[3], 16).expect("validated hexadecimal hash");
+            d.repair_serial = state.clients[from].conn_serial;
+        }
     }
 }
 
@@ -1610,7 +1706,9 @@ fn self_claim(state: &mut HubState, e: u64, s: u64) {
         p.me.seq = 0;
         p.iseq = 0; // the detail restarts at the new epoch: flood it
         p.dstorm = true;
-        epoch_write(p.me.epoch);
+        if !p.epoch_keep {
+            epoch_write(p.me.epoch); // an unread file may hold a higher count
+        }
         crate::hlog_warning!(
             "[PRESENCE] a peer holds our record at epoch {e}: boot counter moved to {}\n",
             p.me.epoch
@@ -1703,6 +1801,8 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
             });
         }
     }
+    // A well-formed frame, new or not: the peer speaks presence v2.
+    state.clients[from].p2_seen = true;
     let caps = if f[5] == "-" { "" } else { f[5] };
     if !dhandshake(state, from, f[1], caps) {
         return;
@@ -1714,7 +1814,7 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
     let Some(ri) = rec_get(p, f[1]) else { return };
     let newer = {
         let r = &p.recs[ri];
-        e > r.epoch || (e == r.epoch && s > r.seq)
+        e > r.epoch || (e == r.epoch && (s > r.seq || (s == r.seq && r.caps_missing)))
     };
     if !newer || jump_refused(state, from, ri, e, s) {
         return;
@@ -1728,6 +1828,7 @@ fn rx_snap(state: &mut HubState, from: usize, f: &[&str]) {
     } else {
         f[5].to_string()
     };
+    r.caps_missing = false;
     r.epoch = e;
     r.seq = s;
     r.links = links;
@@ -1837,6 +1938,7 @@ fn rx_delta(state: &mut HubState, from: usize, f: &[&str]) {
     {
         return bad(state);
     }
+    state.clients[from].p2_seen = true; // as in rx_snap
     let Some(p) = state.p2.as_mut() else { return };
     if f[1] == p.me.origin {
         return self_claim(state, e, s);
@@ -1854,12 +1956,16 @@ fn rx_delta(state: &mut HubState, from: usize, f: &[&str]) {
         return; // stale: a snapshot had it
     }
     let mut applied = false;
+    let new_epoch = e > r.epoch && s == 1;
     if e == r.epoch && s == r.seq + 1 {
         applied = apply(r, f[5], f[6], since as i64);
-    } else if e > r.epoch && s == 1 {
+    } else if new_epoch {
         // A restart: its first change, on an empty record.
         r.epoch = e;
         r.seq = 0;
+        r.caps.clear();
+        r.caps_missing = true;
+        r.pull_next_ms = 0;
         r.links.clear();
         r.bots.clear();
         applied = apply(r, f[5], f[6], since as i64);
@@ -1872,8 +1978,9 @@ fn rx_delta(state: &mut HubState, from: usize, f: &[&str]) {
         r.stamp = stamp;
         r.rdirty = true;
         p.ds[ri].overlay_due = true;
-    } else {
-        pull(state, ri, from); // a gap (or a full list): fetch the record
+    }
+    if !applied || new_epoch {
+        pull(state, ri, from); // missing caps, a gap or a full list: fetch the record
     }
     if let Some(p) = state.p2.as_mut()
         && e == p.recs[ri].epoch
@@ -1944,7 +2051,7 @@ fn rx_digest(state: &mut HubState, from: usize, list: &str) -> bool {
         let Some(ri) = rec_get(p, o) else { continue };
         let newer = {
             let r = &p.recs[ri];
-            e > r.epoch || (e == r.epoch && s > r.seq)
+            e > r.epoch || (e == r.epoch && (s > r.seq || (s == r.seq && r.caps_missing)))
         };
         if newer && !jump_refused(state, from, ri, e, s) {
             pull(state, ri, from);
@@ -1991,10 +2098,8 @@ pub fn rx(state: &mut HubState, from: usize, payload: &str) {
     } else if n == 2 && f[0] == "Y" && d_ok {
         rx_dpull(state, from, f[1]);
     } else if n == 8 && f[0] == "S" {
-        state.clients[from].p2_seen = true;
         rx_snap(state, from, &f);
     } else if n == 8 && f[0] == "D" {
-        state.clients[from].p2_seen = true;
         rx_delta(state, from, &f);
     } else if n == 3 && f[0] == "H" {
         rx_hash(state, from, &f);
@@ -2032,8 +2137,12 @@ pub fn init(state: &mut HubState) {
     let mut p = Box::<P2State>::default();
     p.me.origin = state.hub_uuid.clone();
     p.me.caps = P2_CAPS_SELF.to_string(); // G1 detail capable
-    p.me.epoch = epoch_read() + 1;
-    epoch_write(p.me.epoch);
+    let (prev, may_write) = epoch_read();
+    p.me.epoch = prev + 1;
+    p.epoch_keep = !may_write;
+    if may_write {
+        epoch_write(p.me.epoch);
+    }
     let now = now_ms();
     // The full round lands half a digest period off the digest ticks.
     p.next_full_ms = now + P2_FULL_EVERY_MS + P2_DIGEST_MS / 2;
@@ -2339,4 +2448,197 @@ pub fn digest_keepalive(state: &HubState, c: &crate::state::HubClient) -> bool {
         return false;
     }
     state.peers.iter().any(|pc| pc.connected && pc.fd == c.fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_read_only_a_missing_file_is_first_boot() {
+        let dir = std::env::temp_dir().join(format!("p2epoch{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("epoch");
+        let p = path.to_str().unwrap();
+        let clock = u64::try_from(crate::cstr::now()).unwrap();
+        assert_eq!(epoch_read_at(p), (0, true));
+        std::fs::write(&path, "7\n").unwrap();
+        assert_eq!(epoch_read_at(p), (7, true));
+        // Not a counter: the clock stands in and the file may be replaced.
+        std::fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+        let (v, w) = epoch_read_at(p);
+        assert!(v >= clock && w);
+        std::fs::write(&path, "").unwrap();
+        assert!(epoch_read_at(p).0 >= clock);
+        // A read error (here a directory) keeps the file: no write.
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let (v, w) = epoch_read_at(sub.to_str().unwrap());
+        assert!(v >= clock && !w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::state::{HubClient, PeerConfig};
+
+    fn linked_state() -> HubState {
+        let mut state = HubState::new();
+        state.hub_uuid = "me".into();
+        let mut p = Box::<P2State>::default();
+        p.me.origin = "me".into();
+        p.me.epoch = 1;
+        p.me.seq = 1;
+        p.me.links = vec!["s".into(), "x".into()];
+        state.p2 = Some(p);
+        for (fd, uuid) in [(10, "s"), (11, "x")] {
+            let mut c = HubClient::new_detached(fd, "127.0.0.1", MAX_BUFFER);
+            c.typ = ClientType::Hub;
+            c.authenticated = true;
+            c.peer_heard = true;
+            c.p2_d = true;
+            c.p2_dsent = true;
+            state.clients.push(c);
+            state.peers.push(PeerConfig {
+                uuid: uuid.into(),
+                connected: true,
+                fd,
+                ..Default::default()
+            });
+        }
+        state
+    }
+
+    fn queued(state: &HubState, ci: usize, payload: &[u8]) -> bool {
+        state.clients[ci].out_lanes[Lane::Delta.index()]
+            .msgs
+            .iter()
+            .any(|m| m.cmd == CMD_PRESENCE2 && m.payload.as_slice() == payload)
+    }
+
+    /// CL-13: a repeated Y| is answered once per half retry period.
+    #[test]
+    fn a_repeated_y_pull_is_answered_once() {
+        let mut state = linked_state();
+        let me = state.p2.as_ref().unwrap().me.origin.clone();
+        let before = state.p2.as_ref().unwrap().c_dsnaps;
+        for _ in 0..20 {
+            rx_dpull(&mut state, 0, &me);
+        }
+        assert_eq!(state.p2.as_ref().unwrap().c_dsnaps, before + 1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rx_dpull(&mut state, 0, &me);
+        assert_eq!(state.p2.as_ref().unwrap().c_dsnaps, before + 2);
+        for i in 0..40 {
+            rx_dpull(&mut state, 0, &format!("o{i}"));
+        }
+        assert!(state.clients[0].p2_y.len() <= P2_Y_SLOTS);
+    }
+
+    #[test]
+    fn rejected_frame_does_not_mark_the_peer_as_speaking_v2() {
+        let mut state = linked_state();
+        for bad in [
+            "S|s|x|1|0|d|me|-",
+            "S|s|1|1|0|d|me|me,me",
+            "D|s|1|1|2|q+|x|0",
+            "D|s|1|0|2|b+|x|0",
+        ] {
+            rx(&mut state, 0, bad);
+            assert!(!state.clients[0].p2_seen, "{bad}");
+        }
+        rx(&mut state, 0, "S|s|1|1|0|d|me|-");
+        assert!(state.clients[0].p2_seen);
+        // A duplicate of a valid frame still counts.
+        rx(&mut state, 1, "S|s|1|1|0|d|me|-");
+        rx(&mut state, 1, "S|s|1|1|0|d|me|-");
+        assert!(state.clients[1].p2_seen);
+    }
+
+    #[test]
+    fn equal_detail_repair_requires_direct_request_and_complete_matching_hash() {
+        let mut state = linked_state();
+        rx(&mut state, 0, "S|s|1|1|0|d|me|-");
+        rx(&mut state, 0, "N|s|1|2|0|0|1|b|bot|old");
+        let ri = rec_find(state.p2.as_ref().unwrap(), "s").unwrap();
+        let mut wanted = P2Items::default();
+        wanted.set(b'b', "bot", "new");
+        wanted.set(b'l', "x", "other");
+        let (n, h) = hash(state.p2.as_ref().unwrap(), true);
+        let k = format!("K|{n}|{h:016x}|{:016x}", wanted.fnv());
+        rx(&mut state, 0, "N|s|1|2|0|0|1|b|bot|unrequested");
+        rx(&mut state, 0, &k);
+        assert!(queued(&state, 0, b"Y|s"));
+        rx(&mut state, 1, "N|s|1|2|0|0|2|b|bot|new");
+        assert!(!state.p2.as_ref().unwrap().ds[ri].sn_on);
+        rx(&mut state, 0, "N|s|1|2|0|0|2|b|bot|new");
+        assert_eq!(
+            state.p2.as_ref().unwrap().ds[ri]
+                .items
+                .get(b'b', "bot")
+                .unwrap()
+                .body,
+            "old"
+        );
+        rx(&mut state, 0, "N|s|1|2|0|1|2|l|x|wrong");
+        assert_eq!(
+            state.p2.as_ref().unwrap().ds[ri]
+                .items
+                .get(b'b', "bot")
+                .unwrap()
+                .body,
+            "old"
+        );
+        state.clients[0].conn_serial += 1;
+        rx(&mut state, 0, "N|s|1|2|0|0|2|b|bot|new");
+        assert!(!state.p2.as_ref().unwrap().ds[ri].sn_on);
+        state.p2.as_mut().unwrap().ds[ri].pull_next_ms = 0;
+        rx(&mut state, 0, &k);
+        rx(&mut state, 0, "N|s|1|2|0|1|2|l|x|other");
+        rx(&mut state, 0, "N|s|1|2|0|0|2|b|bot|new");
+        let d = &state.p2.as_ref().unwrap().ds[ri];
+        assert_eq!(d.items.v, wanted.v);
+        assert_eq!(d.d_iseq, 2);
+        assert_eq!(d.repair_epoch, 0);
+        assert!(!queued(&state, 1, b"N|s|1|2|15|0|2|b|bot|new"));
+    }
+
+    #[test]
+    fn delta_first_restart_completes_capabilities_at_same_version() {
+        for delta_first in [false, true] {
+            let mut state = linked_state();
+            rx(&mut state, 0, "S|s|1|1|0|d|me|old:1");
+            let ri = rec_find(state.p2.as_ref().unwrap(), "s").unwrap();
+            let snap = "S|s|2|1|0|d,g|me|new:2";
+            let delta = "D|s|2|1|1|b+|new|2";
+            if delta_first {
+                rx(&mut state, 0, delta);
+                let p = state.p2.as_ref().unwrap();
+                assert!(p.recs[ri].caps_missing);
+                assert!(p.recs[ri].caps.is_empty());
+                assert!(snap_frame(&p.recs[ri], 0).is_none());
+                assert_eq!(hash(p, false).0, 1);
+                assert!(queued(&state, 0, b"R|s"));
+                state.p2.as_mut().unwrap().recs[ri].pull_next_ms = 0;
+                rx(&mut state, 0, "G|s:2:1");
+                assert_eq!(state.p2.as_ref().unwrap().c_pulls, 2);
+                rx(&mut state, 0, snap);
+            } else {
+                rx(&mut state, 0, snap);
+                rx(&mut state, 0, delta);
+            }
+            let p = state.p2.as_mut().unwrap();
+            assert_eq!(p.recs[ri].caps, "d,g");
+            assert!(!p.recs[ri].caps_missing);
+            assert_eq!(
+                p.recs[ri].bots,
+                [P2Bot {
+                    id: "new".into(),
+                    since: 2
+                }]
+            );
+            reach(p, now_ms());
+            dreach(&mut state);
+            assert!(state.p2.as_ref().unwrap().ds[ri].dreach);
+        }
+    }
 }

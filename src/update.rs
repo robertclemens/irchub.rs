@@ -378,6 +378,7 @@ fn tls_ready() -> bool {
 fn agent_with_budget(q: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent("irchub-updater/1.0")
+        .tls_config(crate::ca_certs::ureq_tls())
         .timeout_connect(Some(std::time::Duration::from_secs(if q > 0 {
             5
         } else {
@@ -564,8 +565,8 @@ fn fetch_verified_manifest(base: &str, budget: u64) -> Result<String, String> {
 /// A short-lived copy of a VERIFIED manifest per tree URL, for the callers
 /// that run on the event loop (a plan step, `upgrade start`, a roll-up
 /// presence burst): one fetch serves them all.  Only text that passed the
-/// signature check is stored; a failure is never cached.  C
-/// `fetch_manifest_cached`.
+/// signature check is stored; a failed read is only remembered for
+/// `MANIFEST_FAIL_TTL_S` (M-21), never as text.  C `fetch_manifest_cached`.
 const MANIFEST_CACHE_SLOTS: usize = 4;
 const MANIFEST_CACHE_TTL_S: u64 = 60;
 const MANIFEST_CACHE_MAX: usize = 1024 * 1024;
@@ -578,11 +579,53 @@ struct ManifestSlot {
 
 static MANIFEST_CACHE: std::sync::Mutex<Vec<ManifestSlot>> = std::sync::Mutex::new(Vec::new());
 
+/// M-21: a failed read is remembered for this long per tree, with the message
+/// it gave, so one request that asks about many nodes asks a dead release
+/// server once.  The same answer comes back as the failed fetch gave; the
+/// admin's next command clears it (`manifest_cache_clear`).
+const MANIFEST_FAIL_TTL_S: u64 = 15;
+
+struct FailSlot {
+    tree: String,
+    err: String,
+    at: std::time::Instant,
+}
+
+static MANIFEST_FAIL: std::sync::Mutex<Vec<FailSlot>> = std::sync::Mutex::new(Vec::new());
+
+/// The remembered failure of `tree` at `now`, if one is still fresh.
+fn fail_memo_get(tree: &str, now: std::time::Instant) -> Option<String> {
+    let mut f = MANIFEST_FAIL.lock().ok()?;
+    let ttl = std::time::Duration::from_secs(MANIFEST_FAIL_TTL_S);
+    f.retain(|s| now.saturating_duration_since(s.at) < ttl);
+    f.iter().find(|s| s.tree == tree).map(|s| s.err.clone())
+}
+
+/// Remember that reading `tree` failed with `err` at `now`.
+fn fail_memo_put(tree: &str, err: &str, now: std::time::Instant) {
+    if let Ok(mut f) = MANIFEST_FAIL.lock() {
+        f.retain(|s| s.tree != tree);
+        if f.len() >= MANIFEST_CACHE_SLOTS
+            && let Some(old) = (0..f.len()).min_by_key(|&i| f[i].at)
+        {
+            f.remove(old);
+        }
+        f.push(FailSlot {
+            tree: tree.to_string(),
+            err: err.to_string(),
+            at: now,
+        });
+    }
+}
+
 /// Drop every cached manifest: an admin's `upgrade start` / releases view
 /// reads what is published now (a release made seconds ago included).
 pub fn manifest_cache_clear() {
     if let Ok(mut c) = MANIFEST_CACHE.lock() {
         c.clear();
+    }
+    if let Ok(mut f) = MANIFEST_FAIL.lock() {
+        f.clear();
     }
 }
 
@@ -594,7 +637,16 @@ fn fetch_manifest_cached(tree: &str) -> Result<String, String> {
             return Ok(s.text.clone());
         }
     }
-    let m = fetch_verified_manifest(tree, HUB_UPDATE_QUICK_TIMEOUT)?;
+    if let Some(e) = fail_memo_get(tree, std::time::Instant::now()) {
+        return Err(e);
+    }
+    let m = match fetch_verified_manifest(tree, HUB_UPDATE_QUICK_TIMEOUT) {
+        Ok(m) => m,
+        Err(e) => {
+            fail_memo_put(tree, &e, std::time::Instant::now());
+            return Err(e);
+        }
+    };
     if m.is_empty() || m.len() > MANIFEST_CACHE_MAX {
         return Ok(m);
     }
@@ -634,6 +686,21 @@ struct ManifestRow {
     needs: String,
 }
 
+/// Can a host of `arch`/`libc` take a row with these columns?  A binary row
+/// with libc "any" is a static Linux build: only gnu / musl hosts take it;
+/// source fits any libc.  Shared by `fits_host` and `has_build`; C
+/// `row_platform_fits`.
+fn platform_fits(row_arch: &str, row_libc: &str, row_kind: &str, arch: &str, libc: &str) -> bool {
+    if row_arch != "any" && !row_arch.eq_ignore_ascii_case(arch) {
+        return false;
+    }
+    if row_libc == "any" {
+        !row_kind.eq_ignore_ascii_case("bin") || libc == "gnu" || libc == "musl"
+    } else {
+        row_libc.eq_ignore_ascii_case(libc)
+    }
+}
+
 impl ManifestRow {
     /// Ok when this host can take the row, else why not.  A binary row with
     /// libc "any" is a static Linux build: only Linux hosts (gnu / musl) take
@@ -641,20 +708,16 @@ impl ManifestRow {
     /// skipped without a download; unknown leaves it to -selftest.  C
     /// `row_fits_host`.
     fn fits_host(&self) -> Result<(), String> {
-        let libc = host_libc();
-        let nofit = || "no artifact for this host arch/libc".to_string();
-        if self.arch != "any" && !self.arch.eq_ignore_ascii_case(&host_arch()) {
-            return Err(nofit());
+        if !platform_fits(
+            &self.arch,
+            &self.libc,
+            &self.kind,
+            &host_arch(),
+            &host_libc(),
+        ) {
+            return Err("no artifact for this host arch/libc".to_string());
         }
-        let linux_host = libc == "gnu" || libc == "musl";
         let bin = self.kind.eq_ignore_ascii_case("bin");
-        if if self.libc == "any" {
-            bin && !linux_host
-        } else {
-            !self.libc.eq_ignore_ascii_case(&libc)
-        } {
-            return Err(nofit());
-        }
         if bin
             && self.libc.eq_ignore_ascii_case("gnu")
             && !self.libc_min.is_empty()
@@ -1111,8 +1174,9 @@ pub fn can_take(target_ver: &str, variant: &str, min_from: &str) -> Result<(), S
     }
     let manifest =
         fetch_verified_manifest(&format!("{root}/{want_variant}"), HUB_UPDATE_QUICK_TIMEOUT)?;
-    let row = match manifest_select(&manifest, target_ver, want_variant) {
-        Ok(row) => row,
+    // the stage tries each candidate in turn: so does this
+    let rows = match manifest_candidates(&manifest, target_ver, want_variant) {
+        Ok(rows) => rows,
         // This CPU cannot run the wanted build: say so, and when the OTHER
         // build of the same version fits, say that too.  Never switches.
         Err(why) if why.starts_with("this CPU lacks ") => {
@@ -1128,21 +1192,36 @@ pub fn can_take(target_ver: &str, variant: &str, min_from: &str) -> Result<(), S
         }
         Err(why) => return Err(why),
     };
-    let name = row.url.rsplit('/').next().unwrap_or(&row.url);
-    if !name.starts_with("irchub-") {
-        return Err("manifest artifact is not a irchub release".to_string());
-    }
     let Ok(exe) = std::env::current_exe() else {
         return Ok(()); // unknown: the commit's own check will say
     };
-    preflight_host(
-        &exe.display().to_string(),
-        HUB_CONFIG_FILE,
-        &row.url,
-        row.size,
-        &row.kind,
-        want_variant,
-    )
+    // One candidate that fits is enough; when none does, the best one's reason is told.
+    let mut first: Option<String> = None;
+    for row in &rows {
+        let name = row.url.rsplit('/').next().unwrap_or(&row.url);
+        if !name.starts_with("irchub-") {
+            first.get_or_insert_with(|| "manifest artifact is not a irchub release".to_string());
+            continue;
+        }
+        match preflight_host(
+            &exe.display().to_string(),
+            HUB_CONFIG_FILE,
+            &row.url,
+            row.size,
+            &row.kind,
+            want_variant,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(why) => {
+                let unreachable = why.starts_with("net: cannot reach");
+                first.get_or_insert(why);
+                if unreachable {
+                    break; // the host does not answer: no 8 s for each row
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or_default())
 }
 
 /// Does this release have something this host can install: a build for its arch and
@@ -1181,10 +1260,13 @@ pub fn has_build(root: &str, variant: &str, ver: &str, arch: &str, libc: &str) -
         let f: Vec<&str> = line.split_whitespace().collect();
         f.len() >= 5
             && version_eq(f[0], ver)
-            && f.get(6)
-                .is_none_or(|a| *a == "any" || a.eq_ignore_ascii_case(arch))
-            && f.get(7)
-                .is_none_or(|l| *l == "any" || l.eq_ignore_ascii_case(libc))
+            && platform_fits(
+                f.get(6).copied().unwrap_or("any"),
+                f.get(7).copied().unwrap_or("any"),
+                f.get(5).copied().unwrap_or("src"),
+                arch,
+                libc,
+            )
     })
 }
 
@@ -1310,6 +1392,107 @@ pub fn take_pending() -> Option<(String, String, String)> {
     parse_marker(&body?)
 }
 
+/// The same bytes?  Both regular files, read in blocks.  C `rollback_same_bytes`.
+fn rollback_same_bytes(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    // fread-like: fill each block, so a short read does not look like a difference.
+    fn fill(f: &mut std::fs::File, buf: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(n)
+    }
+    let (mut x, mut y) = ([0u8; 4096], [0u8; 4096]);
+    loop {
+        let (Some(nx), Some(ny)) = (fill(&mut fa, &mut x), fill(&mut fb, &mut y)) else {
+            return false;
+        };
+        if nx != ny || x[..nx] != y[..ny] {
+            return false;
+        }
+        if nx == 0 {
+            return true;
+        }
+    }
+}
+
+/// Keep the live config under `saved` until the binary is back (UP-5).  A
+/// rollback runs in the one process that holds the pid lock, so a `saved` that
+/// exists when it starts is always a leftover of an earlier rollback that died
+/// or could not clean up (never a live one).  The leftover must neither block
+/// every later rollback nor be destroyed, as it may be the only copy of a
+/// config: the same file as the live config (a hard link) or one with its bytes
+/// is dropped; a different one is kept as <saved>.old and the live config is
+/// linked afresh.  C `rollback_save_live`.
+fn rollback_save_live(cfg: &std::path::Path, saved: &std::path::Path) -> bool {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let err = match fs::hard_link(cfg, saved) {
+        Ok(()) => return true,
+        Err(err) => err,
+    };
+    let (a, b) = (fs::symlink_metadata(saved), fs::symlink_metadata(cfg));
+    let (Ok(a), Ok(b)) = (a, b) else {
+        crate::hlog_error!(
+            "[UPGRADE] Could not save the live config as {}: {err}\n",
+            saved.display()
+        );
+        return false;
+    };
+    if err.raw_os_error() != Some(nix::errno::Errno::EEXIST as i32) || !a.is_file() {
+        crate::hlog_error!(
+            "[UPGRADE] Could not save the live config as {}: {err}\n",
+            saved.display()
+        );
+        return false;
+    }
+    if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        return true; // the same file: a link
+    }
+    if rollback_same_bytes(saved, cfg) {
+        if let Err(e) = fs::remove_file(saved) {
+            crate::hlog_error!(
+                "[UPGRADE] Could not remove the leftover {}: {e}\n",
+                saved.display()
+            );
+            return false;
+        }
+    } else {
+        let mut old = saved.as_os_str().to_owned();
+        old.push(".old");
+        let old = std::path::PathBuf::from(old);
+        if let Err(e) = fs::rename(saved, &old) {
+            crate::hlog_error!(
+                "[UPGRADE] Could not set aside the leftover {}: {e}\n",
+                saved.display()
+            );
+            return false;
+        }
+        crate::hlog_warning!(
+            "[UPGRADE] A different config was left at {}; kept as {}\n",
+            saved.display(),
+            old.display()
+        );
+    }
+    if let Err(e) = fs::hard_link(cfg, saved) {
+        crate::hlog_error!(
+            "[UPGRADE] Could not save the live config as {}: {e}\n",
+            saved.display()
+        );
+        return false;
+    }
+    true
+}
+
 // Restore the config first and keep a recovery link until the binary is back.
 fn rollback_files(
     exe: &std::path::Path,
@@ -1355,11 +1538,9 @@ fn rollback_files(
             crate::hlog_error!("[UPGRADE] Could not read {}: {err}\n", prev_cfg.display());
             return None;
         }
-        if let Err(err) = fs::hard_link(cfg, saved_cfg) {
-            crate::hlog_error!(
-                "[UPGRADE] Could not save the live config as {}: {err}\n",
-                saved_cfg.display()
-            );
+        // A failed link leaves both configs alone; a leftover .live from an
+        // earlier rollback is dealt with, never overwritten and never a block.
+        if !rollback_save_live(cfg, saved_cfg) {
             return None;
         }
         // Renaming two names for the same inode succeeds without moving either.
@@ -1429,7 +1610,7 @@ pub fn rollback(state: &mut HubState, reason: &str) -> bool {
         return false;
     };
     let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
-    failback_clear();
+    failback_mark_restored(reason);
 
     // Not over a restored config: it is the retained build's own file, and
     // this build would write it in its format (2.5.0+: a PBKDF2 count older
@@ -1479,14 +1660,24 @@ take_lock() {
     if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then
       i=$((i + 1)); [ "$i" -ge "$2" ] && return 1
       sleep 1
-    elif ( set -C; echo $$ >"$1.take" ) 2>/dev/null; then
-      # Only the holder of $1.take clears a stale $1, and only while it still
-      # names the dead holder it saw: two waiters can never both take over.
+    elif { rm -f "$1.tk$$"; ( set -C; echo $$ >"$1.tk$$" ) 2>/dev/null; } &&
+         [ -s "$1.tk$$" ] && ln "$1.tk$$" "$1.take" 2>/dev/null; then
+      # $1.take is only ever linked in with its pid already written, so it is
+      # never empty (a full disk fails the write, and no name appears).  Only its
+      # holder clears a stale $1, and only while it still names the dead holder it
+      # saw: two waiters can never both take over.
+      rm -f "$1.tk$$"
       [ "$(cat "$1" 2>/dev/null)" = "$h" ] && rm -f "$1"
       rm -f "$1.take"
     else
+      rm -f "$1.tk$$"
       t=$(cat "$1.take" 2>/dev/null)
-      [ -n "$t" ] && ! kill -0 "$t" 2>/dev/null && rm -f "$1.take"
+      # An empty .take can only be an older script's, left by a failed write: look
+      # once more, then remove it.
+      if [ -z "$t" ] && [ -e "$1.take" ]; then
+        sleep 1; t=$(cat "$1.take" 2>/dev/null)
+        [ -z "$t" ] && rm -f "$1.take"
+      elif [ -n "$t" ] && ! kill -0 "$t" 2>/dev/null; then rm -f "$1.take"; fi
       i=$((i + 1)); [ "$i" -ge "$2" ] && return 1
       sleep 1
     fi
@@ -1643,9 +1834,16 @@ finish() {
   exit 1
 }
 
+# CL-25: a saved pid is the installer's only while its command line says so.
+ours() { # pid
+  [ -n "$SCRIPT" ] && [ -r "/proc/$1/cmdline" ] || return 1
+  case "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" in *"$SCRIPT"*) return 0 ;; esac
+  return 1
+}
+
 restore() { # reason
   read_state
-  [ -n "$spid" ] && [ "$spid" != "$PPID" ] && [ "$spid" != "$$" ] && kill "$spid" 2>/dev/null
+  [ -n "$spid" ] && [ "$spid" != "$PPID" ] && [ "$spid" != "$$" ] && ours "$spid" && kill "$spid" 2>/dev/null
   if alive; then
     p=$(pid_now); kill "$p" 2>/dev/null
     i=0
@@ -1663,9 +1861,12 @@ restore() { # reason
     set_state failback-gave-up "" "$1; could not restore the previous build"
     return
   fi
-  [ -f "$CFG.prev" ] && cp -f "$CFG.prev" "$CFG"
+  cn=""
+  if [ -s "$CFG.prev" ]; then
+    chmod 600 "$CFG.prev" && mv -f "$CFG.prev" "$CFG" || cn="; could not restore the previous config"
+  fi
   rm -f "$PIDF"
-  set_state restored "" "$1"
+  set_state restored "" "$1$cn"
   start_exe
 }
 
@@ -1762,29 +1963,110 @@ fn failback_run(arg: &str) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Takes the upgrade back out of cron and off the disk.
-fn failback_clear() -> bool {
-    if std::path::Path::new(FAILBACK_FILE).exists() {
-        // finish exits 1 after cleanup. Retry contention once, then leave
-        // the restore's files intact and refuse a replacement upgrade.
-        let mut rc = failback_run("done");
-        if rc == CRON_RC_BUSY {
-            rc = failback_run("done");
-        }
-        if rc != 1 || std::path::Path::new(FAILBACK_FILE).exists() {
-            crate::hlog_warning!("[UPGRADE] Failback cleanup deferred ({rc})\n");
-            return false;
-        }
+/// Ends a previous failback with `run("done")`.  As C `failback_clear`: a
+/// script that cannot be run (missing, no execute bit, will not start, any
+/// exit status) is ignored and the caller goes on (DL-07).  The one exception
+/// is a script that stays busy twice (exit 5): a tick holds its lock inside
+/// finish() and would delete what the new upgrade lays down, so false = refuse.
+fn failback_done(file: &str, run: &mut dyn FnMut(&str) -> i32) -> bool {
+    if nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_err() {
+        return true;
     }
-    let _ = std::fs::remove_file(FAILBACK_STATE);
-    let _ = std::fs::remove_file(FAILBACK_CONFIRM);
+    let mut rc = run("done");
+    if rc == CRON_RC_BUSY {
+        rc = run("done");
+    }
+    if rc == CRON_RC_BUSY {
+        crate::hlog_warning!("[UPGRADE] Failback cleanup deferred ({rc})\n");
+        return false;
+    }
     true
 }
 
+/// Takes the upgrade back out of cron and off the disk.
+fn failback_clear() -> bool {
+    if !failback_done(FAILBACK_FILE, &mut failback_run) {
+        return false;
+    }
+    failback_state_remove();
+    true
+}
+
+/// The state and confirm files go whatever the script answered (C `failback_clear`):
+/// a state left as "installing" with our pid makes the build that starts next
+/// refuse to run.  For the callers that go on after a busy script.
+fn failback_state_remove() {
+    let _ = std::fs::remove_file(FAILBACK_STATE);
+    let _ = std::fs::remove_file(FAILBACK_CONFIRM);
+}
+
+/// CL-26: an in-process rollback must not take its own safety net away before the
+/// old build is running.  The script is left in place with the state set to
+/// "restored": its tick starts the old build if the exec that follows fails or the
+/// build exits at once, and cleans up once it is alive.  No script, or a state
+/// that cannot be rewritten: the plain clear, as before.
+fn failback_mark_restored(why: &str) {
+    let text = if nix::unistd::access(FAILBACK_FILE, nix::unistd::AccessFlags::X_OK).is_ok() {
+        std::fs::read_to_string(FAILBACK_STATE).ok()
+    } else {
+        None
+    };
+    let first = text.as_deref().and_then(|t| t.lines().next());
+    let Some((id, rest)) = first
+        .and_then(|l| l.split_once('|'))
+        .filter(|(id, _)| !id.is_empty())
+    else {
+        if !failback_clear() {
+            failback_state_remove();
+        }
+        return;
+    };
+    if rest.starts_with("restored|") || rest.starts_with("failback-gave-up|") {
+        return; // the script is already on it
+    }
+    let note: String = why
+        .chars()
+        .filter(|c| !matches!(c, '|' | '\r' | '\n'))
+        .take(160)
+        .collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let tmp = format!("{FAILBACK_STATE}.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let wrote = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{id}|restored|{now}||{note}\n").as_bytes()))
+        .is_ok();
+    if wrote && std::fs::rename(&tmp, FAILBACK_STATE).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    if !failback_clear() {
+        failback_state_remove();
+    }
+}
+
+/// CL-24: set when the confirm could not be written; the hub tick tries again
+/// while the state still says "started", or a good build is rolled back.
+static CONFIRM_RETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The new build is up and has proved it can do its job.
 pub fn failback_confirm() {
-    let Ok(line) = std::fs::read_to_string(FAILBACK_STATE) else {
-        return;
+    CONFIRM_RETRY.store(false, std::sync::atomic::Ordering::Relaxed);
+    let line = match std::fs::read_to_string(FAILBACK_STATE) {
+        Ok(line) => line,
+        Err(e) => {
+            // a state that could not be read is tried again; none at all is not
+            if e.kind() != std::io::ErrorKind::NotFound {
+                CONFIRM_RETRY.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
     };
     let Some((id, rest)) = line.split_once('|') else {
         return;
@@ -1802,8 +2084,15 @@ pub fn failback_confirm() {
         .open(&tmp)
         .and_then(|mut f| f.write_all(format!("{id}\n").as_bytes()))
         .is_ok();
-    if wrote {
-        let _ = std::fs::rename(&tmp, FAILBACK_CONFIRM);
+    if !wrote || std::fs::rename(&tmp, FAILBACK_CONFIRM).is_err() {
+        CONFIRM_RETRY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// From the hub tick: a confirm that failed is written again.
+pub fn failback_confirm_retry() {
+    if CONFIRM_RETRY.load(std::sync::atomic::Ordering::Relaxed) {
+        failback_confirm();
     }
 }
 
@@ -1854,10 +2143,8 @@ static CRON: std::sync::Mutex<CronState> = std::sync::Mutex::new(CronState {
 });
 
 fn cron_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    // through `cstr::now`: the clock-step test hook moves every wall read
+    u64::try_from(crate::cstr::now()).unwrap_or(0)
 }
 
 fn cron_note(c: &mut CronState, rc: i32, now: u64) {
@@ -1983,6 +2270,7 @@ pub fn cron_tick(exe: &str) -> bool {
             c.ours = false;
             // C: snprintf into g_cron_status[CRON_STATUS_MAX + 1]
             c.status = crate::cstr::trunc_string(&format!("failed:{why}"), CRON_STATUS_MAX + 1);
+            c.ours = false; // a failed check is not "ours": no later line may overwrite it
             c.next = now + CRON_CHECK_SECS;
         } else {
             let arg = match c.wanted {
@@ -2004,6 +2292,7 @@ pub fn cron_tick(exe: &str) -> bool {
                 let _ = std::fs::remove_file(CRON_HELPER);
                 c.ours = false;
                 c.status = "failed:cannot start the helper".to_string();
+                c.ours = false;
             }
             // Set before it finishes: an order that arrives meanwhile clears this,
             // and must not be overwritten when this child ends.
@@ -2606,8 +2895,13 @@ fn stage_one(id: u64, work: &str, row: &ManifestRow) -> Result<(), (&'static str
             format!("new build failed its selftest: {}", clip(&e, 200)),
         )
     })?;
+    // CL-04: on the disk before it counts as staged.
+    std::fs::File::open(&bin)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| ("dir", "could not sync the staged build".to_string()))?;
     std::fs::rename(&bin, format!("{work}/new"))
         .map_err(|_| ("dir", "could not keep the staged build".to_string()))?;
+    let _ = crypto::fsync_parent(&format!("{work}/new"));
     let _ = std::fs::remove_dir_all(&bdir);
     let _ = std::fs::remove_file(&archive);
     Ok(())
@@ -2644,17 +2938,48 @@ fn stage_finish(
     s.ready
 }
 
-/// A hub's STAGE.  Starting again for the same build is a no-op, so a repeat costs
-/// nothing.
+/// The staged build is still there to be run (C `access(STAGE_DIR "/new", X_OK)`).
+fn stage_new_runnable() -> bool {
+    path_runnable(&format!("{STAGE_DIR}/new"))
+}
+
+fn path_runnable(path: &str) -> bool {
+    nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
+}
+
+/// A repeated STAGE start that changes nothing: the same run, build and variant,
+/// and either still working or ready with its files (`runnable`) still there.  A
+/// ready stage whose files are gone is restarted (C `hub_update_stage_start`).
+fn stage_start_is_repeat(
+    s: &StageState,
+    id: &str,
+    ver: &str,
+    variant: &str,
+    runnable: bool,
+) -> bool {
+    stage_is_for(s, id, ver, variant) && (s.running || (s.ready && runnable))
+}
+
+/// Is this stage for exactly this run id, version and (normalised) variant?
+fn stage_is_for(s: &StageState, id: &str, ver: &str, variant: &str) -> bool {
+    let want = if variant.is_empty() {
+        host_variant()
+    } else {
+        variant
+    };
+    s.id == id && s.ver == ver && s.var == want
+}
+
+/// A hub's STAGE.  Starting again for the same run and build is a no-op, so a
+/// repeat costs nothing; a changed version or variant restarts the stage.
 pub fn stage_start(id: &str, ver: &str, variant: &str) {
     let Ok(mut g) = STAGE.lock() else {
         return;
     };
     if let Some(s) = g.as_ref()
-        && s.id == id
-        && (s.running || s.ready)
+        && stage_start_is_repeat(s, id, ver, variant, stage_new_runnable())
     {
-        return;
+        return; // a ready stage whose files are gone is restarted below
     }
     stage_cancel_build();
     stage_rm();
@@ -2702,6 +3027,34 @@ pub fn stage_start(id: &str, ver: &str, variant: &str) {
     });
 }
 
+/// Clear the stage only when it belongs to run `id`: a late abort of an older run
+/// must not drop the build staged for a newer one.
+pub fn stage_clear_for(id: &str) {
+    let mine = STAGE
+        .lock()
+        .is_ok_and(|g| g.as_ref().is_some_and(|s| !id.is_empty() && s.id == id));
+    if mine {
+        stage_clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stage_test_set(id: &str) {
+    *STAGE.lock().unwrap() = Some(StageState {
+        id: id.to_string(),
+        ..Default::default()
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn stage_test_id() -> String {
+    STAGE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(String::new(), |s| s.id.clone())
+}
+
 pub fn stage_clear() {
     if let Ok(mut g) = STAGE.lock() {
         stage_cancel_build();
@@ -2711,8 +3064,8 @@ pub fn stage_clear() {
     }
 }
 
-/// The last report could not be sent (no hub link, or the driver's peer link is
-/// down): say the current state again on the next tick.
+/// The last report could not be sent (link unavailable or send rejected);
+/// say the current state again on the next tick.
 pub fn stage_unsaid() {
     if let Ok(mut g) = STAGE.lock()
         && let Some(s) = g.as_mut()
@@ -2755,10 +3108,12 @@ pub fn stage_tick() -> Option<(String, String)> {
 
 /// A stage belongs to one process: whatever a dead one left is rubbish.
 pub fn stage_boot_clean() {
-    // On this thread, before daemonize(): a removal thread would die with
-    // the parent at the fork and leave .upgrade.stage.old.* behind for good
-    // (seen on a production hub, 2026-12-06).  The C build forks a detached
-    // rm, which outlives its parent; a dead stage is small enough to wait for.
+    // On this thread: a removal thread would die with the process at an exit
+    // or exec and leave .upgrade.stage.old.* behind for good (seen on a
+    // production hub, 2026-12-06).  Called once the pid lock is held (after
+    // daemonize()), never before: a second copy started by the keepalive cron
+    // line must not delete the running hub's stage.  The C build forks a
+    // detached rm; a dead stage is small enough to wait for.
     let _ = std::fs::remove_dir_all(STAGE_DIR);
     // and what an earlier process had set aside but not finished removing
     if let Ok(rd) = std::fs::read_dir(".") {
@@ -2818,9 +3173,23 @@ pub fn tidy_due(exe: &str) -> i64 {
     if t > 0 { t + HUB_UPGRADE_TIDY_SECS } else { 0 }
 }
 
+/// Removes one kept file: true when it was removed, false when it was not
+/// there; any other failure is logged and counted in `errs`.
+fn tidy_remove(path: &str, errs: &mut u32) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            *errs += 1;
+            crate::hlog_warning!("[UPGRADE] Could not remove {path}: {e}\n");
+            false
+        }
+    }
+}
+
 /// Once a minute from the hub tick.  `busy`: an upgrade or plan is active on
 /// this hub; a marker, an install or a stage here count too.  True when it
-/// removed something.
+/// removed a file or scheduled a stage removal.
 pub fn tidy_tick(exe: &str, busy: bool) -> bool {
     static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let now = crate::cstr::now();
@@ -2843,9 +3212,11 @@ pub fn tidy_tick(exe: &str, busy: bool) -> bool {
     if t == 0 || now < t + HUB_UPGRADE_TIDY_SECS {
         return false;
     }
-    let had_exe = !exe.is_empty() && std::fs::remove_file(&prev_exe).is_ok();
-    let had_cfg = std::fs::remove_file(&prev_cfg).is_ok();
-    let had_failed = !exe.is_empty() && std::fs::remove_file(format!("{exe}.failed")).is_ok();
+    let mut errs = 0;
+    let mut rm = |p: &str| tidy_remove(p, &mut errs);
+    let had_exe = !exe.is_empty() && rm(&prev_exe);
+    let had_cfg = rm(&prev_cfg);
+    let had_failed = !exe.is_empty() && rm(&format!("{exe}.failed"));
     let mut stages = 0;
     if let Ok(rd) = std::fs::read_dir(".") {
         for e in rd.flatten() {
@@ -2857,8 +3228,15 @@ pub fn tidy_tick(exe: &str, busy: bool) -> bool {
             }
         }
     }
+    if errs > 0 {
+        // A file that will not go: look again in an hour, not every minute.
+        NEXT.store(now + 3600, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !(had_exe || had_cfg || had_failed || stages > 0) {
+        return false;
+    }
     crate::hlog_info!(
-        "[UPGRADE] Removed what the last upgrade kept for rollback (previous build: {}, previous config: {}, failed build: {}, set-aside stages: {}) after {} days\n",
+        "[UPGRADE] Removed what the last upgrade kept for rollback (previous build: {}, previous config: {}, failed build: {}, set-aside stages scheduled: {}) after {} days\n",
         if had_exe { "yes" } else { "no" },
         if had_cfg { "yes" } else { "no" },
         if had_failed { "yes" } else { "no" },
@@ -2878,7 +3256,7 @@ fn stage_ready_for(id: &str, ver: &str, variant: &str) -> bool {
     STAGE.lock().ok().is_some_and(|g| {
         g.as_ref()
             .is_some_and(|s| s.ready && s.id == id && s.ver == ver && s.var == want)
-            && std::path::Path::new(&format!("{STAGE_DIR}/new")).exists()
+            && stage_new_runnable()
     })
 }
 
@@ -3066,7 +3444,9 @@ pub fn commit(
             "no peer link",
         );
     if !staged {
-        failback_clear();
+        if !failback_clear() {
+            failback_state_remove();
+        }
         let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
         let _ = std::fs::remove_file(&prev_exe);
         let _ = std::fs::remove_file(&prev_cfg);
@@ -3085,11 +3465,15 @@ pub fn commit(
     let err = Command::new(format!("./{HUB_UPGRADE_SCRIPT}")).exec();
     // exec failed: <exe> was never moved.
     crate::hlog_info!("[UPGRADE] Could not run {HUB_UPGRADE_SCRIPT}: {err}\n");
-    failback_clear();
+    if !failback_clear() {
+        failback_state_remove();
+    }
     let _ = std::fs::remove_file(&prev_exe);
     let _ = std::fs::remove_file(&prev_cfg); // holds the hub key: no leftover snapshot
     let _ = std::fs::remove_file(HUB_UPGRADE_MARKER_FILE);
     eprintln!("exec of the upgrade script failed: {err}");
+    // CL-03: the old build is still in place, so start it rather than leave the hub down.
+    let _ = Command::new(&state.executable_path).exec();
     std::process::exit(1);
 }
 
@@ -3132,6 +3516,222 @@ fn cpu_missing<'a>(spec: &'a str, arch: &str, have: Option<&CpuFeatures>) -> Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_fits_shares_static_rule() {
+        // a static binary (libc any) does not fit a non-Linux host; source does
+        assert!(!platform_fits("any", "any", "bin", "x86_64", "bsd"));
+        assert!(platform_fits("any", "any", "src", "x86_64", "bsd"));
+        assert!(platform_fits("any", "any", "bin", "x86_64", "musl"));
+        assert!(platform_fits("X86_64", "GNU", "bin", "x86_64", "gnu"));
+        assert!(!platform_fits("aarch64", "any", "src", "x86_64", "gnu"));
+    }
+
+    #[test]
+    fn stage_repeat_needs_same_version_and_variant() {
+        let s = StageState {
+            id: "r1".into(),
+            ver: "2.5.7".into(),
+            var: host_variant().to_string(),
+            ..Default::default()
+        };
+        assert!(stage_is_for(&s, "r1", "2.5.7", ""));
+        assert!(stage_is_for(&s, "r1", "2.5.7", host_variant()));
+        assert!(!stage_is_for(&s, "r1", "2.5.8", ""));
+        let other = if host_variant() == "c" { "rs" } else { "c" };
+        assert!(!stage_is_for(&s, "r1", "2.5.7", other));
+        assert!(!stage_is_for(&s, "r2", "2.5.7", ""));
+    }
+
+    #[test]
+    fn tidy_remove_tells_missing_from_failed() {
+        let dir = std::env::temp_dir().join(format!("tidyrm{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f = dir.join("f");
+        std::fs::write(&f, b"x").unwrap();
+        let mut errs = 0;
+        assert!(tidy_remove(f.to_str().unwrap(), &mut errs));
+        assert!(!tidy_remove(f.to_str().unwrap(), &mut errs));
+        assert_eq!(errs, 0);
+        // a directory is not removable with remove_file: a real failure
+        assert!(!tidy_remove(dir.join("sub").to_str().unwrap(), &mut errs));
+        assert_eq!(errs, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m21_failed_manifest_fetch_is_remembered_for_15_s() {
+        let t0 = std::time::Instant::now();
+        let tree = "https://m21.example/rel/a";
+        assert_eq!(fail_memo_get(tree, t0), None);
+        fail_memo_put(tree, "failed to download release manifest", t0);
+        let s14 = t0 + std::time::Duration::from_secs(14);
+        assert_eq!(
+            fail_memo_get(tree, s14).as_deref(),
+            Some("failed to download release manifest")
+        );
+        // other trees are asked on their own
+        assert_eq!(fail_memo_get("https://m21.example/rel/b", s14), None);
+        // gone after the TTL, and the admin's next command clears it at once
+        let s15 = t0 + std::time::Duration::from_secs(MANIFEST_FAIL_TTL_S);
+        assert_eq!(fail_memo_get(tree, s15), None);
+        fail_memo_put(tree, "x", t0);
+        manifest_cache_clear();
+        assert_eq!(fail_memo_get(tree, t0), None);
+        // at most MANIFEST_CACHE_SLOTS trees, the oldest goes
+        for i in 0..=MANIFEST_CACHE_SLOTS {
+            fail_memo_put(
+                &format!("https://m21.example/t{i}"),
+                "e",
+                t0 + std::time::Duration::from_secs(i as u64),
+            );
+        }
+        let now = t0 + std::time::Duration::from_secs(MANIFEST_CACHE_SLOTS as u64);
+        assert_eq!(fail_memo_get("https://m21.example/t0", now), None);
+        assert!(fail_memo_get("https://m21.example/t1", now).is_some());
+        manifest_cache_clear();
+    }
+
+    #[test]
+    fn m21_cached_fetch_asks_a_dead_tree_once() {
+        // a file:// tree with no manifest fails the same way every time
+        manifest_cache_clear();
+        let tree = "file:///nonexistent-m21-tree";
+        let first = fetch_manifest_cached(tree);
+        assert!(first.is_err());
+        let again = fail_memo_get(tree, std::time::Instant::now());
+        assert_eq!(again.as_deref(), first.as_ref().err().map(String::as_str));
+        assert_eq!(fetch_manifest_cached(tree), first);
+        manifest_cache_clear();
+    }
+
+    /// M-26: the take_lock text is the C hub's, byte for byte.
+    #[test]
+    fn m26_take_lock_script_text_is_the_c_text() {
+        for needle in [
+            "    elif { rm -f \"$1.tk$$\"; ( set -C; echo $$ >\"$1.tk$$\" ) 2>/dev/null; } &&\n         [ -s \"$1.tk$$\" ] && ln \"$1.tk$$\" \"$1.take\" 2>/dev/null; then\n",
+            "      # $1.take is only ever linked in with its pid already written, so it is\n      # never empty (a full disk fails the write, and no name appears).  Only its\n      # holder clears a stale $1, and only while it still names the dead holder it\n      # saw: two waiters can never both take over.\n      rm -f \"$1.tk$$\"\n",
+            "    else\n      rm -f \"$1.tk$$\"\n      t=$(cat \"$1.take\" 2>/dev/null)\n      # An empty .take can only be an older script's, left by a failed write: look\n      # once more, then remove it.\n      if [ -z \"$t\" ] && [ -e \"$1.take\" ]; then\n        sleep 1; t=$(cat \"$1.take\" 2>/dev/null)\n        [ -z \"$t\" ] && rm -f \"$1.take\"\n      elif [ -n \"$t\" ] && ! kill -0 \"$t\" 2>/dev/null; then rm -f \"$1.take\"; fi\n",
+        ] {
+            assert!(FAILBACK_BODY.contains(needle), "{needle}");
+        }
+        assert!(!FAILBACK_BODY.contains("( set -C; echo $$ >\"$1.take\" )"));
+    }
+
+    /// M-26 behaviour: with a full disk (write fails) no empty .take appears and
+    /// the lock is not taken; an old empty .take is cleared.
+    #[test]
+    fn m26_take_lock_runs_in_sh() {
+        let body = FAILBACK_BODY.split("drop_locks()").next().unwrap();
+        let start = body.find("take_lock() {").unwrap();
+        let func = &body[start..];
+        let dir = std::env::temp_dir().join(format!("m26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("l");
+        // a dead holder's lock, and an empty .take left by an older script
+        std::fs::write(&lock, "999999\n").unwrap();
+        std::fs::write(dir.join("l.take"), "").unwrap();
+        let script = format!(
+            "HELD=''\n{func}\ndrop_locks() {{ :; }}\ntake_lock '{}' 8 && echo got\n",
+            lock.display()
+        );
+        let out = Command::new("sh").arg("-c").arg(script).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("got"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!dir.join("l.take").exists());
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tk"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DL-07: an old failback that cannot be run no longer blocks a later upgrade.
+    #[test]
+    fn dl07_unrunnable_failback_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("dl07-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("fb");
+        let fs = f.to_str().unwrap();
+        let mut calls = Vec::new();
+        // missing
+        assert!(failback_done(fs, &mut |a| {
+            calls.push(a.to_string());
+            0
+        }));
+        // present, no execute bit: not run, ignored
+        std::fs::write(&f, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(failback_done(fs, &mut |a| {
+            calls.push(a.to_string());
+            0
+        }));
+        assert!(calls.is_empty());
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // runs once, any status other than busy is ignored (the script could
+        // not start: -1 / 127; or it left itself behind: 0, 1, 2)
+        for rc in [-1, 127, 0, 1, 2] {
+            calls.clear();
+            assert!(failback_done(fs, &mut |a| {
+                calls.push(a.to_string());
+                rc
+            }));
+            assert_eq!(calls, ["done"]);
+        }
+        // busy once, then free: goes on
+        let mut n = 0;
+        assert!(failback_done(fs, &mut |_| {
+            n += 1;
+            if n == 1 { CRON_RC_BUSY } else { 1 }
+        }));
+        // busy twice: a live tick holds the lock; refuse
+        assert!(!failback_done(fs, &mut |_| CRON_RC_BUSY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_stage_report_is_retried() {
+        use crate::{consts::*, queue, state::*};
+        let mut state = HubState::new();
+        state.follow_id = "run".into();
+        state.follow_origin = "driver".into();
+        state.hub_uuid = "local".into();
+        let mut c = HubClient::new_detached(7, "127.0.0.1", MAX_BUFFER);
+        c.typ = ClientType::Hub;
+        c.authenticated = true;
+        state.clients.push(c);
+        state.peers.push(PeerConfig {
+            uuid: "driver".into(),
+            connected: true,
+            fd: 7,
+            ..Default::default()
+        });
+        for _ in 0..MAX_QUEUE_PER_LANE {
+            assert!(queue::send_urgent(&mut state.clients[0], CMD_PING, ""));
+        }
+        *STAGE.lock().unwrap() = Some(StageState {
+            id: "run".into(),
+            phase: "failed".into(),
+            changed: true,
+            ..Default::default()
+        });
+        crate::upgrade::stage_tick(&mut state);
+        assert_eq!(STAGE.lock().unwrap().as_ref().unwrap().said, 0);
+        state.clients[0] = HubClient::new_detached(7, "127.0.0.1", MAX_BUFFER);
+        state.clients[0].typ = ClientType::Hub;
+        state.clients[0].authenticated = true;
+        crate::upgrade::stage_tick(&mut state);
+        assert_ne!(STAGE.lock().unwrap().as_ref().unwrap().said, 0);
+        *STAGE.lock().unwrap() = None;
+    }
+
     use super::*;
     use std::cmp::Ordering::*;
 
@@ -3187,14 +3787,19 @@ mod tests {
         fs::write(&cfg, "current").unwrap();
         fs::write(&prev, "retained").unwrap();
         fs::write(&saved, "recovery").unwrap();
+        fs::remove_file(&prev_exe).unwrap();
+        // A leftover recovery copy that differs is kept aside (fix 2026-12-23,
+        // C rollback_save_live), never overwritten or deleted, and the failed
+        // rollback still leaves both configs as they were.
         assert_eq!(restore(), None);
-        assert_eq!(fs::read(&saved).unwrap(), b"recovery");
+        let aside = root.join("cfg.live.old");
+        assert_eq!(fs::read(&aside).unwrap(), b"recovery");
+        assert!(!saved.exists());
         assert_eq!(fs::read(&exe).unwrap(), b"new");
         assert_eq!(fs::read(&cfg).unwrap(), b"current");
         assert_eq!(fs::read(&prev).unwrap(), b"retained");
 
-        fs::remove_file(&saved).unwrap();
-        fs::remove_file(&prev_exe).unwrap();
+        fs::remove_file(&aside).unwrap();
         assert_eq!(restore(), None);
         assert_eq!(fs::read(&cfg).unwrap(), b"current");
         assert_eq!(fs::read(&prev).unwrap(), b"retained");
@@ -3205,6 +3810,156 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"old");
         assert_eq!(fs::read(&cfg).unwrap(), b"retained");
         assert!(!prev.exists() && !saved.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Fix 2026-12-23 (C probe case A): a stage marked ready whose files are
+    /// gone is restarted, not trusted; a working one, or a ready one with its
+    /// files, is a no-op.
+    #[test]
+    fn stage_ready_without_files_is_restarted() {
+        let v = host_variant();
+        let mk = |running: bool, ready: bool| StageState {
+            id: "run-a".into(),
+            ver: "2.9.9".into(),
+            var: v.to_string(),
+            running,
+            ready,
+            ..Default::default()
+        };
+        assert!(stage_start_is_repeat(
+            &mk(false, true),
+            "run-a",
+            "2.9.9",
+            v,
+            true
+        ));
+        assert!(!stage_start_is_repeat(
+            &mk(false, true),
+            "run-a",
+            "2.9.9",
+            v,
+            false
+        )); // unfixed: true
+        assert!(stage_start_is_repeat(
+            &mk(true, false),
+            "run-a",
+            "2.9.9",
+            v,
+            false
+        ));
+        assert!(!stage_start_is_repeat(
+            &mk(false, false),
+            "run-a",
+            "2.9.9",
+            v,
+            true
+        ));
+        assert!(!stage_start_is_repeat(
+            &mk(false, true),
+            "run-b",
+            "2.9.9",
+            v,
+            true
+        ));
+        assert!(!stage_start_is_repeat(
+            &mk(false, true),
+            "run-a",
+            "3.0.0",
+            v,
+            true
+        ));
+        // the files test is access(X_OK): present but not executable is not ready
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-stnew-XXXXXX")).unwrap();
+        let f = root.join("new");
+        let p = f.to_str().unwrap();
+        assert!(!path_runnable(p));
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert!(!path_runnable(p));
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(path_runnable(p));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn leftover_root() -> std::path::PathBuf {
+        nix::unistd::mkdtemp(&std::env::temp_dir().join("irchub-leftover-XXXXXX")).unwrap()
+    }
+
+    /// Fix 2026-12-23 (C probe case H): a leftover .irchub.cnf.live neither
+    /// blocks a rollback nor is destroyed.
+    #[test]
+    fn rollback_leftover_live_config_is_handled() {
+        use std::fs;
+        let root = leftover_root();
+        let (exe, prev_exe) = (root.join("hub"), root.join("hub.prev"));
+        let (cfg, prev, saved) = (
+            root.join("cfg"),
+            root.join("cfg.prev"),
+            root.join("cfg.live"),
+        );
+        let old = root.join("cfg.live.old");
+        let setup = || {
+            for f in [&exe, &prev_exe, &cfg, &prev, &saved, &old] {
+                let _ = fs::remove_file(f);
+            }
+            let _ = fs::remove_dir(&saved);
+            fs::write(&exe, "new").unwrap();
+            fs::write(&prev_exe, "old").unwrap();
+            fs::write(&cfg, "live-cfg").unwrap();
+            fs::write(&prev, "prev-cfg").unwrap();
+        };
+        let restore = || rollback_files(&exe, &prev_exe, &cfg, &prev, &saved);
+        // no leftover: the usual rollback
+        setup();
+        assert_eq!(restore(), Some(true));
+        assert_eq!(fs::read(&cfg).unwrap(), b"prev-cfg");
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(!saved.exists() && !old.exists());
+        // a leftover that is a hard link of the live config
+        setup();
+        fs::hard_link(&cfg, &saved).unwrap();
+        assert_eq!(restore(), Some(true)); // unfixed: refused every time
+        assert_eq!(fs::read(&cfg).unwrap(), b"prev-cfg");
+        assert!(!saved.exists() && !old.exists());
+        // a leftover copy with the same bytes
+        setup();
+        fs::write(&saved, "live-cfg").unwrap();
+        assert_eq!(restore(), Some(true));
+        assert_eq!(fs::read(&cfg).unwrap(), b"prev-cfg");
+        assert!(!saved.exists() && !old.exists());
+        // the same bytes, longer than one block
+        setup();
+        let big = "x".repeat(9000);
+        fs::write(&cfg, &big).unwrap();
+        fs::write(&saved, &big).unwrap();
+        assert_eq!(restore(), Some(true));
+        assert!(!old.exists());
+        // a leftover that differs: kept as .old, the rollback goes on
+        setup();
+        fs::write(&saved, "older-good-cfg").unwrap();
+        assert_eq!(restore(), Some(true));
+        assert_eq!(fs::read(&cfg).unwrap(), b"prev-cfg");
+        assert_eq!(fs::read(&old).unwrap(), b"older-good-cfg");
+        assert!(!saved.exists());
+        // an older .old is replaced, not stacked
+        setup();
+        fs::write(&old, "ancient").unwrap();
+        fs::write(&saved, "newer-leftover").unwrap();
+        assert_eq!(restore(), Some(true));
+        assert_eq!(fs::read(&old).unwrap(), b"newer-leftover");
+        // a leftover that is a directory or a symlink is never followed or removed: refused
+        setup();
+        fs::create_dir(&saved).unwrap();
+        assert_eq!(restore(), None);
+        assert_eq!(fs::read(&cfg).unwrap(), b"live-cfg");
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        fs::remove_dir(&saved).unwrap();
+        setup();
+        std::os::unix::fs::symlink(&cfg, &saved).unwrap();
+        assert_eq!(restore(), None);
+        assert_eq!(fs::read(&cfg).unwrap(), b"live-cfg");
+        assert!(fs::symlink_metadata(&saved).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

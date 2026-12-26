@@ -539,6 +539,7 @@ enum Pre {
     UserKey,
     UpgStart,
     NetJoin,
+    PoolTls,
 }
 
 #[derive(Clone, Default)]
@@ -553,6 +554,8 @@ struct PendingRq {
     audit_level: i32,
     /// fmt::FMT_MODE_*
     mode: i32,
+    /// Rq::ViewRun: the run asked for
+    run_id: Vec<u8>,
 }
 
 const MAX_PENDING_RQ: usize = 16;
@@ -775,16 +778,17 @@ struct CmdDef {
     args: Option<&'static str>,
 }
 
-const POOL_ADD_USAGE: &str = "server add <host[:port]> [weight=<1-100>] [max=<0-100>]";
-const POOL_SET_USAGE: &str = "server set <host[:port]|uuid> [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]";
+const POOL_ADD_USAGE: &str =
+    "server add <host[:port]> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>]";
+const POOL_SET_USAGE: &str = "server set <host[:port]|uuid> [tls=verify|noverify|off] [weight=<1-100>] [max=<0-100>] [enabled=on|off] [port=<1-65535>]";
 
 /// A server setting typed as two words ("port 6697"): the words server add
 /// and server set take (C `pool_set_key`).
 fn pool_set_key(w: &[u8], add: bool) -> bool {
-    const KEYS: [&[u8]; 4] = [b"weight", b"max", b"enabled", b"port"];
+    const KEYS: [&[u8]; 5] = [b"weight", b"max", b"tls", b"enabled", b"port"];
     KEYS.iter()
         .position(|k| *k == w)
-        .is_some_and(|i| !add || i < 2)
+        .is_some_and(|i| !add || i < 3)
 }
 
 macro_rules! cmd {
@@ -862,13 +866,13 @@ const CMDS: &[CmdDef] = &[
     cmd!("channel", Some("kick"), CMD_ADMIN_KICK_USER, B::ChanKick, 2, 0, Cf::None, Pre::None, "", "channel kick <#chan> <nick> [reason]", "have one opped bot kick a user (never a bot or authorised user)", None),
     cmd!("channel", Some("ban"), CMD_ADMIN_BAN, B::Ban, 2, 0, Cf::None, Pre::None, "", "channel ban <#chan|*> <mask> [<min>|perm] [sticky] [reason]", "the same as ban add: list a ban, and one opped bot sets it now", None),
     cmd!("server", Some("list"), CMD_ADMIN_POOL, B::Pool, 0, 0, Cf::None, Pre::None, "", "server list", "the IRC servers every hub-managed bot dials from, and the bots on each", None),
-    cmd!("server", Some("add"), CMD_ADMIN_POOL, B::Pool, 1, 4, Cf::None, Pre::None, "", POOL_ADD_USAGE, "add a server to the pool (or bring back a removed one)", None),
-    cmd!("server", Some("set"), CMD_ADMIN_POOL, B::Pool, 2, 8, Cf::None, Pre::None, "", POOL_SET_USAGE, "change one server's weight, cap, port or whether bots use it", None),
+    cmd!("server", Some("add"), CMD_ADMIN_POOL, B::Pool, 1, 4, Cf::None, Pre::None, "", POOL_ADD_USAGE, "add a server to the pool (or bring back a removed one); tls= says how bots connect (off when not given)", None),
+    cmd!("server", Some("set"), CMD_ADMIN_POOL, B::Pool, 2, 8, Cf::None, Pre::PoolTls, "", POOL_SET_USAGE, "change one server's tls setting, weight, cap, port or whether bots use it", None),
     cmd!("server", Some("del"), CMD_ADMIN_POOL, B::Pool, 1, 1, Cf::Yn, Pre::None, "", "server del <host[:port]|uuid> [force]", "remove a server (asks y/N; the last usable one only with force)", None),
     cmd!("server", Some("clear"), CMD_ADMIN_POOL, B::Pool, 1, 0, Cf::None, Pre::None, "", "server clear <host[:port]|uuid>", "undo a wrong-network flag", None),
     cmd!("server", Some("order"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server order [nick|uuid]", "each bot's assigned server and where it is now; name one for its whole order", None),
     cmd!("server", Some("rebalance"), CMD_ADMIN_POOL, B::Pool, 0, 1, Cf::None, Pre::None, "", "server rebalance [force|stop]", "how many bots are off their assigned server; force moves them there in waves", None),
-    cmd!("server", Some("network"), CMD_ADMIN_POOL, B::Pool, 0, 4, Cf::None, Pre::None, "", "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", None),
+    cmd!("server", Some("network"), CMD_ADMIN_POOL, B::Pool, 0, 5, Cf::None, Pre::None, "", "server network [show | set name=<NETWORK> alias=<a,b,...|-> pace=<0-600> maxperhost=<0-100>]", "the IRC network the bots check for: show it, or set its name, other names, the pace gap, maxperhost", None),
     cmd!("network", Some("show"), CMD_ADMIN_NETWORK, B::Fixed, 0, 0, Cf::None, Pre::None, "show", "network show", "this hub's network id, whether it is sealed, the hubs the network knows, held bots", None),
     cmd!("network", Some("join"), CMD_ADMIN_NETWORK, B::NetJoin, 6, 0, Cf::Yn, Pre::NetJoin, "", "network join <netid> <ip|host> <port> <uuid> <name|-> <key>", "join a network (only a hub with no hubs and no bots; asks y/N)", Some("netid: network show on a hub of it; the rest as hub add")),
     cmd!("ban", Some("list"), CMD_ADMIN_BAN, B::Ban, 0, 1, Cf::None, Pre::None, "", "ban list [#chan|*]", "the network's listed bans (one channel, or * = every channel)", None),
@@ -879,7 +883,7 @@ const CMDS: &[CmdDef] = &[
     cmd!("upgrade", Some("status"), CMD_ADMIN_UPGRADE_STATUS, B::Fixed, 0, 0, Cf::None, Pre::None, "", "upgrade status", "the upgrade run on this hub", None),
     cmd!("upgrade", Some("releases"), CMD_ADMIN_UPGRADE_STATUS, B::UpgReleases, 0, 0, Cf::None, Pre::None, "", "upgrade releases", "releases both products offer, and the nodes", None),
     cmd!("upgrade", Some("history"), CMD_ADMIN_UPGRADE_STATUS, B::UpgHistory, 0, 1, Cf::None, Pre::None, "", "upgrade history [<run>]", "the last upgrade runs; <run> shows one with every node", None),
-    cmd!("upgrade", Some("keep"), CMD_ADMIN_UPGRADE_STATUS, B::UpgKeep, 1, 1, Cf::None, Pre::None, "", "upgrade keep <1-20>", "how many runs every hub keeps (default 10)", None),
+    cmd!("upgrade", Some("keep"), CMD_ADMIN_UPGRADE_STATUS, B::UpgKeep, 1, 0, Cf::None, Pre::None, "", "upgrade keep <1-20>", "how many runs every hub keeps (default 10)", None),
     cmd!("upgrade", Some("start"), CMD_ADMIN_UPGRADE_NET, B::UpgStart, 1, 4, Cf::Yn, Pre::UpgStart, "", "upgrade start bot=<ver> [hub=<ver>] [nodes=<a,b=c>]", "start a rolling network upgrade (shows the plan, asks y/N)", None),
     cmd!("upgrade", Some("abort"), CMD_ADMIN_UPGRADE_STATUS, B::Fixed, 0, 0, Cf::Yn, Pre::None, "abort", "upgrade abort", "stop the run and roll back", None),
     cmd!("upgrade", Some("continue"), CMD_ADMIN_UPGRADE_STATUS, B::Fixed, 0, 0, Cf::Yn, Pre::None, "continue", "upgrade continue", "resume an upgrade on hold, leaving behind the node it waits for", None),
@@ -986,6 +990,8 @@ fn ui_flag_needed(c: &CmdDef, ws: &Words, argi: usize) -> Option<u8> {
         }
         ("channel", "mode" | "set") => (na > 1).then_some(b'c'),
         ("server", "network") => (na > 0 && eq_ic(a0, "set")).then_some(b's'),
+        // the bare preview needs no flag, as at the core (mf_payload_mutates)
+        ("server", "rebalance") => (na > 0).then_some(b's'),
         _ => cmd_flag(c)
             .filter(|f| f.len() == 1)
             .map(|f| f.as_bytes()[0]),
@@ -1298,19 +1304,22 @@ const CMD_HELP: &[CmdHelp] = &[
            ip|host port uuid name key\tone hub of that network, as hub add takes it"),
      "network join 3f9a0c...e1c1 203.0.113.5 7777 <uuid> hub1 <key>"),
     ("server", Some("add"),
-     Some("host[:port]\tthe server; no port = 6667; 6697 is TLS\n\
+     Some("host[:port]\tthe server; no port = 6667\n\
+           tls=\tverify (a bad certificate is refused), noverify (encrypted, any certificate) or off \
+           (plain text; the default, on every port)\n\
            weight=\t1-100 (default 1): a weight-2 server takes twice the bots\n\
            max=\t0-100 (default 0, no cap): at most this many bots start on it"),
-     "server add irc.example.net\nserver add irc.example.net:6697 weight=2 max=20"),
+     "server add irc.example.net\nserver add irc.example.net:6697 tls=verify weight=2 max=20"),
     ("server", Some("set"),
      Some("host[:port]|uuid\tas server list shows it (a host alone: its only entry)\n\
+           tls=\tverify, noverify or off: how bots connect (any port)\n\
            weight=\t1-100: its share of the bots\nmax=\t0-100 (0 = no cap): at most this many start on it\n\
            enabled=\toff: no bot dials it (bots on it stay); on: back in use\n\
-           port=\t1-65535: move it to another port (6697 = TLS)\n\
+           port=\t1-65535: move it to another port (its tls setting goes with it)\n\
            force\twith enabled=off on the last usable server\n\
            key value\tthe same as key=value (port 6697); several in one line"),
-     "server set irc.example.net weight=3\nserver set irc.example.net enabled=off\n\
-      server set irc.example.net port 6697"),
+     "server set irc.example.net tls=verify\nserver set irc.example.net weight=3\n\
+      server set irc.example.net enabled=off\nserver set irc.example.net port 6697"),
     ("server", Some("del"),
      Some("host[:port]|uuid\tas server list shows it; bots on it stay until they disconnect\n\
            force\tneeded for the last usable server: without one no bot can reconnect"),
@@ -1423,12 +1432,19 @@ const ARG_COMP: &[ArgComp] = &[
     ("user", Some("mask"), Some(0), Ck::Words("add del")),
     ("channel", Some("set"), Some(0), Ck::Words("default")),
     ("channel", Some("set"), None, Ck::ChSet),
-    ("server", Some("add"), None, Ck::Words("weight= max=")),
+    (
+        "server",
+        Some("add"),
+        None,
+        Ck::Words("tls=verify tls=noverify tls=off weight= max="),
+    ),
     (
         "server",
         Some("set"),
         None,
-        Ck::Words("weight= max= enabled=on enabled=off port= force"),
+        Ck::Words(
+            "tls=verify tls=noverify tls=off weight= max= enabled=on enabled=off port= force",
+        ),
     ),
     ("server", Some("del"), Some(1), Ck::Words("force")),
     ("server", Some("network"), Some(0), Ck::Words("show set")),
@@ -1667,15 +1683,7 @@ impl Ui {
     /// CR), then the prompt and the partial input are printed again.  While
     /// a command is in flight it is held until that command's marker.
     fn lm_async(&mut self, text: &[u8]) {
-        if self.term.len() + self.backlog + self.held.len() > CONSOLE_TERM_OUTQ_MAX {
-            self.dropped = self.dropped.wrapping_add(1);
-            return;
-        }
         let hold = self.line_pending();
-        let mut out = Vec::with_capacity(text.len() + 16);
-        if !hold {
-            out.push(b'\r');
-        }
         let a;
         let text = if self.ascii {
             a = fmt::ascii(text);
@@ -1683,6 +1691,26 @@ impl Ui {
         } else {
             text
         };
+        // the size it will take: CRLF per line, the CR over the prompt, and
+        // the prompt printed again; one dropped event counts once
+        let mut need = if hold { 0 } else { 1 + 2 + self.input.len() };
+        let mut p = 0;
+        while p < text.len() {
+            let n = text[p..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(text.len() - p);
+            need += n + 2;
+            p += n + 1;
+        }
+        if self.term.len() + self.backlog + self.held.len() + need > CONSOLE_TERM_OUTQ_MAX {
+            self.dropped = self.dropped.wrapping_add(1);
+            return;
+        }
+        let mut out = Vec::with_capacity(need);
+        if !hold {
+            out.push(b'\r');
+        }
         let mut p = 0;
         while p < text.len() {
             let n = text[p..]
@@ -2043,10 +2071,8 @@ impl Ui {
             // for next.
             let t = cstr(text).to_vec();
             let rep = fmt::creply_parse(&t);
-            let keep = rep
-                .res
-                .rv("id")
-                .is_none_or(|id| id == self.upg_sel_id.as_slice());
+            let keep =
+                rep.res.rv("id").unwrap_or(rq.run_id.as_slice()) == self.upg_sel_id.as_slice();
             if keep {
                 self.run_text = Some(t);
             }
@@ -2167,6 +2193,7 @@ impl Ui {
         }
         self.rq.push(PendingRq {
             kind: Rq::ViewRun,
+            run_id: id.to_vec(),
             ..PendingRq::default()
         });
         let payload = [b"history|".as_slice(), id].concat();
@@ -2212,6 +2239,7 @@ impl Ui {
         if id != self.upg_sel_id {
             self.upg_sel_id.clone_from(&id);
             self.run_text = None;
+            self.run_id.clear(); // nothing cached: ask again, even for a run asked for before
         }
         if (id != self.run_id || rev != self.run_rev) && self.request_run(&id) {
             self.run_id = id;
@@ -2251,20 +2279,26 @@ impl Ui {
             let c = self.ctx(fmt::FMT_MODE_NORMAL, &sl);
             fmt::glyph(&c, fmt::G_DASH)
         };
-        // bots in / out / moved: the hub is the nearest H row above
-        let hubs = |rows: &[TRow]| -> Vec<Vec<u8>> {
-            let mut h: Vec<u8> = Vec::new();
+        // bots in / out / moved: the hub is the nearest H row above; hubs
+        // are told apart by uuid, the name is for display (and the fallback
+        // when a row has no uuid)
+        let hubs = |rows: &[TRow]| -> Vec<Option<usize>> {
+            let mut h: Option<usize> = None;
             rows.iter()
-                .map(|r| {
+                .enumerate()
+                .map(|(i, r)| {
                     if r.typ == b'H' {
-                        h = r.name.clone();
+                        h = Some(i);
                     }
-                    h.clone()
+                    h
                 })
                 .collect()
         };
         let hub_a = hubs(&a);
         let hub_b = hubs(&b);
+        let hub_name = |rows: &'_ [TRow], h: Option<usize>| -> Vec<u8> {
+            h.map(|i| rows[i].name.clone()).unwrap_or_default()
+        };
         // UI1-4 (review 2026-12-13): the B rows of each tree by uuid, so "the
         // first B row of the other tree with this uuid" is a binary search
         let (ka, kb) = (trow_keys(&a), trow_keys(&b));
@@ -2273,13 +2307,14 @@ impl Ui {
         // unseen, not as disconnected; a hub back brings its bots in one line.
         let mut came = vec![false; b.len()];
         let mut went = vec![false; a.len()];
-        for bj in &b {
+        for (j, bj) in b.iter().enumerate() {
             if bj.typ != b'H' || bj.depth < 1 {
                 continue;
             }
-            let Some(ai) = a
+            let Some((ai_idx, ai)) = a
                 .iter()
-                .find(|ai| ai.typ == b'H' && ai.uuid == bj.uuid && ai.name == bj.name)
+                .enumerate()
+                .find(|(_, ai)| ai.typ == b'H' && ai.uuid == bj.uuid && ai.name == bj.name)
             else {
                 continue;
             };
@@ -2290,7 +2325,7 @@ impl Ui {
             let mut n = 0usize;
             if bj.online {
                 for (k, bk) in b.iter().enumerate() {
-                    if bk.typ != b'B' || hub_b[k] != bj.name {
+                    if bk.typ != b'B' || hub_b[k] != Some(j) {
                         continue;
                     }
                     if trow_find(&ka, &bk.uuid).is_some() {
@@ -2302,7 +2337,7 @@ impl Ui {
                 }
             } else {
                 for (k, ak) in a.iter().enumerate() {
-                    if ak.typ != b'B' || hub_a[k] != ai.name {
+                    if ak.typ != b'B' || hub_a[k] != Some(ai_idx) {
                         continue;
                     }
                     if trow_find(&kb, &ak.uuid).is_some() {
@@ -2358,18 +2393,24 @@ impl Ui {
             }
             match trow_find(&ka, &bj.uuid) {
                 None => {
-                    let l = fmtb(&[g_on, b" bot ", &bj.name, b" connected to ", &hub_b[j]]);
+                    let l = fmtb(&[
+                        g_on,
+                        b" bot ",
+                        &bj.name,
+                        b" connected to ",
+                        &hub_name(&b, hub_b[j]),
+                    ]);
                     self.human_event(c_cut(&l, 512), RL_DIM);
                 }
-                Some(i) if hub_a[i] != hub_b[j] => {
+                Some(i) if !same_hub(&a, hub_a[i], &b, hub_b[j]) => {
                     let l = fmtb(&[
                         g_on,
                         b" bot ",
                         &bj.name,
                         b" moved from ",
-                        &hub_a[i],
+                        &hub_name(&a, hub_a[i]),
                         b" to ",
-                        &hub_b[j],
+                        &hub_name(&b, hub_b[j]),
                     ]);
                     self.human_event(c_cut(&l, 512), RL_DIM);
                 }
@@ -2381,7 +2422,13 @@ impl Ui {
                 continue;
             }
             if trow_find(&kb, &ai.uuid).is_none() {
-                let l = fmtb(&[g_off, b" bot ", &ai.name, b" disconnected from ", &hub_a[i]]);
+                let l = fmtb(&[
+                    g_off,
+                    b" bot ",
+                    &ai.name,
+                    b" disconnected from ",
+                    &hub_name(&a, hub_a[i]),
+                ]);
                 self.human_event(c_cut(&l, 512), RL_DIM);
             }
         }
@@ -2707,7 +2754,7 @@ impl Words {
 /// words) a nick, a channel or a mask?  Those may hold '|' and go out
 /// escaped.
 fn name_arg(c: &CmdDef, ws: &Words, argi: usize, k: usize) -> bool {
-    const T: [(&str, &str, u32); 23] = [
+    const T: [(&str, &str, u32); 24] = [
         ("bot", "show", 1),
         ("bot", "del", 1),
         ("bot", "move", 1),
@@ -2716,6 +2763,7 @@ fn name_arg(c: &CmdDef, ws: &Words, argi: usize, k: usize) -> bool {
         ("server", "order", 1),
         ("user", "chan", 4),
         ("user", "mask", 4),
+        ("user", "add", 24),
         ("channel", "show", 1),
         ("channel", "who", 1),
         ("channel", "add", 1),
@@ -2812,7 +2860,7 @@ fn flag_cmds(f: u8) -> String {
 
 /// (path, brief, usage, text, examples): generated from irchub hub_console_ui.c TOPICS
 #[rustfmt::skip]
-const TOPICS: &[(&str, &str, &str, &str, &str); 65] = &[
+const TOPICS: &[(&str, &str, &str, &str, &str); 67] = &[
     ("bot set flood", "how many commands, messages or CTCPs a bot takes before it acts", "bot set flood <cmd|msg|ctcp> <N:S|off|default>", "N:S = more than N in S seconds trips it (N 1-1000, S 1-3600); off = no limit; default = back to the built-in.\ncmd counts per user: extras are dropped, 3x the rate ignores the user.  msg and ctcp count per host: the host is ignored for ignoretime.  Every bot on every hub gets the same values.", "bot set flood cmd 10:30\nbot set flood msg off\nbot set flood ctcp default"),
     ("bot set ignoretime", "how long a flooding host or user stays ignored", "bot set ignoretime <min|default>", "Minutes, 1-1440; default = back to the built-in 10 min.  Every bot gets the same value.", "bot set ignoretime 20\nbot set ignoretime default"),
     ("bot set sendq", "how fast a bot talks to its IRC server", "bot set sendq <B:I|default>", "B lines (1-100) at once, then one every I ms (0-10000, 0 = no delay); default = back to the built-in 10:100.  Every bot gets the same value.", "bot set sendq 5:250\nbot set sendq default"),
@@ -2860,11 +2908,13 @@ const TOPICS: &[(&str, &str, &str, &str, &str); 65] = &[
     ("ban add perm", "the ban never expires (the default)", "ban add <#chan|*> <mask> perm [sticky] [reason]", "Without a duration a ban is perm.", "ban add #ops *!*@203.0.113.7 perm"),
     ("ban add sticky", "put the ban back at once if an op removes it", "ban add <#chan|*> <mask> [<min>|perm] sticky [reason]", "The bots set it again as soon as they see it lifted.", "ban add * *!*@*.badhost.example 1440 sticky open proxy"),
     ("server add weight=", "this server's share of the bots (default 1)", "server add <host[:port]> weight=<1-100>", "1-100 (default 1).  Each bot's assigned server is picked with odds in proportion to its weight, and a server takes at most its share, bots x weight / total weight (rounded up): with weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  Every usable server stays in every bot's order as a fallback.  A new value applies at each bot's next connect; server rebalance force moves them now.", "server add irc.example.net weight=2"),
+    ("server add tls=", "how bots connect to this server (default off)", "server add <host[:port]> tls=verify|noverify|off", "verify: the bot checks the server's certificate against the host's CA list and the name it dialled; a bad certificate is refused before anything is sent, and the bot tries the name's next address, then the next server.  noverify: TLS with any certificate (encrypted, the server's identity unchecked).  off: plain text, on every port.  Any port can be TLS: no tls= means off, 6697 included.  A server added before 2.5.7 has no setting: on 6697 it is 'checking' (TLS, any certificate, the result reported: noverify at once if the certificate fails, verify after a day of good checks), on any other port off.  A round-robin name can be verify too: the certificate must carry that name.", "server add irc.example.net:6697 tls=verify\nserver add irc.example.net:9999 tls=noverify"),
     ("server add max=", "a soft cap on the bots that start on it (default 0, no cap)", "server add <host[:port]> max=<0-100>", "0-100 (default 0, no cap): at most this many bots get it as their assigned server; the rest start on another under its share.  It is soft: spreading one host's bots over different servers comes first, and when every server is full the bots still get one.  A bot can still fall back to it, so it is not a connection limit.  For a server that limits connections per network or per host.", "server add irc.example.net max=20"),
     ("server set weight=", "this server's share of the bots", "server set <host[:port]|uuid> weight=<1-100>", "1-100 (default 1).  Each bot's assigned server is picked with odds in proportion to its weight, and a server takes at most its share, bots x weight / total weight (rounded up): with weights 1, 1 and 2 and 8 bots, up to 4 start on the weight-2 server and 2 on each other.  Every usable server stays in every bot's order as a fallback.  A new value applies at each bot's next connect; server rebalance force moves them now.", "server set irc.example.net weight=3\nserver set irc.example.net weight 3"),
+    ("server set tls=", "how bots connect to this server", "server set <host[:port]|uuid> tls=verify|noverify|off", "verify: the bot checks the server's certificate against the host's CA list and the name it dialled; a bad certificate is refused before anything is sent, and the bot tries the name's next address, then the next server.  noverify: TLS with any certificate (encrypted, the server's identity unchecked).  off: plain text, on every port.  Any port can be TLS: no tls= means off, 6697 included.  A server added before 2.5.7 has no setting: on 6697 it is 'checking' (TLS, any certificate, the result reported: noverify at once if the certificate fails, verify after a day of good checks), on any other port off.  A round-robin name can be verify too: the certificate must carry that name.  When the last certificate check of this server failed, tls=verify asks y/N first: with verify no bot can connect to it until the certificate is fixed.  An automatic noverify (set by the 2.5.7 upgrade when a certificate failed) keeps its warning in server list until verify or an explicit tls=noverify is set.", "server set irc.example.net tls=verify\nserver set irc.example.net:6697 tls=noverify"),
     ("server set max=", "a soft cap on the bots that start on it", "server set <host[:port]|uuid> max=<0-100>", "0-100 (default 0, no cap): at most this many bots get it as their assigned server; the rest start on another under its share.  It is soft: spreading one host's bots over different servers comes first, and when every server is full the bots still get one.  A bot can still fall back to it, so it is not a connection limit.  For a server that limits connections per network or per host.", "server set irc.example.net max=20\nserver set irc.example.net max=0"),
     ("server set enabled=", "whether bots dial this server", "server set <host[:port]|uuid> enabled=on|off [force]", "off: no bot dials it any more and it leaves every bot's server order; bots already on it stay until they disconnect.  on: back in the orders.  Turning off the last usable server needs force (no bot could reconnect).  server list shows it as disabled.", "server set irc.example.net enabled=off\nserver set irc.example.net enabled=on"),
-    ("server set port=", "move this server to another port", "server set <host[:port]|uuid> port=<1-65535>", "The entry is named by host and port, so the hub adds host:<new port> with this entry's weight, max and enabled, and removes host:<old port>.  A wrong-network flag does not carry over: the bots check the new port afresh.  Bots on the old port stay until they disconnect, then dial the new one.\n6697 is TLS: a bot dials 6697 with TLS and any other port in plain text.  Refused if host:<new port> is already in the pool.", "server set irc.example.net port=6697\nserver set irc.example.net port 6697"),
+    ("server set port=", "move this server to another port", "server set <host[:port]|uuid> port=<1-65535>", "The entry is named by host and port, so the hub adds host:<new port> with this entry's weight, max and enabled, and removes host:<old port>.  A wrong-network flag does not carry over: the bots check the new port afresh.  Bots on the old port stay until they disconnect, then dial the new one.\nIts tls setting moves with it (any port can be TLS).  Refused if host:<new port> is already in the pool.", "server set irc.example.net port=6697\nserver set irc.example.net port 6697"),
     ("server set force", "turn off the last usable server", "server set <host[:port]|uuid> enabled=off force", "Only with enabled=off on the last server bots can use: no bot can reconnect until one is added or turned back on.", "server set irc.example.net enabled=off force"),
     ("server del force", "remove the last usable server", "server del <host[:port]|uuid> force", "Without it the last server bots can use is not removed: no bot could reconnect.", "server del irc.old.example force"),
     ("server rebalance force", "move the bots that are off their assigned server", "server rebalance force", "In waves: at most 5 bots and a quarter of those off their assigned server per wave, one bot per host, the next wave once they are back and the pace gap has passed.  Run on one hub; server rebalance alone shows how many are off.", "server rebalance force"),
@@ -3562,6 +3612,7 @@ fn build_payload(
                     return too_long();
                 }
                 let mut kvn = 0;
+                let mut tls_verify = false;
                 let mut i = 1;
                 while i < na {
                     let force = !is_add && eq_ic(a(i), "force");
@@ -3587,6 +3638,9 @@ fn build_payload(
                     if !force && (!word.contains(&b'=') || word.contains(&b',')) {
                         return bad(usage, hint);
                     }
+                    if eq_ic(word, "tls=verify") {
+                        tls_verify = true;
+                    }
                     let item: &[u8] = if force { b"force=1" } else { word };
                     let k = item.len() + usize::from(kvn > 0);
                     if k >= CAP - o.len() {
@@ -3600,6 +3654,12 @@ fn build_payload(
                 }
                 if !is_add && kvn == 0 {
                     return bad(usage, hint);
+                }
+                // tls=verify on a server whose last certificate check failed: the
+                // console reads that first (Pre::PoolTls) and asks y/N; any other
+                // set is sent at once
+                if !is_add && tls_verify {
+                    b.confirm = Confirm::Yn;
                 }
                 b.payload = o;
                 return Ok(b);
@@ -3907,6 +3967,13 @@ fn build_payload(
                 }
                 let start = ws.w[argi + i].0;
                 let mut rest = c_cut(&ws.buf[start..], 4096);
+                if rest.first() != Some(&b'"') && (eq_ic(a(i), "console") || eq_ic(a(i), "global"))
+                {
+                    return bad(
+                        "scope words go in the order console, global (quote a reason that starts with one)",
+                        Some("acl add allow|deny <ip[/n]> [console] [global] [reason]"),
+                    );
+                }
                 while rest.last() == Some(&b' ') {
                     rest = &rest[..rest.len() - 1];
                 }
@@ -4591,11 +4658,16 @@ impl Ui {
                         let was = self.out_width();
                         if eq_ic(a1v, "auto") {
                             self.width_set = -1;
-                        } else if all_digits(a1v)
-                            && (fmt::CONSOLE_WIDTH_MIN..=fmt::CONSOLE_WIDTH_MAX)
-                                .contains(&fmt::atoi(a1v))
+                        } else if let Some(width) = std::str::from_utf8(a1v)
+                            .ok()
+                            .filter(|_| all_digits(a1v))
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .filter(|w| {
+                                (fmt::CONSOLE_WIDTH_MIN as u64..=fmt::CONSOLE_WIDTH_MAX as u64)
+                                    .contains(w)
+                            })
                         {
-                            self.width_set = fmt::atoi(a1v);
+                            self.width_set = width as i32;
                         } else {
                             self.refuse(
                                 seq,
@@ -4753,51 +4825,99 @@ impl Ui {
         let mut fail: Option<(&str, Vec<u8>, Vec<u8>)> = None;
         let arg = pc.arg.as_slice();
         match pc.pre {
+            Pre::PoolTls => {
+                let r = &rep.res;
+                let last: &[u8] = r.rvs("tls_last").unwrap_or(b"");
+                if last != b"bad" && last != b"err" {
+                    // the last check did not fail: nothing to ask, the command goes now
+                    self.send_request(pc.op, &pc.payload, pc.rq.clone());
+                    return;
+                }
+                // confirmed: the hub is told to go ahead, on the TLS setting only
+                const ADD_FORCE: &[u8] = b",tlsyes=1";
+                if self.confirm_payload.len() + ADD_FORCE.len() + 1 < 1024 {
+                    self.confirm_payload.extend_from_slice(ADD_FORCE);
+                }
+                let host: &[u8] = r.rvs("host").unwrap_or(arg);
+                let sub = fmtb(&[host, b":", r.rvi("port", 0).to_string().as_bytes()]);
+                let sub = c_cut(&sub, 300).to_vec();
+                let l1 = fmtb(&[
+                    b"The last certificate check of ",
+                    &sub,
+                    b" failed: ",
+                    r.rvs("tls_reason").unwrap_or(b"no reason given"),
+                    b".",
+                ]);
+                let l1 = c_cut(&l1, 400).to_vec();
+                self.warn_lines(&[
+                    &l1,
+                    b"With verify no bot can connect to it until the certificate is fixed.",
+                ]);
+                q = fmtb(&[b"Set tls=verify on ", &sub, b" anyway? (y/N)"]);
+            }
             Pre::BotDel => {
                 let b = rep.r.iter().find(|x| x.typ == b"bot");
-                let nick: &[u8] = match b.and_then(|b| b.rvs("nick")) {
-                    Some(n) => n,
-                    None => arg,
-                };
-                let on = b.is_some_and(|b| b.rvb("online"));
-                let local = on && b.and_then(|b| b.rv("hub")) == Some(b"local");
-                let id: &[u8] = b.and_then(|b| b.rv("uuid")).unwrap_or(arg);
-                let u8s = c_cut(&fmtb(&[&id[..uprec(id, 8)], ell]), 16).to_vec();
-                // a nick was typed: the request names the bot by the uuid it
-                // resolved to
-                if let Some(u) = b.and_then(|b| b.rvs("uuid"))
-                    && u.len() < 1024
-                {
-                    self.confirm_payload = u.to_vec();
-                }
-                let hub_name: &[u8] = b.and_then(|b| b.rvs("hub_name")).unwrap_or(b"another hub");
-                q = if local {
-                    fmtb(&[
+                // no bot record with a uuid: nothing is staged
+                let uuid_ok = b
+                    .and_then(|b| b.rv("uuid"))
+                    .is_some_and(|u| std::str::from_utf8(u).is_ok_and(crate::cstr::is_uuid));
+                if !uuid_ok {
+                    let msg = fmtb(&[
+                        b"no registered bot is called or has the uuid \"",
+                        &arg[..uprec(arg, 64)],
+                        b"\"",
+                    ]);
+                    fail = Some((
+                        "bot.not_found",
+                        c_cut(&msg, 256).to_vec(),
+                        b"bot list".to_vec(),
+                    ));
+                } else {
+                    let nick: &[u8] = match b.and_then(|b| b.rvs("nick")) {
+                        Some(n) => n,
+                        None => arg,
+                    };
+                    let on = b.is_some_and(|b| b.rvb("online"));
+                    let local = on && b.and_then(|b| b.rv("hub")) == Some(b"local");
+                    let id: &[u8] = b.and_then(|b| b.rv("uuid")).unwrap_or(arg);
+                    let u8s = c_cut(&fmtb(&[&id[..uprec(id, 8)], ell]), 16).to_vec();
+                    // a nick was typed: the request names the bot by the uuid it
+                    // resolved to
+                    if let Some(u) = b.and_then(|b| b.rvs("uuid"))
+                        && u.len() < 1024
+                    {
+                        self.confirm_payload = u.to_vec();
+                    }
+                    let hub_name: &[u8] =
+                        b.and_then(|b| b.rvs("hub_name")).unwrap_or(b"another hub");
+                    q = if local {
+                        fmtb(&[
                         b"Delete bot ",
                         nick,
                         b" (",
                         &u8s,
                         b") for good? It is online on this hub: it wipes its config and exits. (y/N)",
                     ])
-                } else if on {
-                    fmtb(&[
-                        b"Delete bot ",
-                        nick,
-                        b" (",
-                        &u8s,
-                        b") for good? It is online on ",
-                        hub_name,
-                        b": it wipes its config and exits. (y/N)",
-                    ])
-                } else {
-                    fmtb(&[
+                    } else if on {
+                        fmtb(&[
+                            b"Delete bot ",
+                            nick,
+                            b" (",
+                            &u8s,
+                            b") for good? It is online on ",
+                            hub_name,
+                            b": it wipes its config and exits. (y/N)",
+                        ])
+                    } else {
+                        fmtb(&[
                         b"Delete bot ",
                         nick,
                         b" (",
                         &u8s,
                         b") for good? It is offline: it wipes its config if it ever connects. (y/N)",
                     ])
-                };
+                    };
+                }
             }
             Pre::PeerDel => {
                 // hub del: the hub, who else still knows it, then the question
@@ -4901,7 +5021,15 @@ impl Ui {
                         add(e, &mut changes, &mut co);
                     }
                 }
+                // 2.5.7: the one change that opens the network to its bots: said first
+                let hoff: &[u8] = if cur.contains(&b'h') && !nf.contains(&b'h') {
+                    b"Turning h off lets any single bot create admins (who can log in to this \
+                      console), opers, usermasks and channels for the whole network. "
+                } else {
+                    b""
+                };
                 q = fmtb(&[
+                    hoff,
                     b"Change flags ",
                     if cur.is_empty() { b"none" } else { cur },
                     b" ",
@@ -5402,13 +5530,14 @@ impl Ui {
             kind: Rq::User,
             seq,
             words: words.clone(),
-            audit: l[..uprec(&l, 300)].to_vec(),
+            audit: audit_text(c, &ws, argi, &l),
             audit_level: if confirm != Confirm::None || op == CMD_ADMIN_SET_LOG_LEVEL {
                 LOG_WARNING
             } else {
                 LOG_INFO
             },
             mode: built.mode,
+            run_id: Vec::new(),
         };
         let a1: Vec<u8> = if na > 0 {
             ws.get(argi).to_vec()
@@ -5444,9 +5573,10 @@ impl Ui {
                         if let Some(v) = kv_opt(w, "bot") {
                             pc.arg = c_cut(v, 256).to_vec();
                         } else if let Some(v) = kv_opt(w, "hub") {
-                            pc.extra[0] = c_cut(if v == b"-" { b"" } else { v }, 256).to_vec();
+                            pc.extra[0] =
+                                c_cut(if v == b"-" { b"" } else { v }, CONSOLE_INPUT_MAX).to_vec();
                         } else if let Some(v) = kv_opt(w, "nodes") {
-                            pc.extra[1] = c_cut(v, 256).to_vec();
+                            pc.extra[1] = c_cut(v, CONSOLE_INPUT_MAX).to_vec();
                         }
                     }
                     // with the targets, the hub also answers the path the run
@@ -5459,7 +5589,22 @@ impl Ui {
                         b"|",
                         &pc.extra[1],
                     ]);
-                    (CMD_ADMIN_UPGRADE_STATUS, c_cut(&pp, 600).to_vec())
+                    // M-18: the card and the preview show the whole selection
+                    // or the command is refused; a cut list is never confirmed
+                    if pp.len() >= CONSOLE_INPUT_MAX + 256 {
+                        self.refuse(
+                            seq,
+                            "cmd.bad_arg",
+                            b"the upgrade selection is too long to show",
+                            None,
+                        );
+                        return;
+                    }
+                    (CMD_ADMIN_UPGRADE_STATUS, pp)
+                }
+                Pre::PoolTls => {
+                    // what the last certificate check of this server said
+                    (CMD_ADMIN_POOL, fmtb(&[b"tlscheck|", &a1]))
                 }
                 Pre::NetJoin => {
                     // is this hub empty, and what id does it hold now
@@ -5471,7 +5616,7 @@ impl Ui {
                     } else {
                         b""
                     };
-                    pc.extra[0] = c_cut(via, 256).to_vec();
+                    pc.extra[0] = c_cut(via, CONSOLE_INPUT_MAX).to_vec();
                     (CMD_ADMIN_NETWORK, b"show".to_vec())
                 }
                 Pre::None => (0, Vec::new()),
@@ -5662,19 +5807,82 @@ fn utf8_encode(cp: u32) -> Vec<u8> {
     b
 }
 
+/// A channel mode word as the audit line may show it (C `chan_mode_word_ok`).
+fn chan_mode_word_ok(m: &[u8]) -> bool {
+    (m.first() == Some(&b'+') || m.first() == Some(&b'-'))
+        && m.len() <= 16
+        && m.iter().all(|c| b"+-imnpstkl".contains(c))
+}
+
+/// M-15/M-16: does this command line carry a channel key?  `channel add
+/// <#chan> <key>` and `channel mode <#chan> <modes> <key> ...` do.  One rule
+/// for the history and the audit line.  A plain limit (`+l 20`) is no secret.
+fn line_has_key(c: Option<&CmdDef>, ws: &Words, argi: usize) -> bool {
+    let Some(c) = c else {
+        return false;
+    };
+    match c.build {
+        B::ChanAdd => ws.n() > argi + 1,
+        B::ChanModes => {
+            if ws.n() <= argi + 2 {
+                return false;
+            }
+            let (m, v) = (ws.get(argi + 1), ws.get(argi + 2));
+            !(chan_mode_word_ok(m)
+                && !m.contains(&b'k')
+                && ws.n() == argi + 3
+                && v.iter().all(u8::is_ascii_digit))
+        }
+        _ => false,
+    }
+}
+
+/// The line as the console runs it: leading spaces and one optional slash gone.
+fn line_cmd_text(line: &[u8]) -> &[u8] {
+    let mut s = 0;
+    while s < line.len() && line[s] == b' ' {
+        s += 1;
+    }
+    let line = &line[s..];
+    if line.first() == Some(&b'/') {
+        &line[1..]
+    } else {
+        line
+    }
+}
+
+/// What the audit line says was asked.  A command with a key is written from
+/// its parsed parts, never from the typed text.
+fn audit_text(c: &CmdDef, ws: &Words, argi: usize, l: &[u8]) -> Vec<u8> {
+    if !line_has_key(Some(c), ws, argi) {
+        return l[..uprec(l, 300)].to_vec();
+    }
+    let chan = ws.get(argi);
+    let chan: &[u8] = if chan.first() == Some(&b'#') || chan.first() == Some(&b'&') {
+        &chan[..uprec(chan, 64)]
+    } else {
+        b""
+    };
+    if c.build == B::ChanAdd {
+        return fmtb(&[b"channel add ", chan, b" <key hidden>"]);
+    }
+    let m = ws.get(argi + 1);
+    let m: &[u8] = if chan_mode_word_ok(m) { m } else { b"" };
+    fmtb(&[b"channel mode ", chan, b" ", m, b" <key hidden>"])
+}
+
 impl Ui {
     fn hist_add(&mut self, line: &[u8]) {
         if line.is_empty() {
             return;
         }
-        let words = Words::split(line);
-        if let Some((d, n)) = find_cmd(&words)
-            && match d.build {
-                B::ChanAdd => words.n() > n + 1,
-                B::ChanModes => words.n() > n + 2,
-                _ => false,
-            }
-        {
+        let words = Words::split(line_cmd_text(line));
+        let found = if words.n() > 0 {
+            find_cmd(&words)
+        } else {
+            None
+        };
+        if line_has_key(found.map(|f| f.0), &words, found.map_or(0, |f| f.1)) {
             return;
         }
         if self.hist.last().is_some_and(|h| h == line) {
@@ -5904,46 +6112,42 @@ impl Ui {
         // H|depth|name|uuid|..., B|depth|nick|uuid|..., D|nick|uuid|... (offline)
         let tree = self.tree.as_deref().unwrap_or(b"");
         for row in tree.split(|&b| b == b'\n') {
-            if row.is_empty() || out.len() >= 64 || pooln >= 128 {
+            if out.len() >= 64 || pooln >= 128 {
                 break;
             }
-            if row.len() > TREE_ROW_MAX {
+            if row.is_empty() || row.len() > TREE_ROW_MAX {
                 continue;
             }
-            let f: Vec<&[u8]> = row
-                .split(|&b| b == b'|')
-                .filter(|x| !x.is_empty())
-                .take(10)
-                .collect();
-            let nf = f.len();
-            let ty = f.first().map_or(0, |x| x[0]);
+            let t = parse_tree_row(row);
             let mut cand: [Option<&[u8]>; 2] = [None, None];
-            match kind {
-                Ck::HubName if ty == b'H' && nf >= 4 && f[1] != b"0" => {
-                    cand = [Some(f[2]), Some(f[3])];
-                }
-                Ck::HubSelf if ty == b'H' && nf >= 4 => {
-                    cand = [Some(f[2]), Some(f[3])];
-                }
-                Ck::Bot | Ck::BotOn | Ck::BotNick if ty == b'B' && nf >= 4 => {
-                    cand[0] = Some(f[3]);
-                    if kind != Ck::Bot {
-                        cand[1] = Some(f[2]);
+            if let Some(t) = &t {
+                match kind {
+                    Ck::HubName if t.typ == b'H' && t.depth != 0 => {
+                        cand = [Some(&t.name), Some(&t.uuid)];
                     }
-                }
-                Ck::Bot | Ck::BotNick if ty == b'D' && nf >= 3 => {
-                    cand[0] = Some(f[2]);
-                    if kind == Ck::BotNick {
-                        cand[1] = Some(f[1]);
+                    Ck::HubSelf if t.typ == b'H' => {
+                        cand = [Some(&t.name), Some(&t.uuid)];
                     }
+                    Ck::Bot | Ck::BotOn | Ck::BotNick if t.typ == b'B' => {
+                        cand[0] = Some(&t.uuid);
+                        if kind != Ck::Bot {
+                            cand[1] = Some(&t.name);
+                        }
+                    }
+                    Ck::Bot | Ck::BotNick if t.typ == b'D' => {
+                        cand[0] = Some(&t.uuid);
+                        if kind == Ck::BotNick {
+                            cand[1] = Some(&t.name);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             for c in cand.iter().flatten() {
                 if pooln >= 128 {
                     break;
                 }
-                if *c == b"-" {
+                if c.is_empty() || *c == b"-" {
                     continue;
                 }
                 if add(&mut out, c_cut(c, 72)) {
@@ -6099,12 +6303,19 @@ impl Ui {
         let Some(sb) = self.sb[V_LOG].as_ref() else {
             return;
         };
-        let cur = if self.anchor[V_LOG] < 0 {
-            sb.next - 1
+        // live: from the bottom shown, that row included going back; an
+        // anchor outside the retained rows starts at the nearest end
+        let at = self.anchor[V_LOG];
+        let bottom = self.sb_bottom(V_LOG);
+        let mut s = if at < 0 {
+            if dir < 0 { bottom } else { bottom + 1 }
+        } else if at < sb.first {
+            if dir < 0 { sb.first - 1 } else { sb.first }
+        } else if at >= sb.next {
+            if dir < 0 { sb.next - 1 } else { sb.next }
         } else {
-            self.anchor[V_LOG]
+            at + dir
         };
-        let mut s = cur + dir;
         while s >= sb.first && s < sb.next {
             if let Some(l) = sb.get(s)
                 && self.log_line_visible(l)
@@ -6202,7 +6413,8 @@ impl Ui {
                 // With nothing typed, Home is End's opposite: the top of the view.
                 if empty && self.in_cur == 0 {
                     if self.view == V_CONSOLE || self.view == V_LOG {
-                        self.anchor[self.view] = self.sb_floor(self.view, self.cols, self.rows - 3);
+                        self.anchor[self.view] =
+                            self.sb_floor(self.view, self.main_width(), self.rows - 3);
                     } else if self.view == V_UPG || self.view == V_STATS {
                         self.anchor[self.view] = -1;
                     } else if self.view == V_NET {
@@ -6372,9 +6584,24 @@ impl Ui {
 
     /// Bytes typed at the terminal.
     pub fn input(&mut self, data: &[u8], now_ms: i64) {
+        // M-20: line mode answers every input line into the output queue; a
+        // client that reads nothing must not grow it without bound: past the
+        // budget the session closes and further input is dropped.
+        if self.closing {
+            return;
+        }
+        if self.line_mode
+            && self.term.len() + self.backlog + self.held.len() > CONSOLE_TERM_OUTQ_MAX
+        {
+            self.closing = true;
+            self.close_why = "output not read".to_string();
+            return;
+        }
         self.last_input_ms = now_ms;
         self.now_ms = now_ms;
         for &b in data {
+            // only a CR right before this byte makes an LF part of CRLF
+            let was_cr = std::mem::take(&mut self.last_cr);
             if !self.esc.is_empty() {
                 if self.esc.len() < 32 {
                     self.esc.push(b);
@@ -6431,7 +6658,6 @@ impl Ui {
                 self.esc_ms = now_ms;
                 continue;
             }
-            let was_cr = self.last_cr;
             self.last_cr = b == b'\r';
             if b == b'\r' || b == b'\n' {
                 if b == b'\n' && was_cr {
@@ -6519,6 +6745,21 @@ impl RowB {
         self.b.push(b'm');
     }
 
+    /// The character at the start of `s`: its byte length, the cells it takes
+    /// in this row, and the ASCII text it is drawn as, if any.  Drawing and
+    /// the input viewport both measure with this.
+    fn cell<'a>(&self, s: &'a [u8]) -> (usize, i32, Option<&'a [u8]>) {
+        let (ul, _, mut cw) = next_char(s);
+        let mut a: Option<&[u8]> = None;
+        if self.ascii && s[0] >= 0x80 {
+            a = fmt::ascii_char(s).0;
+            if let Some(x) = a {
+                cw = x.len() as i32;
+            }
+        }
+        (ul, cw, a)
+    }
+
     /// Append sanitized text, at most `cells` cells (and never past the row).
     fn text(&mut self, s: &[u8], cells: i32) {
         let mut lim = self.max - self.w;
@@ -6528,14 +6769,7 @@ impl RowB {
         let mut used = 0;
         let mut i = 0;
         while i < s.len() {
-            let (ul, _, mut cw) = next_char(&s[i..]);
-            let mut a: Option<&[u8]> = None;
-            if self.ascii && s[i] >= 0x80 {
-                a = fmt::ascii_char(&s[i..]).0;
-                if let Some(x) = a {
-                    cw = x.len() as i32;
-                }
-            }
+            let (ul, cw, a) = self.cell(&s[i..]);
             if used + cw > lim {
                 break;
             }
@@ -6724,52 +6958,73 @@ fn tree_depth(s: &[u8]) -> i32 {
     fmt::atoi(s).clamp(0, TREE_DEPTH_MAX)
 }
 
+/// The same hub in two trees: by uuid, by name when either row has none.
+fn same_hub(a: &[TRow], i: Option<usize>, b: &[TRow], j: Option<usize>) -> bool {
+    match (i, j) {
+        (Some(i), Some(j)) => {
+            if !a[i].uuid.is_empty() && !b[j].uuid.is_empty() {
+                a[i].uuid == b[j].uuid
+            } else {
+                a[i].name == b[j].name
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// One tree row to a TRow, empty fields kept; None when it is not a row.
+fn parse_tree_row(row: &[u8]) -> Option<TRow> {
+    let f: Vec<&[u8]> = row.split(|&b| b == b'|').take(10).collect();
+    let nf = f.len();
+    let cut = |s: &[u8], cap: usize| cut_field(s, cap).to_vec();
+    let mut t = TRow {
+        typ: f[0].first().copied().unwrap_or(0),
+        ..TRow::default()
+    };
+    if t.typ == b'H' && nf >= 9 {
+        t.depth = tree_depth(f[1]);
+        t.name = cut(f[2], 64);
+        t.uuid = cut(f[3], 64);
+        t.online = fmt::atoi(f[4]) != 0;
+        t.ver = cut(f[6], 24);
+        t.var = cut(f[7], 8);
+        t.started = fmt::atoll(f[8]);
+        if nf >= 10 {
+            t.cron = cut(f[9], 48);
+        }
+        Some(t)
+    } else if t.typ == b'B' && nf >= 9 {
+        t.depth = tree_depth(f[1]);
+        t.name = cut(f[2], 64);
+        t.uuid = cut(f[3], 64);
+        t.ver = cut(f[4], 24);
+        t.server = cut(f[5], 72);
+        t.var = cut(f[7], 8);
+        t.started = fmt::atoll(f[8]);
+        if nf >= 10 {
+            t.cron = cut(f[9], 48);
+        }
+        t.online = true;
+        Some(t)
+    } else if t.typ == b'D' && nf >= 4 {
+        t.depth = 1;
+        t.name = cut(f[1], 64);
+        t.uuid = cut(f[2], 64);
+        t.started = fmt::atoll(f[3]);
+        Some(t)
+    } else {
+        None
+    }
+}
+
 fn parse_tree(tree: &[u8]) -> Vec<TRow> {
     let mut out = Vec::new();
     for row in tree.split(|&b| b == b'\n') {
         if row.is_empty() || out.len() >= MAX_TROWS || row.len() > TREE_ROW_MAX {
             continue;
         }
-        // keep empty fields
-        let f: Vec<&[u8]> = row.split(|&b| b == b'|').take(10).collect();
-        let nf = f.len();
-        let cut = |s: &[u8], cap: usize| cut_field(s, cap).to_vec();
-        let mut t = TRow {
-            typ: f[0].first().copied().unwrap_or(0),
-            ..TRow::default()
-        };
-        if t.typ == b'H' && nf >= 9 {
-            t.depth = tree_depth(f[1]);
-            t.name = cut(f[2], 64);
-            t.uuid = cut(f[3], 64);
-            t.online = fmt::atoi(f[4]) != 0;
-            t.ver = cut(f[6], 24);
-            t.var = cut(f[7], 8);
-            t.started = fmt::atoll(f[8]);
-            if nf >= 10 {
-                t.cron = cut(f[9], 48);
-            }
-            out.push(t);
-        } else if t.typ == b'B' && nf >= 9 {
-            t.depth = tree_depth(f[1]);
-            t.name = cut(f[2], 64);
-            t.uuid = cut(f[3], 64);
-            t.ver = cut(f[4], 24);
-            t.server = cut(f[5], 72);
-            t.var = cut(f[7], 8);
-            t.started = fmt::atoll(f[8]);
-            if nf >= 10 {
-                t.cron = cut(f[9], 48);
-            }
-            t.online = true;
-            out.push(t);
-        } else if t.typ == b'D' && nf >= 4 {
-            t.depth = 1;
-            t.name = cut(f[1], 64);
-            t.uuid = cut(f[2], 64);
-            t.started = fmt::atoll(f[3]);
-            out.push(t);
-        }
+        out.extend(parse_tree_row(row));
     }
     out
 }
@@ -6965,10 +7220,17 @@ impl Ui {
         let Some(sb) = self.sb[view].as_ref() else {
             return -1;
         };
-        let mut last = sb.next - 1;
+        // a paused log ends at its pause: lines held behind it are not shown, so
+        // they cannot fill the pane (it may stay partly empty)
+        let end = if view == V_LOG && self.paused && self.paused_next < sb.next {
+            self.paused_next
+        } else {
+            sb.next
+        };
+        let mut last = end - 1;
         let mut rows = 0;
         let mut s = sb.first;
-        while s < sb.next {
+        while s < end {
             let l = sb.get(s);
             if self.sb_visible(view, l) {
                 last = s;
@@ -7039,7 +7301,7 @@ impl Ui {
                 Some(sb) => (sb.first, sb.next),
                 None => return,
             };
-            let w = self.cols;
+            let w = self.main_width();
             let floor_line = self.sb_floor(v, w, h);
             // From where the pane is drawn: an anchor the ring has since rolled
             // past (lines dropped while scrolled up) is shown at the floor, and
@@ -7462,7 +7724,7 @@ impl Ui {
             };
         }
         pane_w = pane_w.max(0);
-        let main_w = if pane_w > 0 { c - pane_w - 1 } else { c };
+        let main_w = self.main_width();
         let h = (r - 3) as usize;
 
         // title row
@@ -7601,7 +7863,13 @@ impl Ui {
             row.sgr(SGR_RESET);
             let pw = row.w;
             let avail = row.max - pw;
-            let cw = str_width(&self.input[..self.in_cur]);
+            let mut cw = 0;
+            let mut k = 0;
+            while k < self.in_cur {
+                let (ul, w, _) = row.cell(&self.input[k..self.in_cur]);
+                k += ul;
+                cw += w;
+            }
             if cw < self.in_scroll {
                 self.in_scroll = cw;
             }
@@ -7612,7 +7880,7 @@ impl Ui {
             let mut i = 0;
             let mut skipped = 0;
             while i < self.input.len() && skipped < self.in_scroll {
-                let (ul, _, w) = next_char(&self.input[i..]);
+                let (ul, w, _) = row.cell(&self.input[i..]);
                 i += ul;
                 skipped += w;
             }
@@ -7621,7 +7889,7 @@ impl Ui {
             let m = row.max;
             row.pad(m);
             cur_row = r - 1;
-            cur_col = pw + cw - self.in_scroll;
+            cur_col = pw + cw - skipped;
         }
         (rows, cur_row, cur_col)
     }
@@ -7924,10 +8192,13 @@ impl Ui {
         {
             let before = self.queued.len();
             self.command_done(false);
-            if self.line_mode && self.queued.len() < before && !self.line_pending() && !self.closing
-            {
-                self.flush_held();
-                self.lm_prompt();
+            if self.line_mode && self.queued.len() < before && !self.closing {
+                if self.confirming != Confirm::None && !self.user_busy && self.queued.is_empty() {
+                    self.lm_prompt(); // the question the last held line asked: "? "
+                } else if !self.line_pending() {
+                    self.flush_held();
+                    self.lm_prompt();
+                }
             }
         }
         if self.dropped > 0 && self.term.len() + self.backlog < CONSOLE_TERM_OUTQ_MAX / 2 {
@@ -7935,6 +8206,9 @@ impl Ui {
             self.dropped = 0;
             if self.line_mode {
                 self.lm_async(format!("[evt drop] {n}").as_bytes());
+                if self.dropped > 0 {
+                    self.dropped = n; // the notice itself was refused: keep the real count
+                }
             } else {
                 self.fs_add(
                     V_LOG,
@@ -8021,10 +8295,12 @@ impl Drop for Ui {
 /// names (each cut to 40 bytes, whole characters), in a 320-byte buffer (C
 /// `sbl_name`).
 const EVENT_NAMES_MAX: usize = 8;
+/// Room kept after the names for " +N more" (N up to 5 digits).
+const EVENT_MORE_RESERVE: usize = 12;
 fn event_name(l: &mut Vec<u8>, name: &[u8], idx: usize) {
     if idx < EVENT_NAMES_MAX {
         let part = cat_bytes(if idx > 0 { b", " } else { b"" }, &name[..uprec(name, 40)]);
-        let room = 319usize.saturating_sub(l.len());
+        let room = (319 - EVENT_MORE_RESERVE).saturating_sub(l.len());
         let n = part.len().min(room);
         l.extend_from_slice(
             &part[..if n < part.len() {
@@ -8052,7 +8328,128 @@ fn cat_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod tls1222_tests {
+    //! tls1222_ui_probe: `server set ... tls=verify` reads the last certificate
+    //! check first and asks y/N with the reason only when it failed.
+    use super::*;
+
+    fn mk() -> Ui {
+        let mut ui = Ui::new(true, 100, 30, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let _ = ui.take_core();
+        ui
+    }
+
+    fn has(b: &[u8], n: &str) -> bool {
+        String::from_utf8_lossy(b).contains(n)
+    }
+
+    const BAD: &str = "ok|pool.tlscheck|host=irc.example.net|port=6697|tls=noverify|tls_last=bad|tls_reason=self-signed certificate";
+
+    fn line(ui: &mut Ui, t: &str) {
+        ui.run_line(t.as_bytes());
+    }
+
+    #[test]
+    fn verify_asks_after_failed_check() {
+        let mut ui = mk();
+        line(&mut ui, "server set irc.example.net tls=verify");
+        assert!(ui.pend.pre == Pre::PoolTls);
+        assert!(has(&ui.core, "tlscheck|irc.example.net") && !has(&ui.core, "tls=verify"));
+        assert!(ui.rq.len() == 1 && ui.rq[0].kind == Rq::Pre);
+        ui.core.clear();
+        ui.term.clear();
+        ui.on_reply(BAD.as_bytes());
+        assert!(ui.confirming == Confirm::Yn);
+        assert!(has(&ui.term, "self-signed certificate") && has(&ui.term, "(y/N)"));
+        assert!(has(&ui.term, "irc.example.net:6697"));
+        assert!(ui.core.is_empty()); // nothing sent before the answer
+        ui.confirm_answer(b"n", false);
+        assert!(ui.core.is_empty() && ui.confirming == Confirm::None);
+
+        // y sends the staged line with tlsyes=1
+        let mut ui = mk();
+        line(&mut ui, "server set irc.example.net tls=verify");
+        ui.core.clear();
+        ui.on_reply(BAD.as_bytes());
+        assert!(ui.confirming == Confirm::Yn);
+        ui.confirm_answer(b"y", false);
+        assert!(has(&ui.core, "tlsyes=1") && !has(&ui.core, "force=1"));
+        assert!(ui.rq.len() == 1 && ui.rq[0].kind != Rq::Pre);
+    }
+
+    #[test]
+    fn verify_without_failure_goes_at_once() {
+        for r in [
+            "ok|pool.tlscheck|host=irc.example.net|port=6697|tls=noverify|tls_last=ok",
+            "ok|pool.tlscheck|host=irc.example.net|port=6697|tls=off",
+            "ok|pool.tlscheck|host=irc.example.net|port=6697|tls=noverify|tls_last=noca|tls_reason=no CA certificates on this host",
+        ] {
+            let mut ui = mk();
+            line(&mut ui, "server set irc.example.net tls=verify");
+            ui.core.clear();
+            ui.on_reply(r.as_bytes());
+            assert!(ui.confirming == Confirm::None);
+            assert!(has(&ui.core, "set|irc.example.net|tls=verify") && !has(&ui.core, "tlsyes=1"));
+            assert!(ui.rq.len() == 1 && ui.rq[0].kind != Rq::Pre);
+        }
+    }
+
+    #[test]
+    fn other_settings_are_sent_at_once() {
+        for l in [
+            "server set irc.example.net tls=noverify",
+            "server set irc.example.net tls=off",
+            "server add irc.example.net:6697 tls=verify",
+            "server add irc.example.net:6697",
+            "server set irc.example.net weight=2",
+        ] {
+            let mut ui = mk();
+            line(&mut ui, l);
+            assert!(
+                ui.confirming == Confirm::None && ui.pend.pre == Pre::None,
+                "{l}"
+            );
+            assert!(
+                has(&ui.core, "|irc.example.net") && !has(&ui.core, "tlscheck"),
+                "{l}"
+            );
+        }
+        // the two-word form joins too
+        let mut ui = mk();
+        line(&mut ui, "server set irc.example.net tls verify");
+        assert!(ui.pend.pre == Pre::PoolTls && has(&ui.core, "tlscheck|irc.example.net"));
+        // add takes tls, and the usage says so
+        let mut ui = mk();
+        line(&mut ui, "server add");
+        assert!(has(&ui.term, "tls=verify|noverify|off"));
+    }
+
+    #[test]
+    fn unknown_server_is_an_error() {
+        let mut ui = mk();
+        line(&mut ui, "server set nope.example.net tls=verify");
+        ui.core.clear();
+        ui.on_reply(b"err|pool.not_found|msg=no such server");
+        assert!(ui.confirming == Confirm::None && ui.core.is_empty() && !ui.user_busy);
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn display_width_checks_full_number() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        run(&mut ui, "display width 60\r");
+        assert_eq!(ui.width_set, 60);
+        assert!(run(&mut ui, "display width 4294967356\r").contains("width: 60-250 or auto"));
+        assert_eq!(ui.width_set, 60);
+        run(&mut ui, "display width 250\r");
+        assert_eq!(ui.width_set, 250);
+    }
+
     #[test]
     fn sanitize_drops_bidi_and_invisible_controls() {
         // UI1-2 / FM1-1: dropped, not shown as '?'; U+200B-200D stay
@@ -8182,6 +8579,118 @@ mod tests {
         ui.hist_add(b"channel mode #a");
         assert_eq!(ui.hist, vec![b"channel mode #a".to_vec()]);
     }
+    fn audit_of(line: &str) -> String {
+        let ws = Words::split(line.as_bytes());
+        let (c, argi) = find_cmd(&ws).unwrap();
+        String::from_utf8_lossy(&audit_text(c, &ws, argi, line.as_bytes())).into_owned()
+    }
+    #[test]
+    fn m15_audit_never_holds_a_channel_key() {
+        assert_eq!(
+            audit_of("channel add #ops s3cret"),
+            "channel add #ops <key hidden>"
+        );
+        assert_eq!(
+            audit_of("channel mode #ops +stnkl s3cret 20"),
+            "channel mode #ops +stnkl <key hidden>"
+        );
+        // a key typed where the channel or mode string belongs never shows
+        assert_eq!(
+            audit_of("channel add s3cret x"),
+            "channel add  <key hidden>"
+        );
+        assert_eq!(
+            audit_of("channel mode #ops s3cret more"),
+            "channel mode #ops  <key hidden>"
+        );
+        // no key: the typed text stays
+        assert_eq!(audit_of("channel add #ops"), "channel add #ops");
+        assert_eq!(audit_of("channel mode #ops +nt"), "channel mode #ops +nt");
+        // a plain limit stays readable; a key-looking word after +l does not
+        assert_eq!(
+            audit_of("channel mode #ops +l 20"),
+            "channel mode #ops +l 20"
+        );
+        assert_eq!(
+            audit_of("channel mode #ops +l abc"),
+            "channel mode #ops +l <key hidden>"
+        );
+        assert_eq!(
+            audit_of("channel mode #ops +kl 20"),
+            "channel mode #ops +kl <key hidden>"
+        );
+        assert_eq!(
+            audit_of("channel mode #ops +l 20 x"),
+            "channel mode #ops +l <key hidden>"
+        );
+    }
+    #[test]
+    fn m16_history_one_rule_with_the_audit() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        for l in [
+            "/channel add #a example",
+            "  /channel add #a example",
+            "/channel mode #a +k example",
+            "channel mode #a +l abc",
+            "channel mode #a +l 20 x",
+        ] {
+            ui.hist_add(l.as_bytes());
+        }
+        assert!(ui.hist.is_empty(), "{:?}", ui.hist);
+        ui.hist_add(b"/channel mode #a +l 20");
+        ui.hist_add(b"/channel add #a");
+        assert_eq!(ui.hist.len(), 2);
+    }
+    #[test]
+    fn m17_upgrade_keep_takes_one_argument() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let _ = ui.take_core();
+        let t = run(&mut ui, "upgrade keep 1 0\r");
+        assert!(t.contains("usage: upgrade keep <1-20>"), "{t}");
+        assert!(ui.take_core().is_empty());
+    }
+    #[test]
+    fn m18_upgrade_selection_is_never_cut() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let nodes: Vec<String> = (0..8)
+            .map(|i| format!("01234567-89ab-cdef-0123-45678901234{i}=2.5.7"))
+            .collect();
+        let line = format!("upgrade start bot=2.5.7 nodes={}\r", nodes.join(","));
+        let _ = ui.take_core();
+        run(&mut ui, &line);
+        let core = String::from_utf8_lossy(&ui.take_core()).into_owned();
+        assert!(
+            core.contains(&nodes.join(",")),
+            "preview lost the tail: {core}"
+        );
+        // (a selection past the 1024-byte input line cannot be typed, so the
+        // refusal for one that does not fit is unreachable from the console)
+    }
+    #[test]
+    fn m20_stalled_line_mode_client_is_closed() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        ui.backlog = CONSOLE_TERM_OUTQ_MAX + 1;
+        ui.input(b"help\r", 2);
+        assert_eq!(ui.closing(), Some("output not read"));
+        // further input is dropped
+        let n = ui.ncmds;
+        ui.backlog = 0;
+        ui.input(b"help\r", 3);
+        assert_eq!(ui.ncmds, n);
+        // a client that keeps up stays open
+        let mut ok = Ui::new(true, 80, 24, "a", "ip", "h");
+        ok.start(1);
+        for i in 0..50 {
+            ok.input(b"help\r", 2 + i);
+            let _ = ok.take_term();
+        }
+        assert_eq!(ok.closing(), None);
+    }
     #[test]
     fn line_mode_markers_and_confirmations() {
         let mut ui = Ui::new(true, 80, 24, "admin", "127.0.0.1", "hub1");
@@ -8203,13 +8712,13 @@ mod tests {
         assert_eq!(&ui.take_core()[4..], b"\x11abc");
         ui.core_frame_in(
             CONSOLE_REPLY,
-            b"ok|bot.list|total=1|online=0\nbot|uuid=abc|nick=alpha|online=0",
+            b"ok|bot.list|total=1|online=0\nbot|uuid=01234567-89ab-cdef-0123-456789abcdef|nick=alpha|online=0",
             1,
         );
         let t = String::from_utf8_lossy(&ui.take_term()).into_owned();
         assert!(
             t.contains(
-                "[confirm #3] Delete bot alpha (abc…) for good? It is offline: it wipes its config if it ever connects. (y/N)\r\n? "
+                "[confirm #3] Delete bot alpha (01234567…) for good? It is offline: it wipes its config if it ever connects. (y/N)\r\n? "
             ),
             "{t}"
         );
@@ -8269,5 +8778,405 @@ mod tests {
         let t = run(&mut ui, "? upgrade nope\r");
         assert!(t.contains("upgrade has no command nope"), "{t}");
         assert!(t.contains("hint  help upgrade"), "{t}");
+    }
+
+    #[test]
+    fn run_reply_without_id_follows_the_run_asked_for() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.upg_sel_id = b"run-b".to_vec();
+        let ask = |ui: &mut Ui, id: &[u8]| {
+            ui.run_text = None;
+            ui.rq.push(PendingRq {
+                kind: Rq::ViewRun,
+                run_id: id.to_vec(),
+                ..PendingRq::default()
+            });
+            ui.on_reply(b"err|run.not_found|msg=gone");
+            ui.run_text.is_some()
+        };
+        assert!(!ask(&mut ui, b"run-a"));
+        assert!(ask(&mut ui, b"run-b"));
+    }
+
+    #[test]
+    fn tree_events_tell_same_named_hubs_apart() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let hub = |u: &str| format!("H|1|hub|{u}|1|0|2.5.7|c|0\n");
+        let bot = "B|2|bot1|b1|2.5.7|srv|0|c|0\n";
+        let top = "H|0|me|u0|1|0|2.5.7|c|0\n";
+        let old = format!("{top}{}{bot}{}", hub("uA"), hub("uB"));
+        let new = format!("{top}{}{}{bot}", hub("uA"), hub("uB"));
+        ui.tree_events(old.as_bytes(), new.as_bytes());
+        let t = String::from_utf8_lossy(&ui.take_term()).into_owned();
+        assert!(t.contains("bot bot1 moved from hub to hub"), "{t}");
+        // a rename of the hub is not a move
+        let renamed = old.replace("|hub|uA|", "|hub2|uA|");
+        ui.tree_events(old.as_bytes(), renamed.as_bytes());
+        let t = String::from_utf8_lossy(&ui.take_term()).into_owned();
+        assert!(!t.contains("moved"), "{t}");
+    }
+
+    #[test]
+    fn async_output_is_judged_by_its_rendered_size() {
+        let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        // room for the bytes of the text, not for its CRLFs and the prompt
+        ui.backlog = CONSOLE_TERM_OUTQ_MAX - 8;
+        ui.lm_async(b"abcd\nefg");
+        assert!(ui.term.is_empty());
+        assert_eq!(ui.dropped, 1);
+        ui.backlog = CONSOLE_TERM_OUTQ_MAX - 64;
+        ui.lm_async(b"abcd\nefg");
+        assert_eq!(ui.dropped, 1);
+        assert!(!ui.term.is_empty());
+    }
+
+    #[test]
+    fn bot_del_needs_a_bot_uuid_in_the_pre_read() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let go = |reply: &str| {
+            let mut ui = Ui::new(true, 80, 24, "a", "ip", "h");
+            ui.start(1);
+            let _ = ui.take_term();
+            ui.pend = PendCmd {
+                pre: Pre::BotDel,
+                op: CMD_ADMIN_DEL,
+                payload: b"bunny".to_vec(),
+                arg: b"bunny".to_vec(),
+                ..PendCmd::default()
+            };
+            let rq = PendingRq {
+                kind: Rq::Pre,
+                seq: 1,
+                ..PendingRq::default()
+            };
+            ui.pre_reply(&rq, reply.as_bytes());
+            (ui.confirming != Confirm::None, ui.confirm_payload.clone())
+        };
+        assert!(!go("ok|bot.show").0);
+        assert!(!go("ok|bot.show\nbot|nick=bunny").0);
+        assert!(!go("ok|bot.show\nbot|nick=bunny|uuid=nope").0);
+        let (asked, payload) = go(&format!("ok|bot.show\nbot|nick=bunny|uuid={uuid}|online=0"));
+        assert!(asked);
+        assert_eq!(payload, uuid.as_bytes());
+    }
+
+    #[test]
+    fn tab_completion_reads_tree_rows_like_the_renderer() {
+        let mut ui = Ui::new(false, 100, 30, "a", "ip", "h");
+        ui.tree = Some(b"B|2||uuid-1|2.5.7|srv|0|c|0\n\nB|2|bob|uuid-2|2.5.7|srv|0|c|0\n".to_vec());
+        let mut w = [b"bot".to_vec(), b"show".to_vec(), Vec::new()];
+        let out = ui.completions(2, &mut w, b"", b"show", b"bot");
+        assert!(out.contains(&b"uuid-1".to_vec()), "{out:?}");
+        assert!(out.contains(&b"uuid-2".to_vec()), "{out:?}");
+        assert!(out.contains(&b"bob".to_vec()), "{out:?}");
+        assert!(!out.contains(&b"2.5.7".to_vec()), "{out:?}");
+        assert!(out.iter().all(|c| !c.is_empty()));
+    }
+
+    #[test]
+    fn log_search_back_from_live_includes_the_newest_row() {
+        let mut ui = Ui::new(false, 100, 30, "a", "ip", "h");
+        {
+            let sb = ui.sb[V_LOG].as_mut().unwrap();
+            sb.add(b"hit old", 0, 0);
+            sb.add(b"miss", 0, 0);
+            sb.add(b"hit new", 0, 0);
+        }
+        ui.search = b"hit".to_vec();
+        ui.search_step(-1);
+        assert_eq!(ui.anchor[V_LOG], 2);
+        ui.search_step(-1);
+        assert_eq!(ui.anchor[V_LOG], 0);
+        // an anchor the ring has rolled past starts at the oldest row kept
+        ui.sb[V_LOG].as_mut().unwrap().first = 1;
+        ui.anchor[V_LOG] = 0;
+        ui.search_step(1);
+        assert_eq!(ui.anchor[V_LOG], 2);
+    }
+
+    #[test]
+    fn lf_after_a_swallowed_sequence_is_not_part_of_crlf() {
+        let mut ui = Ui::new(false, 100, 30, "a", "ip", "h");
+        ui.input(b"\r\x1b[200~\n", 1);
+        assert_eq!(ui.input, b" ");
+        let mut ui = Ui::new(false, 100, 30, "a", "ip", "h");
+        ui.input(b"x\r\n", 1);
+        assert!(ui.input.is_empty());
+    }
+
+    #[test]
+    fn paging_uses_the_main_pane_width() {
+        let mut ui = Ui::new(false, 120, 24, "a", "ip", "h");
+        assert!(ui.main_width() < 120);
+        {
+            let sb = ui.sb[V_LOG].as_mut().unwrap();
+            for _ in 0..50 {
+                sb.add(&[b'x'; 100], 0, 0);
+            }
+        }
+        ui.view = V_LOG;
+        // every line wraps to two rows in the pane: a page is 10 lines
+        ui.scroll_view(-1);
+        assert_eq!(ui.anchor[V_LOG], 49 - 10);
+        let w = ui.main_width();
+        ui.input(b"\x1b[H", 1);
+        assert_eq!(ui.anchor[V_LOG], ui.sb_floor(V_LOG, w, 21));
+    }
+
+    #[test]
+    fn input_caret_follows_the_cells_drawn() {
+        let mut ui = Ui::new(false, 40, 12, "a", "ip", "h");
+        // 30 wide characters then one narrow: the scroll offset (25) falls
+        // inside a wide character
+        let text = format!("{}x", "\u{3042}".repeat(30));
+        ui.in_set(text.as_bytes());
+        ui.in_cur = ui.input.len();
+        let (_, _, col) = ui.compose(1);
+        assert_eq!(col, 2 + 35);
+        // ASCII display draws the left arrow as two cells
+        let mut ui = Ui::new(false, 40, 12, "a", "ip", "h");
+        ui.ascii = true;
+        ui.in_set("\u{2190}\u{2190}".as_bytes());
+        ui.in_cur = ui.input.len();
+        let (_, _, col) = ui.compose(1);
+        assert_eq!(col, 2 + 4);
+    }
+
+    #[test]
+    fn event_names_leave_room_for_the_omitted_count() {
+        let mut l = Vec::new();
+        let name = "\u{e9}".repeat(20);
+        for i in 0..20 {
+            event_name(&mut l, name.as_bytes(), i);
+        }
+        event_more(&mut l, 20);
+        assert!(l.len() <= 319);
+        assert!(l.ends_with(b" +12 more"), "{}", String::from_utf8_lossy(&l));
+        let (names, _) = l.split_at(l.len() - b" +12 more".len());
+        assert!(std::str::from_utf8(names).is_ok());
+    }
+}
+
+/// The terminal bytes of the question `option set <arg>` asks when the hub's
+/// flags are `cur` (clock1222 parity probe, `test-hooks` builds only).
+#[cfg(feature = "test-hooks")]
+pub fn probe_option_question(cmd: &str, cur: &str) -> Vec<u8> {
+    let mut ui = Ui::new(true, 100, 30, "a", "ip", "h");
+    ui.start(1);
+    let _ = ui.take_term();
+    let _ = ui.take_core();
+    ui.run_line(cmd.as_bytes());
+    let _ = ui.take_term();
+    ui.on_reply(format!("ok|option.list|flags={cur}").as_bytes());
+    ui.take_term()
+}
+
+#[cfg(test)]
+mod clock1222_tests {
+    //! clock1222_ui_probe.c: the y/N question that turns option h off.
+    use super::*;
+
+    fn mk() -> Ui {
+        let mut ui = Ui::new(true, 100, 30, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let _ = ui.take_core();
+        ui
+    }
+
+    fn has(b: &[u8], n: &str) -> bool {
+        String::from_utf8_lossy(b).contains(n)
+    }
+
+    /// fix1224_con_ui_probe: DL-22 a scope word typed in the wrong order is refused and
+    /// sends nothing; CL-29 `server network set` takes all four settings.
+    #[test]
+    fn acl_scope_order_and_network_set_four() {
+        for line in [
+            "acl add deny 1.2.3.4 global console",
+            "acl add deny 1.2.3.4 console console",
+            "acl add deny 1.2.3.4 global GLOBAL",
+            "acl add allow 1.2.3.4 global console",
+            "acl add deny 1.2.3.4 console global global",
+        ] {
+            let mut ui = mk();
+            ui.run_line(line.as_bytes());
+            assert!(ui.take_core().is_empty(), "{line}");
+            assert!(!ui.take_term().is_empty(), "{line}");
+        }
+        for line in [
+            "acl add deny 1.2.3.4 console global",
+            "acl add deny 1.2.3.4 global",
+            "acl add deny 1.2.3.4 console",
+            "acl add deny 1.2.3.4 \"console\"",
+            "acl add deny 1.2.3.4 console global spam bot",
+            "acl add deny 1.2.3.4 spam",
+        ] {
+            let mut ui = mk();
+            ui.run_line(line.as_bytes());
+            assert!(!ui.take_core().is_empty(), "{line}");
+        }
+        let mut ui = mk();
+        ui.run_line(b"server network set name=EFnet alias=EFNet pace=30 maxperhost=1");
+        assert!(has(
+            &ui.take_core(),
+            "netset|name=EFnet,alias=EFNet,pace=30,maxperhost=1"
+        ));
+        let mut ui = mk();
+        ui.run_line(b"server network set name=a alias=b pace=3 maxperhost=1 extra=2");
+        assert!(ui.take_core().is_empty());
+    }
+
+    /// option set: reads the flags first (PRE_OPT); the question that turns h
+    /// off says what it means
+    #[test]
+    fn turn_off_question() {
+        let cases = [
+            ("option set -", "h", true),
+            ("option set F", "h", true),
+            ("option set hF", "h", false),
+            ("option set h", "", false),
+            ("option set -", "F", false),
+            ("option set -", "", false),
+        ];
+        for (cmd, cur, warns) in cases {
+            let mut ui = mk();
+            ui.run_line(cmd.as_bytes());
+            assert!(ui.pend.pre == Pre::Opt, "{cmd}");
+            ui.term.clear();
+            ui.on_reply(format!("ok|option.list|flags={cur}").as_bytes());
+            assert!(ui.confirming == Confirm::Yn, "{cmd} {cur}");
+            assert!(has(&ui.term, "Change flags") && has(&ui.term, "(y/N)"));
+            assert_eq!(
+                has(&ui.term, "Turning h off lets any single bot create admins"),
+                warns,
+                "{cmd} with {cur:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_tests {
+    //! fix1224b_con_ui_probe.c: CH-075 a refused drop notice keeps the count, CH-074 a held
+    //! confirmation prints its "? ", CH-072 the `server rebalance` preview needs no flag,
+    //! CH-076 `user add` escapes mask and channels, CH-079 run A, B, A asks for A again,
+    //! CH-083 a paused log shows nothing past its pause.
+    use super::*;
+
+    fn mk(line_mode: bool) -> Ui {
+        let mut ui = Ui::new(line_mode, 100, 30, "a", "ip", "h");
+        ui.start(1);
+        let _ = ui.take_term();
+        let _ = ui.take_core();
+        ui
+    }
+
+    fn has(b: &[u8], n: &str) -> bool {
+        String::from_utf8_lossy(b).contains(n)
+    }
+
+    #[test]
+    fn drop_count_kept() {
+        let mut ui = mk(true);
+        ui.confirming = Confirm::Yn;
+        ui.held = vec![0; CONSOLE_TERM_OUTQ_MAX]; // the held queue is full
+        ui.dropped = 7;
+        ui.tick(2);
+        assert_eq!(ui.dropped, 7); // not 1: the refused notice is no event
+        ui.held.clear();
+        ui.tick(3);
+        assert_eq!(ui.dropped, 0);
+    }
+
+    #[test]
+    fn held_confirmation_prompt() {
+        let mut ui = mk(true);
+        ui.flags = Some("c".to_string());
+        ui.set_limits(600, 1, 2);
+        ui.tick(1000);
+        ui.run_line(b"help"); // takes the only token of the window
+        ui.run_line(b"channel del #ops"); // held for the next window
+        assert_eq!(ui.queued.len(), 1);
+        let _ = ui.take_term();
+        ui.tick(1000 + 2500);
+        assert!(ui.confirming != Confirm::None);
+        let t = ui.take_term();
+        assert!(has(&t, "#ops"));
+        assert!(t.ends_with(b"? "));
+    }
+
+    #[test]
+    fn rebalance_preview_needs_no_flag() {
+        let mut ui = mk(true);
+        ui.flags = Some("b".to_string()); // neither +s nor +a
+        ui.run_line(b"server rebalance");
+        assert!(has(&ui.take_core(), "rebalance"));
+        let mut ui = mk(true);
+        ui.flags = Some("b".to_string());
+        ui.run_line(b"server rebalance force");
+        assert!(ui.take_core().is_empty());
+        assert!(!ui.take_term().is_empty());
+    }
+
+    #[test]
+    fn user_add_escapes_mask_and_channels() {
+        let mut ui = mk(true);
+        ui.run_line(b"user add oper bob KEY *!*@h #a%7Cb");
+        assert!(has(&ui.take_core(), "#a%257Cb")); // a literal %7C stays literal
+        let mut ui = mk(true);
+        ui.run_line(b"user add oper bob KEY *!*@h #a|b");
+        assert!(has(&ui.take_core(), "#a%7Cb")); // a pipe goes out escaped, not refused
+    }
+
+    #[test]
+    fn run_switch_back_asks_again() {
+        let mut ui = mk(false);
+        ui.upg_text = Some(b"ok|upg.status\nrun|id=A|rev=1\nrun|id=B|rev=1\n".to_vec());
+        ui.upg_sel = 0;
+        ui.upg_sync_sel();
+        assert_eq!(ui.rq.len(), 1);
+        assert_eq!(ui.rq[0].run_id, b"A");
+        ui.rq.clear();
+        ui.run_text = Some(b"loaded A".to_vec());
+        ui.user_busy = true; // a user command is pending
+        ui.upg_sel = 1;
+        ui.upg_sel_id.clear();
+        ui.upg_sync_sel(); // B: cannot be asked for while busy
+        assert!(ui.rq.is_empty() && ui.run_text.is_none());
+        ui.user_busy = false;
+        ui.upg_sel = 0;
+        ui.upg_sel_id.clear();
+        ui.upg_sync_sel(); // back on A: its details are asked for again
+        assert_eq!(ui.rq.len(), 1);
+        assert_eq!(ui.rq[0].run_id, b"A");
+    }
+
+    #[test]
+    fn paused_log_shows_nothing_past_its_pause() {
+        let mut ui = mk(false);
+        for i in 0..3 {
+            let t = format!("before {i}");
+            ui.sb[V_LOG]
+                .as_mut()
+                .unwrap()
+                .add(t.as_bytes(), RL_NORMAL, LOG_ERROR);
+        }
+        ui.paused = true;
+        ui.paused_next = ui.sb[V_LOG].as_ref().unwrap().next;
+        for i in 0..4 {
+            let t = format!("after {i}");
+            ui.sb[V_LOG]
+                .as_mut()
+                .unwrap()
+                .add(t.as_bytes(), RL_NORMAL, LOG_ERROR);
+        }
+        let segs = ui.sb_layout(V_LOG, 80, 10);
+        assert_eq!(segs.len(), 3);
+        assert!(segs.iter().all(|s| s.seq < ui.paused_next));
     }
 }

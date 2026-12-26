@@ -3,7 +3,7 @@
 //! ircbot/bot.h byte for byte.
 
 pub const HUB_CONFIG_FILE: &str = ".irchub.cnf";
-pub const MAX_CLIENTS: usize = 100;
+pub const MAX_CLIENTS: usize = 192;
 pub const MAX_BOTS: usize = 100;
 pub const MAX_PEERS: usize = 10;
 pub const MAX_OPT_FLAGS: usize = 32;
@@ -11,6 +11,16 @@ pub const MAX_OPT_FLAGS: usize = 32;
 /// Network option flag letter: refuse bot-originated mutations of
 /// hub-authoritative records (the active set lives in `HubState::opt_flags`).
 pub const OPT_HUB_ONLY_MUTATIONS: char = 'h';
+/// 2.5.7: `-setup` of the first hub of a NEW network writes `opt|h|1` at this
+/// stamp, the oldest a stamp can be, so any real admin choice anywhere wins
+/// over it.  A hub that gives up a network of its own for a sealed id (see
+/// `netid::peer_rx`) answers with an explicit clear at `HUB_OPT_DEFAULT_TS + 1`.
+pub const HUB_OPT_DEFAULT_TS: i64 = 1;
+
+/// Exactly `h` at stamp 1: the default of a new network.
+pub fn opt_is_default(flags: &str, ts: i64) -> bool {
+    ts == HUB_OPT_DEFAULT_TS && flags == "h"
+}
 /// Set for the duration of a network upgrade window: config mutations
 /// (admin commands + bot deltas/pushes) are refused until every node
 /// reports success, or the run aborts.
@@ -18,6 +28,11 @@ pub const OPT_CONFIG_FROZEN: char = 'F';
 
 pub const MAX_CHAN: usize = 65;
 pub const MAX_NICK: usize = 32;
+/// A nick on the election and request paths stays %XX-escaped ('|' is %7C): up to 39
+/// characters (what the bots hold), three bytes each, and the NUL.  A longer one is
+/// refused, never cut.
+pub const NICK_ESC_MAX_CHARS: usize = 39;
+pub const ESC_NICK_MAX: usize = 3 * NICK_ESC_MAX_CHARS + 1;
 pub const MAX_KEY: usize = 31;
 pub const MAX_MASK_LEN: usize = 256;
 pub const MAX_PASS: usize = 128;
@@ -43,8 +58,10 @@ pub const BOT_PROTO_USER_FLAGS: i32 = 3;
 /// and the hub roll call, and every bot takes tree deltas; 2.5.5 to 2.5.4:
 /// every node speaks the server pool, sync digests, config deltas and
 /// request-id channel requests; 2.5.6 to 2.5.5: every hub carries presence
-/// detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5.
-pub const MESH_MIN_VERSION: &str = "2.5.5";
+/// detail (G1, caps d) and the network id, every bot sends IRC_LINK field 5;
+/// 2.5.7 to 2.5.6: every node writes the config version line and speaks the
+/// 2.5.6 wire (the 2.5.6 fallbacks stay until 2.5.8).
+pub const MESH_MIN_VERSION: &str = "2.5.6";
 /// Config version line (docs/plans/2026-12-06_config_version_plan.md): every
 /// .irchub.cnf starts "cv|<product>|<writer>|<min_reader>" and config::load checks it
 /// before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
@@ -53,6 +70,9 @@ pub const MESH_MIN_VERSION: &str = "2.5.5";
 /// exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
 /// CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
 /// without one predates it and is refused once the floor reaches it (hub.h).
+/// 2.5.7 keeps CFG_READ_FLOOR at 2.5.5 on purpose: a 2.5.6 node writes the
+/// line only with its first config write after it starts (no write at load),
+/// so it can still hold a config without one when 2.5.7 replaces it.
 pub const CFG_READ_FLOOR: &str = "2.5.5";
 pub const CFG_MIN_READER: &str = "2.5.5";
 pub const CFG_VERSION_LINE_SINCE: &str = "2.5.6";
@@ -115,6 +135,9 @@ pub const CHURN_BLOCK_SEC: i64 = 30;
 pub const STARTUPS_DEF_START: i32 = 20;
 pub const STARTUPS_DEF_RATE: i32 = 30;
 pub const STARTUPS_DEF_FULL: i32 = 50;
+/// The most S or F of `startups` may be set to (R is a percentage).  Older
+/// configs held up to 100 (then MAX_CLIENTS): a load lowers those to this.
+pub const STARTUPS_MAX: i32 = 64;
 pub const MAX_KNOWN_IPS: usize = 256;
 pub const KNOWN_IP_MEMORY: i64 = 86400;
 /// One refusal warning per this, with a count.
@@ -160,7 +183,7 @@ pub const HIDEPINGPONG: bool = true;
 /// the bots tree and the one every upgrade comparison is made against.
 pub const HUB_VERSION: &str = match option_env!("IRCHUB_VERSION") {
     Some(v) => v,
-    None => "2.5.6",
+    None => "2.5.7",
 };
 
 /// Signed-release channel for the hub (irchub-releases).  Same Ed25519 key
@@ -432,8 +455,9 @@ pub const CHAN_WHO_MAX: usize = 32768;
 //   <bot_uuid>|<entry_uuid>|<kind>|<network>|<server>
 pub const CMD_SERVER_REPORT: u8 = 0x86;
 // Bot -> hub, volatile, gated like CMD_SERVER_REPORT:
-//   <net_id>|<entry_uuid>|<link>|<vs>   link connecting/up/down/idle; vs is
-//   the servers the bot sees friends on (split detection, 2.5.5: empty now).
+//   net|entry|link|network|why (link: connecting/up/down/idle).
+// Entry may be empty or "-", and network and why may be empty, "-" or
+// omitted (unknown network or no reason).
 // Gossiped hub <-> hub as a roster i| line after the bot's b| row (2.5.3 hubs
 // skip unknown roster tags).
 pub const CMD_BOT_IRC_LINK: u8 = 0x96;
@@ -860,9 +884,9 @@ pub const ACTIVITY_BUCKET: i64 = 3600;
 /// rises, so one bogus future stamp would stick for good.
 pub const ACTIVITY_MAX_FUTURE: i64 = 300;
 /// How far past this node's clock a replicated record's stamp may run
-/// (`state::ts_ahead`); room for `lww_next_ts` stepping past now under a
+/// (`state::ts_ahead`; 2.5.7: 300 s, was 3600); room for `lww_next_ts` stepping past now under a
 /// burst of edits.
-pub const LWW_MAX_FUTURE: i64 = 3600;
+pub const LWW_MAX_FUTURE: i64 = 300;
 pub const ACTIVITY_REQ_ID_MAX: usize = 32;
 /// After a peer link drops, ask the remaining peers for a full sync this many
 /// seconds later: a forwarder may have skipped us on the strength of that
@@ -997,6 +1021,11 @@ pub const UPGRADE_BOT_WAVE_DIVISOR: usize = 4;
 /// driver that stalls mid-roll has to ask again rather than commit against a
 /// stale plan.
 pub const UPGRADE_PREPARE_TTL: i64 = 900;
+/// The absolute bound on one PREPARE: however alive the run is, a COMMIT this
+/// long after the PREPARE is refused.  UPGRADE_PREPARE_TTL then counts only the
+/// silence of the run (hub: the director's plan beat for this run id), not the
+/// age of the PREPARE.  Mirrors ircbot/bot.h.
+pub const UPGRADE_PREPARE_MAX: i64 = 21600;
 
 pub const MESH_ANTI_ENTROPY_INTERVAL: i64 = 300;
 pub const MAX_BOT_ENTRIES: usize = 64;
@@ -1054,6 +1083,8 @@ pub const MAX_POOL_TOMBS: usize = 64;
 /// built standalone by the testnet tools (pool.rs tests check they agree).
 pub const POOL_N_LINE_MAX_CFG: usize = 2 + 16 + 32 + 64 + 8 * (64 + 1) + 4 + 3 + 3 + 20 + 16;
 pub const POOL_S_LINE_MAX_CFG: usize = 2 + 36 + 16 + 253 + 5 + 3 + 4 + 8 + 64 + 3 + 20 + 16;
+/// pool_rec::POOL_J_LINE_MAX (2.5.7): one J| per S| entry.
+pub const POOL_J_LINE_MAX_CFG: usize = 2 + 36 + 1 + 8 + 1 + 5 + 1 + 3 + 1 + 20 + 16;
 /// pool_rec::POOL_R_LINE_MAX: a bot's R| order (in its payload only).
 pub const POOL_R_LINE_MAX_CFG: usize = 2 + 8 + 4 + 4 + 3 + 4 + 64 * (36 + 1) + 20 + 16;
 /// pool_rec::POOL_IU_LINES_MAX: a bot's I| and U| lines (2.5.7 PL-2, HP-1;
@@ -1062,13 +1093,17 @@ pub const POOL_IU_LINES_MAX_CFG: usize =
     (2 + 3 * (46 + 1 + 253 + 1) + 20 + 16) + (2 + 1 + 1 + 20 + 16);
 pub const POOL_RECORDS_MAX: usize = MAX_NETWORKS * POOL_N_LINE_MAX_CFG
     + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX_CFG
+    + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_J_LINE_MAX_CFG
     + POOL_R_LINE_MAX_CFG;
-/// `global_entries`: the old c/m/o rows (MAX_BOT_ENTRIES), then C, D, B, N, S.
+/// `global_entries`: the old c/m/o rows (MAX_BOT_ENTRIES), then C, D, B, N, S,
+/// and (2.5.7) J: the TLS setting of a server, one per S| entry.
 pub const MAX_GLOBAL_ENTRIES: usize = MAX_BOT_ENTRIES
     + MAX_CHANNELS
     + 1
     + MAX_BANS_TOTAL
     + MAX_NETWORKS
+    + MAX_POOL_SERVERS
+    + MAX_POOL_TOMBS
     + MAX_POOL_SERVERS
     + MAX_POOL_TOMBS;
 /// Live bans one bot may hold per channel.
@@ -1208,11 +1243,13 @@ pub const MAX_SYNC_PAYLOAD: usize = MAX_BOT_ENTRIES * GLOBAL_LINE_MAX
 pub const ROLLUP_LINE_MAX: usize = 1536;
 /// The persisted multi-step plan (see `UpgradePlan`): `uplan|` + the fixed
 /// fields, both paths (MAX_UPGRADE_STEPS versions each) and the selection.
+/// `config::write` can emit two such lines (`uplan|` and `uplanr|`).
 pub const PLAN_LINE_MAX: usize =
     512 + 2 * MAX_UPGRADE_STEPS * 65 + MAX_UPGRADE_SELECT * 80 + MAX_PLAN_LEFT * 37;
 // Upgrade history (`uhist`): the last runs, one uhist| line each.
-// UHIST_NODE_MAX holds a node with every string field fully %XX-escaped; the
-// 6144 holds the header the same way.
+// UHIST_NODE_MAX holds a node with its string fields escaped as they come in
+// practice (fully %XX-escaped they could reach about 1450 bytes); only the whole
+// record is bounded, by UHIST_LINE_MAX.  The 6144 holds the header.
 pub const MAX_UPGRADE_HISTORY: usize = 20;
 pub const UHIST_DEFAULT_KEEP: usize = 10;
 pub const UHIST_NODE_FIELDS: usize = 14;
@@ -1221,6 +1258,8 @@ pub const UHIST_NODE_MAX: usize = 1280;
 pub const UHIST_LINE_MAX: usize = 6144 + MAX_UPGRADE_NODES * UHIST_NODE_MAX;
 pub const UHIST_MIN_PREFIX: usize = 4;
 // One upgrade history record must fit a peer frame (hub.h _Static_assert).
+pub const UHIST_DIGEST_MAX: usize = 32 + MAX_UPGRADE_HISTORY * (64 + 20 + 20 + 17 + 3);
+const _: () = assert!(UHIST_DIGEST_MAX + 16 <= MAX_SYNC_PAYLOAD);
 const _: () = assert!(UHIST_LINE_MAX + 16 <= MAX_SYNC_PAYLOAD);
 /// net_id| + every hubkey| line (`netid::format`).
 pub const HUB_NETID_LINES_MAX: usize = 64 + MAX_KNOWN_HUBS * (8 + HL_FP_LEN + 64 + 24);
@@ -1228,7 +1267,7 @@ pub const HUB_CONFIG_FIXED_MAX: usize = 8192
     + HUB_NETID_LINES_MAX
     + MAX_UPGRADE_HISTORY * UHIST_LINE_MAX
     + ROLLUP_LINE_MAX
-    + PLAN_LINE_MAX
+    + 2 * PLAN_LINE_MAX
     + MAX_BOT_ENTRIES * GLOBAL_LINE_MAX
     + MAX_HUB_USER_RECORDS * USER_LINE_MAX
     + MAX_HUB_USER_MASKS * MASK_LINE_MAX
@@ -1414,7 +1453,8 @@ pub const UPGRADE_STAGE_SILENCE: i64 = 90;
 /// A prebuilt's stage limit.
 pub const UPGRADE_STAGE_GATE: i64 = 180;
 /// A stage no COMMIT came for is removed.
-pub const UPGRADE_STAGE_KEEP: u64 = 900;
+/// Kept as long as its PREPARE can still be committed (M-12).
+pub const UPGRADE_STAGE_KEEP: u64 = UPGRADE_PREPARE_MAX as u64;
 /// A staged node must be back by now.
 pub const UPGRADE_SWAP_BACK: i64 = 90;
 /// More than this share failing stops everything.
@@ -1428,3 +1468,26 @@ pub const UPGRADE_STAGE_FLOOR: i64 = 60;
 pub const UPGRADE_BUILD_FLOOR: i64 = 300;
 /// READY, then this long to say it can stage.
 pub const ROLLUP_STAGE_WAIT: i64 = 3;
+
+// ---- 2.5.7 clock check (clock.rs) ----------------------------------------
+/// Warn above this many ms of difference to a linked hub.
+pub const SKEW_WARN_MS: i64 = 30_000;
+/// ... clear below (hysteresis).
+pub const SKEW_CLEAR_MS: i64 = 20_000;
+/// Console changes refused above (as the handshake).
+pub const SKEW_REFUSE_MS: i64 = 60_000;
+/// Samples before a value counts.
+pub const SKEW_MIN_SAMPLES: usize = 3;
+/// Offsets kept per link.
+pub const SKEW_RING: usize = 5;
+/// Seconds between queries on a link.
+pub const SKEW_QUERY_SECS: i64 = 20;
+/// ... while the ring is filling (the first `SKEW_WARM_MAX` queries).
+pub const SKEW_WARM_SECS: i64 = 2;
+pub const SKEW_WARM_MAX: i32 = 8;
+/// A slower round trip is not a sample.
+pub const SKEW_RTT_MAX_MS: i64 = 3000;
+/// No sample for this long: forgotten.
+pub const SKEW_STALE_MS: i64 = 150_000;
+/// Clamp: ten years in ms.
+pub const SKEW_MAX_MS: i64 = 10 * 366 * 86400 * 1000;

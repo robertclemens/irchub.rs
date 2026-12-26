@@ -24,7 +24,7 @@ use russh::server::{
 };
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::ui::Ui;
 use super::{FromConsole, Shared, ToConsole};
@@ -150,11 +150,19 @@ impl Ctx {
     }
 }
 
+/// Monotonic, so grace, idle and eviction age survive a clock step; shifted
+/// once to the wall clock's epoch, as the UI's clock display and its minute
+/// redraw are aligned to wall time (C `now_ms`).
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    static BASE: std::sync::OnceLock<(std::time::Instant, i64)> = std::sync::OnceLock::new();
+    let (t0, w0) = BASE.get_or_init(|| {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        (std::time::Instant::now(), wall)
+    });
+    w0 + t0.elapsed().as_millis() as i64
 }
 
 /// A client-supplied user name, safe for a log line and a record lookup.
@@ -180,6 +188,62 @@ enum Ev {
     Data(zeroize::Zeroizing<Vec<u8>>),
     Eof,
     Close,
+    /// More input arrived unread than INPUT_QUEUE_MAX allows (M-11).
+    Flood,
+}
+
+/// Input the console task has not taken yet, in bytes (M-11).  A bound by
+/// bytes, not by packets: a stalled network delivers dozens of one-key packets
+/// at once, which a packet count dropped the admin for, while a client that
+/// floods input is still held to this much.  Past it the session closes with
+/// a reason (`Ev::Flood`) and the rest of the input is dropped.
+const INPUT_QUEUE_MAX: usize = 256 * 1024;
+/// Every packet counts at least this much, so empty packets are bounded too.
+const INPUT_COST_MIN: usize = 64;
+
+/// The handler's end of the console task's event queue.
+struct EvTx {
+    tx: UnboundedSender<Ev>,
+    /// Bytes sent as `Ev::Data` and not yet taken by the console task.
+    queued: Arc<AtomicUsize>,
+    /// The bound was hit: the rest of the input is dropped.
+    full: bool,
+    /// The end of the input was passed on already.
+    eof: bool,
+}
+
+impl EvTx {
+    fn new(tx: UnboundedSender<Ev>, queued: Arc<AtomicUsize>) -> Self {
+        Self {
+            tx,
+            queued,
+            full: false,
+            eof: false,
+        }
+    }
+
+    /// Queue one data packet.  Err = the console task is gone.  Over the
+    /// bound: `Ev::Flood` once, then input is dropped, Ok.
+    fn push_data(&mut self, data: &[u8]) -> Result<(), ()> {
+        if self.full {
+            return Ok(());
+        }
+        let cost = data.len().max(INPUT_COST_MIN);
+        if self.queued.load(Ordering::Relaxed) + cost > INPUT_QUEUE_MAX {
+            self.full = true;
+            return self.tx.send(Ev::Flood).map_err(|_| ());
+        }
+        self.queued.fetch_add(cost, Ordering::Relaxed);
+        if self
+            .tx
+            .send(Ev::Data(zeroize::Zeroizing::new(data.to_vec())))
+            .is_err()
+        {
+            backlog_sub(&self.queued, cost);
+            return Err(());
+        }
+        Ok(())
+    }
 }
 
 /// Why a key was refused, most telling last.  Only the hub's log says this:
@@ -226,7 +290,7 @@ struct H {
     term: String,
     cols: u32,
     rows: u32,
-    events: Option<Sender<Ev>>,
+    events: Option<EvTx>,
     resize: Option<tokio::sync::watch::Sender<(u32, u32)>>,
 }
 
@@ -566,13 +630,12 @@ impl Handler for H {
         _s: &mut Session,
     ) -> Result<(), Self::Error> {
         if Some(channel) == self.channel
-            && let Some(tx) = &self.events
+            && let Some(ev) = &mut self.events
         {
             if data.len() > 65536 {
                 return Err(russh::Error::Disconnect);
             }
-            tx.try_send(Ev::Data(zeroize::Zeroizing::new(data.to_vec())))
-                .map_err(|_| russh::Error::Disconnect)?;
+            ev.push_data(data).map_err(|()| russh::Error::Disconnect)?;
         }
         Ok(())
     }
@@ -580,8 +643,13 @@ impl Handler for H {
     async fn channel_eof(&mut self, _c: ChannelId, _s: &mut Session) -> Result<(), Self::Error> {
         // No more input, but what was typed still gets its answer (a script
         // piping commands in and closing stdin).
-        if let Some(tx) = &self.events {
-            tx.try_send(Ev::Eof).map_err(|_| russh::Error::Disconnect)?;
+        if let Some(ev) = &mut self.events {
+            // once: repeats are not counted against the input bound
+            if ev.eof {
+                return Ok(());
+            }
+            ev.eof = true;
+            ev.tx.send(Ev::Eof).map_err(|_| russh::Error::Disconnect)?;
         } else {
             return Err(violation(&self.info, "client closed"));
         }
@@ -589,8 +657,9 @@ impl Handler for H {
     }
 
     async fn channel_close(&mut self, _c: ChannelId, _s: &mut Session) -> Result<(), Self::Error> {
-        if let Some(tx) = &self.events {
-            tx.try_send(Ev::Close)
+        if let Some(ev) = &self.events {
+            ev.tx
+                .send(Ev::Close)
                 .map_err(|_| russh::Error::Disconnect)?;
         }
         Ok(())
@@ -658,8 +727,9 @@ impl Handler for H {
         );
         ui.set_limits(self.lim.idle, self.lim.cmdrate_n, self.lim.cmdrate_s);
         ui.start(now_ms());
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        self.events = Some(tx);
+        let (tx, rx) = unbounded_channel::<Ev>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        self.events = Some(EvTx::new(tx, queued.clone()));
         let (resize, sizes) = tokio::sync::watch::channel((self.cols, self.rows));
         self.resize = Some(resize);
         session.channel_success(channel)?;
@@ -667,7 +737,7 @@ impl Handler for H {
         let handle = session.handle();
         let ip = self.ip.clone();
         tokio::spawn(console_task(
-            permit, ui, core, handle, channel, rx, sizes, user, ip,
+            permit, ui, core, handle, channel, rx, queued, sizes, user, ip,
         ));
         Ok(())
     }
@@ -681,6 +751,29 @@ impl Drop for ConsolePermit {
         }
     }
 }
+/// Subtracts a written buffer from the backlog without wrapping below zero.
+fn backlog_sub(backlog: &AtomicUsize, n: usize) {
+    let mut cur = backlog.load(Ordering::Relaxed);
+    while let Err(seen) = backlog.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(n),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = seen;
+    }
+}
+
+/// Queues terminal output for the writer task, counting it in the backlog;
+/// the count is rolled back when the writer is gone.
+fn backlog_send(wtx: &UnboundedSender<Vec<u8>>, backlog: &AtomicUsize, t: Vec<u8>) {
+    let n = t.len();
+    backlog.fetch_add(n, Ordering::Relaxed);
+    if wtx.send(t).is_err() {
+        backlog_sub(backlog, n);
+    }
+}
+
 /// The running console: UI <-> core socketpair <-> SSH channel.
 #[allow(clippy::too_many_arguments)]
 async fn console_task(
@@ -689,7 +782,8 @@ async fn console_task(
     core: tokio::net::UnixStream,
     handle: Handle,
     ch: ChannelId,
-    mut ev: Receiver<Ev>,
+    mut ev: UnboundedReceiver<Ev>,
+    queued: Arc<AtomicUsize>,
     mut sizes: tokio::sync::watch::Receiver<(u32, u32)>,
     user: String,
     ip: String,
@@ -705,7 +799,7 @@ async fn console_task(
             while let Some(b) = wrx.recv().await {
                 let n = b.len();
                 let failed = handle.data(ch, b).await.is_err();
-                backlog.fetch_sub(n, Ordering::Relaxed);
+                backlog_sub(&backlog, n);
                 if failed {
                     break;
                 }
@@ -714,8 +808,11 @@ async fn console_task(
     };
     let mut shutdown = ctx.shutdown.clone();
     let mut tick = tokio::time::interval(Duration::from_millis(25));
-    let mut inbuf: Vec<u8> = Vec::new();
-    let mut rbuf = vec![0u8; 65536];
+    // plaintext from the hub: wiped when dropped; sized for a whole frame and one read, so it
+    // never moves to a new block
+    let mut inbuf: zeroize::Zeroizing<Vec<u8>> =
+        zeroize::Zeroizing::new(Vec::with_capacity(CONSOLE_FRAME_MAX + 5 + 65536));
+    let mut rbuf = zeroize::Zeroizing::new(vec![0u8; 65536]);
     let mut eof = false;
     let why: String = loop {
         tokio::select! {
@@ -725,7 +822,11 @@ async fn console_task(
                 ui.resize(cols as i32, rows as i32, now_ms());
             },
             e = ev.recv() => match e {
-                Some(Ev::Data(b)) => ui.input(&b, now_ms()),
+                Some(Ev::Data(b)) => {
+                    backlog_sub(&queued, b.len().max(INPUT_COST_MIN));
+                    ui.input(&b, now_ms())
+                }
+                Some(Ev::Flood) => break "input flood: too much typed ahead".to_string(),
 
                 Some(Ev::Eof) => eof = true,
                 Some(Ev::Close) | None => break "client closed".to_string(),
@@ -752,7 +853,11 @@ async fn console_task(
                     if bad {
                         break "bad frame from the hub".to_string();
                     }
+                    let old = inbuf.len();
                     inbuf.drain(..off);
+                    let keep = inbuf.len();
+                    inbuf.resize(old, 0); // wipe the bytes the frames left behind
+                    inbuf.truncate(keep);
                 }
             },
             _ = shutdown.changed() => break "hub shutting down".to_string(),
@@ -771,8 +876,7 @@ async fn console_task(
         ui.backlog = backlog.load(Ordering::Relaxed);
         let t = ui.take_term();
         if !t.is_empty() {
-            backlog.fetch_add(t.len(), Ordering::Relaxed);
-            let _ = wtx.send(t);
+            backlog_send(&wtx, &backlog, t);
         }
         while let Some((lvl, line)) = ui.take_audit() {
             ctx.log(lvl, String::from_utf8_lossy(&line).into_owned());
@@ -787,7 +891,7 @@ async fn console_task(
     ui.goodbye(&why);
     let t = ui.take_term();
     if !t.is_empty() {
-        let _ = wtx.send(t);
+        backlog_send(&wtx, &backlog, t);
     }
     while let Some((lvl, line)) = ui.take_audit() {
         ctx.log(lvl, String::from_utf8_lossy(&line).into_owned());
@@ -797,9 +901,16 @@ async fn console_task(
         format!("[CONSOLE] {user}@{ip} console closed: {why}"),
     );
     drop(wtx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
-    let _ = handle.eof(ch).await;
-    let _ = handle.close(ch).await;
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.eof(ch)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.close(ch)).await;
     // The client's own close means it has every byte before ours.  A
     // disconnect queued with the last output (a script whose stdin ended at
     // once) can otherwise go out without it; libssh flushes, russh may not.
@@ -811,13 +922,15 @@ async fn console_task(
         }
     })
     .await;
-    let _ = handle
-        .disconnect(
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.disconnect(
             russh::Disconnect::ByApplication,
             String::new(),
             String::new(),
-        )
-        .await;
+        ),
+    )
+    .await;
     drop(core_w);
 
     drop(ui);
@@ -1081,4 +1194,82 @@ pub fn run(
         let _ = sd_tx.send(true);
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backlog_send_rolls_back_when_writer_is_gone() {
+        let backlog = AtomicUsize::new(0);
+        let (tx, rx) = unbounded_channel::<Vec<u8>>();
+        backlog_send(&tx, &backlog, vec![0; 10]);
+        assert_eq!(backlog.load(Ordering::Relaxed), 10);
+        drop(rx);
+        backlog_send(&tx, &backlog, vec![0; 7]);
+        assert_eq!(backlog.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn m11_many_small_packets_are_not_a_flood() {
+        // 60 one-key packets arriving before the task runs (a network stall)
+        let (tx, mut rx) = unbounded_channel::<Ev>();
+        let mut ev = EvTx::new(tx, Arc::new(AtomicUsize::new(0)));
+        for _ in 0..60 {
+            assert!(ev.push_data(b"x").is_ok());
+        }
+        assert!(!ev.full);
+        let mut n = 0;
+        while let Ok(e) = rx.try_recv() {
+            assert!(matches!(e, Ev::Data(_)));
+            n += 1;
+        }
+        assert_eq!(n, 60);
+    }
+
+    #[test]
+    fn m11_flood_is_bounded_by_bytes_and_ends_with_a_reason() {
+        let (tx, mut rx) = unbounded_channel::<Ev>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let mut ev = EvTx::new(tx, queued.clone());
+        let chunk = vec![b'a'; 65536];
+        for _ in 0..64 {
+            assert!(ev.push_data(&chunk).is_ok());
+        }
+        assert!(ev.full);
+        assert!(queued.load(Ordering::Relaxed) <= INPUT_QUEUE_MAX);
+        let (mut data, mut flood) = (0usize, 0);
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Ev::Data(b) => data += b.len(),
+                Ev::Flood => flood += 1,
+                _ => {}
+            }
+        }
+        assert!(data <= INPUT_QUEUE_MAX);
+        assert_eq!(flood, 1);
+        // empty packets count too, and the queue drains as the task reads
+        let (tx, _rx) = unbounded_channel::<Ev>();
+        let mut ev = EvTx::new(tx, Arc::new(AtomicUsize::new(0)));
+        for _ in 0..=INPUT_QUEUE_MAX / INPUT_COST_MIN {
+            let _ = ev.push_data(b"");
+        }
+        assert!(ev.full);
+        // dropped input after the bound is Ok and queues nothing
+        assert!(ev.push_data(b"more").is_ok());
+        // a closed console task is an error
+        let (tx, rx) = unbounded_channel::<Ev>();
+        drop(rx);
+        let mut ev = EvTx::new(tx, Arc::new(AtomicUsize::new(0)));
+        assert!(ev.push_data(b"x").is_err());
+        assert_eq!(ev.queued.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn backlog_sub_never_wraps() {
+        let backlog = AtomicUsize::new(3);
+        backlog_sub(&backlog, 9);
+        assert_eq!(backlog.load(Ordering::Relaxed), 0);
+    }
 }

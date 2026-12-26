@@ -99,31 +99,107 @@ pub fn close() {
 /// Open HUB_LOG_FILE at 0600.  O_CREAT with an explicit mode rather than a
 /// plain append open, so the mode never depends on the caller's umask, and
 /// the permissions of a file that already exists with looser ones are
-/// tightened — mode only applies on creation.
+/// tightened — mode only applies on creation.  The handle is used only if it
+/// is a regular file with mode 0600 (or made so); a truncating open empties
+/// it only after that check, so a FIFO, device or a file of someone else's
+/// is never written to or cut.  Silent on failure: the logger must not log
+/// about itself.
 fn open_log(truncate: bool) -> Option<File> {
-    let f = OpenOptions::new()
-        .append(!truncate)
-        .write(true)
-        .create(true)
-        .truncate(truncate)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(HUB_LOG_FILE)
-        .ok()?;
-    if let Ok(md) = f.metadata()
-        && md.mode() & 0o777 != 0o600
-    {
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    match open_log_err(HUB_LOG_FILE, truncate) {
+        Ok(f) => Some(f),
+        Err(code) => {
+            log_refused(code);
+            None
+        }
     }
-    Some(f)
+}
+
+/// The refusal stays (a symlinked or foreign log is never followed); it is
+/// said once on stderr, the logger itself cannot log about it.
+fn log_refused(code: i32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!("{}", refused_text(HUB_LOG_FILE, code));
+}
+
+/// The one line of the refusal (C `hub_log_refused`).
+fn refused_text(path: &str, code: i32) -> String {
+    format!(
+        "[WARN] {path}: cannot be used as the log (a symlink, not a regular file, or not \
+         writable: {}); logging is off until it is removed",
+        strerror(code)
+    )
+}
+
+/// strerror(code): the system's words, without the "(os error N)" Rust adds.
+fn strerror(code: i32) -> String {
+    let t = std::io::Error::from_raw_os_error(code).to_string();
+    match t.rfind(" (os error ") {
+        Some(i) => t[..i].to_string(),
+        None => t,
+    }
+}
+
+/// The open and the handle checks; the error is an errno.
+fn open_log_err(path: &str, truncate: bool) -> Result<File, i32> {
+    // O_NONBLOCK: a FIFO in the log's place must not block the open.
+    let f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .map_err(|e| e.raw_os_error().unwrap_or(libc_einval()))?;
+    log_handle_check(&f, truncate)?;
+    Ok(f)
+}
+
+fn libc_einval() -> i32 {
+    nix::errno::Errno::EINVAL as i32
+}
+
+/// The log is tried once before the hub detaches (stderr is the terminal
+/// still): a refusal is said then, once.
+pub fn probe() {
+    drop(open_log(false));
+}
+
+/// True when `f` is a regular file at mode 0600 (tightened if need be); a
+/// truncating caller has it emptied here, after the checks.
+#[cfg(test)]
+fn log_handle_ok(f: &File, truncate: bool) -> bool {
+    log_handle_check(f, truncate).is_ok()
+}
+
+fn log_handle_check(f: &File, truncate: bool) -> Result<(), i32> {
+    let err = |e: std::io::Error| e.raw_os_error().unwrap_or(libc_einval());
+    let md = f.metadata().map_err(err)?;
+    if !md.is_file() {
+        return Err(libc_einval());
+    }
+    if md.mode() & 0o777 != 0o600 {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+    }
+    if truncate {
+        f.set_len(0).map_err(err)?;
+    }
+    Ok(())
 }
 
 use std::os::unix::fs::PermissionsExt;
 
 fn local_time_str() -> String {
-    jiff::ZonedDateTime::now()
-        .strftime("%Y-%m-%d %H:%M:%S")
-        .to_string()
+    // `cstr::now`, not the system clock: the clock-step test hook is in it
+    // (C logs through the hooked time()).
+    let zoned = match jiff::Timestamp::from_second(crate::cstr::now()) {
+        Ok(t) => t.to_zoned_datetime(jiff::tz::TimeZone::system()),
+        Err(_) => jiff::ZonedDateTime::now(),
+    };
+    zoned.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Length of the valid UTF-8 sequence starting at `p`, or 0 when the bytes
@@ -395,6 +471,58 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A symlink or a non-regular file is still refused (nothing followed), with
+    /// the C text; the refusal says what the system said.
+    #[test]
+    fn refused_log_is_named() {
+        let dir = std::env::temp_dir().join(format!("logr{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.join("log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = open_log_err(link.to_str().unwrap(), false).unwrap_err();
+        assert_eq!(err, nix::errno::Errno::ELOOP as i32);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+        assert_eq!(
+            refused_text("./.irchub.log", err),
+            "[WARN] ./.irchub.log: cannot be used as the log (a symlink, not a regular file, or \
+             not writable: Too many levels of symbolic links); logging is off until it is removed"
+        );
+        // a directory in the log's place: EINVAL, as C sets for a non-regular file
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let err = open_log_err(sub.to_str().unwrap(), false).unwrap_err();
+        assert!(err == nix::errno::Errno::EISDIR as i32 || err == nix::errno::Errno::EINVAL as i32);
+        // a plain file opens
+        assert!(open_log_err(target.to_str().unwrap(), false).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_handle_must_be_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("logh{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a regular file: refused, whatever the mode.
+        let d = File::open(&dir).unwrap();
+        assert!(!log_handle_ok(&d, false));
+        assert!(!log_handle_ok(&d, true));
+        // A regular file with loose permissions is tightened; truncation
+        // happens only once the checks passed.
+        let path = dir.join("log");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let f = OpenOptions::new().append(true).open(&path).unwrap();
+        assert!(log_handle_ok(&f, false));
+        assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(f.metadata().unwrap().len(), 4);
+        assert!(log_handle_ok(&f, true));
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sanitize_neutralizes_forged_lines() {

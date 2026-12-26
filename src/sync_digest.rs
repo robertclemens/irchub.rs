@@ -58,13 +58,13 @@ fn lines(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
     packet.split(|&c| c == b'\n').filter(|l| !l.is_empty())
 }
 
-/// sdg_digest(): the digest of `packet`, or None (a kind over SDG_KIND_MAX
-/// bytes, or more than SDG_KINDS_MAX kinds).
+/// sdg_digest(): the digest of `packet`, or None (an invalid kind
+/// or more than SDG_KINDS_MAX kinds).
 pub fn digest(packet: &[u8]) -> Option<Vec<u8>> {
     let mut ls: Vec<(Vec<u8>, usize)> = Vec::new();
     for l in lines(packet) {
         let k = kind_of(l);
-        if k.len() > SDG_KIND_MAX {
+        if !kind_ok(k) {
             return None;
         }
         ls.push((norm(l, blank_field(k)), k.len()));
@@ -213,4 +213,17 @@ pub fn select(packet: &[u8], kinds: &[Vec<u8>], all: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_rejects_invalid_kinds() {
+        for packet in [b"|x".as_slice(), b"a,b|x", b"a\0b|x", b"abcdefghijklmnop|x"] {
+            assert!(digest(packet).is_none());
+        }
+        assert!(digest(b"a|x").is_some());
+    }
 }

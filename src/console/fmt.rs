@@ -1306,7 +1306,7 @@ fn render_bot_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 while k < vers.len() && vers[k].as_slice() != ver {
                     k += 1;
                 }
-                if k == vers.len() && vers.len() < 64 {
+                if k == vers.len() && vers.len() < crate::consts::MAX_BOTS {
                     vers.push(ver.to_vec());
                     vcnt.push(0);
                 }
@@ -1695,7 +1695,15 @@ fn render_flood_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let right = snp(48, cat(&[&num(t.nr() as i64), b" live"]));
     title(ctx, out, b"Bot flood ignores", Some(&right));
     if t.nr() == 0 {
-        empty_note(out, "no bot holds an ignore now", None);
+        empty_note(
+            out,
+            if rep.res.rvs("bot").is_some() {
+                "that bot holds no ignore now"
+            } else {
+                "no bot holds an ignore now"
+            },
+            None,
+        );
         return;
     }
     t.render(ctx, out);
@@ -1719,9 +1727,22 @@ fn render_flood_clear(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             r.rvs("uuid").unwrap_or(b"?"),
         ]),
     );
+    let hubs = r.rvi("hubs", 0);
+    if !r.rvb("here") && hubs == 0 {
+        line(
+            out,
+            RL_WARN,
+            &[b" ", glyph(ctx, G_WARN), b" Flood clear not sent   ", &subj],
+        );
+        warn(
+            ctx,
+            out,
+            b"it is not on this hub and no other hub could be asked: nothing was sent",
+        );
+        return;
+    }
     ok(ctx, b"Flood clear sent", Some(&subj), out);
     let src = r.rvs("source").unwrap_or(b"?");
-    let hubs = r.rvi("hubs", 0);
     let e = if src == b"all" {
         b"every ignore, and quiet mode ends".to_vec()
     } else {
@@ -1730,13 +1751,11 @@ fn render_flood_clear(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     effect(ctx, out, &e);
     let e = if r.rvb("here") {
         "it is connected to this hub: it drops them now and reports back".to_string()
-    } else if hubs != 0 {
+    } else {
         format!(
             "it is not on this hub: {hubs} other hub{} asked to pass it on",
             if hubs == 1 { "" } else { "s" }
         )
-    } else {
-        "no other hub is linked now: nothing was sent".to_string()
     };
     effect(ctx, out, &snp(200, e.into_bytes()));
 }
@@ -1881,7 +1900,7 @@ fn csn_at(buf: &mut Vec<u8>, o: usize, cap: usize, text: &[u8]) -> usize {
 /// stands now (the up links): (parts the up links leave, layout, split,
 /// partial).  C `mesh_topology`.
 #[allow(clippy::needless_range_loop)] // the matrices are indexed both ways
-fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
+fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>, usize) {
     let nodes = mesh_nodes(rep);
     let nn = nodes.len();
     let mut conf = vec![[false; 64]; 64];
@@ -1910,6 +1929,13 @@ fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
         }
     }
     let edges: usize = deg[..nn].iter().sum::<usize>() / 2;
+    // configured links no end reports up (the matrix shows them down)
+    let mut down = 0usize;
+    for a in 0..nn {
+        for b in a + 1..nn {
+            down += usize::from(conf[a][b] && !up[a][b]);
+        }
+    }
     let comps = |g: &Vec<[bool; 64]>| -> (usize, [i32; 64]) {
         let mut seen = [-1i32; 64];
         let mut n = 0;
@@ -1969,21 +1995,32 @@ fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut partial: Vec<u8> = Vec::new();
     let mut o = 0usize;
     let mut miss = 0;
+    let mut listed = 0;
     for a in 0..nn {
         if reported[a] {
             continue;
         }
         if miss < 2 {
+            // a name that does not fit whole (5 bytes stay free for " +64") is
+            // left out and counted in the suffix, never cut
             let txt = cat(&[if miss > 0 { b", ".as_slice() } else { b"" }, nodes[a].name]);
             let w = csn_at(&mut partial, o, PCAP, &txt);
-            if w < PCAP - o {
+            if w + 5 <= PCAP - o {
                 o += w;
+                listed += 1;
+            } else {
+                partial.truncate(o);
             }
         }
         miss += 1;
     }
-    if miss > 2 {
-        csn_at(&mut partial, o, PCAP, format!(" +{}", miss - 2).as_bytes());
+    if miss > listed {
+        csn_at(
+            &mut partial,
+            o,
+            PCAP,
+            format!(" +{}", miss - listed).as_bytes(),
+        );
     }
     const SCAP: usize = 256;
     let mut split: Vec<u8> = Vec::new();
@@ -2029,7 +2066,7 @@ fn mesh_topology(rep: &Creply) -> (usize, Vec<u8>, Vec<u8>, Vec<u8>) {
             csn_at(&mut split, o, SCAP, format!(" +{}", nn - shown).as_bytes());
         }
     }
-    (parts, layout, split, partial)
+    (parts, layout, split, partial, down)
 }
 
 #[allow(clippy::needless_range_loop)] // the matrix is indexed both ways
@@ -2134,14 +2171,25 @@ fn render_mesh(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     // its name); the short heads only when the terminal is too narrow.
     let fw = (nw + 2).max(6);
     let full = 3 + nw + 2 + fw * nn as i32 <= ctx.width;
-    let cw = if full { fw } else { 6 };
+    // a short head can be wider than 5 cells (CJK): its column grows to fit
+    let cw: Vec<i32> = nodes
+        .iter()
+        .map(|n| {
+            if full {
+                fw
+            } else {
+                (str_width(&n.shrt) + 1).max(6)
+            }
+        })
+        .collect();
+    let tot: i32 = cw.iter().sum();
     let mut b = Sb::default();
-    if 3 + nw + 2 + cw * nn as i32 <= ctx.width {
+    if 3 + nw + 2 + tot <= ctx.width {
         b.pad(3 + nw + 2);
-        for n in &nodes {
+        for (i, n) in nodes.iter().enumerate() {
             let x = b.w;
             b.a(if full { n.name } else { &n.shrt });
-            b.pad(x + cw);
+            b.pad(x + cw[i]);
         }
         b.emit(out, RL_HEAD);
         for a in 0..nn {
@@ -2162,7 +2210,7 @@ fn render_mesh(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                     G_UNKNOWN
                 };
                 b.a(glyph(ctx, g));
-                b.pad(x + cw);
+                b.pad(x + cw[c]);
             }
             b.emit(out, RL_NORMAL);
         }
@@ -2334,8 +2382,13 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     render_mesh(ctx, rep, out);
     // health: the layout, whether the up links hold it together, the issues
     let mut issues = rep.r.iter().filter(|r| r.is("issue")).count();
-    let (parts, layout, split, partial) = mesh_topology(rep);
+    let (parts, layout, split, partial, down) = mesh_topology(rep);
     if parts > 1 {
+        issues += 1;
+    }
+    // a direct outage is an issue record already; one between other hubs is not
+    let far_down = issues == 0 && down > 0;
+    if far_down {
         issues += 1;
     }
     flines_add(out, RL_NORMAL, b"");
@@ -2378,6 +2431,23 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     title(ctx, out, b"Health", Some(&h));
     if parts > 1 {
         line(out, RL_WARN, &[b"  ", glyph(ctx, G_WARN), b" ", &split]);
+    }
+    if far_down {
+        line(
+            out,
+            RL_WARN,
+            &[
+                b"  ",
+                glyph(ctx, G_WARN),
+                b" ",
+                &num(down),
+                b" configured link",
+                if down == 1 { b" is" } else { b"s are" },
+                b" down between other hubs ",
+                glyph(ctx, G_DASH),
+                b" see the matrix above",
+            ],
+        );
     }
     if !partial.is_empty() {
         line(
@@ -2422,6 +2492,26 @@ fn render_peer_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                     ],
                 );
             }
+        } else if kind == b"clock_skew" {
+            let ms = r.rvi("skew_ms", 0);
+            let secs = num(ms.saturating_abs() / 1000);
+            line(
+                out,
+                RL_WARN,
+                &[
+                    b"  ",
+                    wg,
+                    b" ",
+                    peer_name(r),
+                    b"'s clock is ",
+                    &secs,
+                    b" s ",
+                    if ms > 0 { b"ahead of" } else { b"behind" },
+                    b" this hub's ",
+                    glyph(ctx, G_DASH),
+                    b" check the host clock of the one that is wrong",
+                ],
+            );
         } else if kind == b"unknown_hub" {
             line(
                 out,
@@ -2479,7 +2569,14 @@ fn render_peer_refs(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         t.rvs("uuid").unwrap_or(glyph(ctx, G_DASH)),
         RL_NORMAL,
     );
-    card(out, L, "address", &addr_of(t, 160), RL_NORMAL);
+    // a 253-byte name and its port do not fit 160 bytes
+    card(
+        out,
+        L,
+        "address",
+        &addr_of(t, crate::consts::HUB_HOSTPORT_MAX),
+        RL_NORMAL,
+    );
     card(
         out,
         L,
@@ -2850,6 +2947,43 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         if r.rvb("up") { RL_NORMAL } else { RL_WARN },
     );
     sb.reset();
+    if r.rv("skew_ms").is_some() {
+        // 2.5.7: its clock against this hub's
+        let ms = r.rvi("skew_ms", 0);
+        let a = ms.saturating_abs();
+        let mut v = cat(&[
+            if ms < 0 { b"-" } else { b"+" },
+            &num(a / 1000),
+            b".",
+            &num((a % 1000) / 100),
+            b" s ",
+            if a < 1000 {
+                b"in step".as_slice()
+            } else if ms > 0 {
+                b"ahead of this hub"
+            } else {
+                b"behind this hub"
+            },
+        ]);
+        if r.rvb("skew_warn") {
+            v.extend_from_slice(&cat(&[
+                b" ",
+                glyph(ctx, G_DOT),
+                b" warning above 30 s, clears below 20 s",
+            ]));
+        }
+        card(
+            out,
+            L,
+            "clock",
+            &snp(512, v),
+            if r.rvb("skew_warn") {
+                RL_WARN
+            } else {
+                RL_NORMAL
+            },
+        );
+    }
     if r.rv("bots").is_some() {
         sb.a(&num(r.rvi("bots", 0)));
         if let Some(bl) = r.rvs("bots_list") {
@@ -2902,6 +3036,8 @@ fn render_peer_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         "key",
         "net_id",
         "net_state",
+        "skew_ms",
+        "skew_warn",
         "named",
         "resolved",
         "resolved_at",
@@ -3074,7 +3210,31 @@ fn render_hub_show(ctx: &Ctx, h: &Crec, out: &mut Flines) {
         b"   bots: +hub host:port <key>",
     ]);
     card(out, L, "give to", &v, RL_DIM);
+    // 2.5.7: standing warnings, only while true
+    if !h.rvb("opt_h") {
+        card(
+            out,
+            L,
+            "warning",
+            b"option h is off: any single bot can create admins, opers, usermasks and channels \
+              for the whole network (option set h)",
+            RL_WARN,
+        );
+    }
+    if h.rv("clock_off_ms").is_some() {
+        let ms = h.rvi("clock_off_ms", 0);
+        let v = cat(&[
+            b"this hub's clock is about ",
+            &num(ms.saturating_abs() / 1000),
+            b" s ",
+            if ms > 0 { b"ahead of" } else { b"behind" },
+            b" most linked hubs: console changes are refused until it is fixed (hub stats)",
+        ]);
+        card(out, L, "warning", &snp(512, v), RL_WARN);
+    }
     const KNOWN: &[&str] = &[
+        "opt_h",
+        "clock_off_ms",
         "name",
         "uuid",
         "ver",
@@ -3506,19 +3666,15 @@ fn render_hub_rekeyed(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             b" key <new key>",
         ],
     );
-    let name = r.rv("name").unwrap_or(b"hub");
+    // the display name is not the host the bots dial
     let port = num(r.rvi("port", 0));
     line(
         out,
         RL_NORMAL,
         &[
-            b"  2. on each bot here:   -hub ",
-            name,
-            b":",
+            b"  2. on each bot here:   -hub <host>:",
             &port,
-            b"  then  +hub ",
-            name,
-            b":",
+            b"  then  +hub <host>:",
             &port,
             b" <new key>",
         ],
@@ -3578,7 +3734,24 @@ fn render_tomb_purged(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         ok(ctx, &what, None, out);
     }
     let peers = r.rvi("peers", 0);
-    let p = if peers > 0 {
+    // "queued" / "held" come from a hub that counts them; an older one only
+    // said "peers"
+    let (q, h) = (r.rvi("queued", 0), r.rvi("held", 0));
+    let p = if peers > 0 && r.rvs("queued").is_some() && q < peers {
+        cat(&[
+            b"purge sent to ",
+            &num(q),
+            b" of ",
+            &num(peers),
+            b" linked hubs; ",
+            &num(peers - q),
+            b" not yet (",
+            &num(h),
+            b" wait for their version and get it then, ",
+            &num(peers - q - h),
+            b" not queued: run it again)",
+        ])
+    } else if peers > 0 {
         cat(&[
             b"purge sent to ",
             &num(peers),
@@ -3759,13 +3932,19 @@ fn count_kv(b: &mut Sb, label: &str, n: u64, colx: i32) {
     b.a(&cat(&[s(label), b"  ", &c]));
 }
 
+fn delta_share(full: u64, delta: u64) -> u128 {
+    (u128::from(delta) * 100)
+        .checked_div(u128::from(full) + u128::from(delta))
+        .unwrap_or(0)
+}
+
 /// "delta share  N%" and "saved  <bytes>" for a cfg / tree stats record: the
 /// share of pushes sent as deltas, and the full bytes they stood in for less
 /// what they took.  C `delta_kv`.
 fn delta_kv(b: &mut Sb, r: &Crec) {
     let (full, delta) = (r.rvu("full"), r.rvu("delta"));
     let (of, db) = (r.rvu("delta_of"), r.rvu("delta_bytes"));
-    let share = (delta * 100).checked_div(full + delta).unwrap_or(0);
+    let share = delta_share(full, delta);
     b.pad(24);
     b.a(format!("delta share  {share}%").as_bytes());
     b.pad(48);
@@ -3917,7 +4096,7 @@ impl SSec {
     fn delta(&mut self, r: &Crec) {
         let (full, delta) = (r.rvu("full"), r.rvu("delta"));
         let (of, db) = (r.rvu("delta_of"), r.rvu("delta_bytes"));
-        let share = (delta * 100).checked_div(full + delta).unwrap_or(0);
+        let share = delta_share(full, delta);
         self.text("delta share", format!("{share}%").into_bytes());
         self.text("saved", bytes(of.saturating_sub(db)));
     }
@@ -3967,6 +4146,71 @@ fn render_stats_grid(secs: &[SSec], out: &mut Flines) {
             };
             b.emit(out, role);
         }
+    }
+}
+
+/// 2.5.7: each linked hub's clock against this one's (clock.rs).
+fn render_clocks(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
+    let g = rep.r.iter().find(|x| x.is("clock"));
+    let n = rep.r.iter().filter(|x| x.is("skew")).count();
+    let Some(g) = g else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    flines_add(out, RL_NORMAL, b"");
+    title(
+        ctx,
+        out,
+        b"Peer clocks",
+        Some(if g.rvb("refused") {
+            b"this hub's clock is off: console changes refused".as_slice()
+        } else {
+            b"peer minus this hub (warn above 30 s, clear below 20 s)"
+        }),
+    );
+    for r in rep.r.iter().filter(|x| x.is("skew")) {
+        let v: Vec<u8> = if r.rvb("known") {
+            let ms = r.rvi("ms", 0);
+            let a = ms.saturating_abs();
+            snp(
+                96,
+                cat(&[
+                    if ms < 0 { b"-" } else { b"+" },
+                    &num(a / 1000),
+                    b".",
+                    &num((a % 1000) / 100),
+                    b" s",
+                    if r.rvb("warn") {
+                        b"  warning".as_slice()
+                    } else {
+                        b""
+                    },
+                ]),
+            )
+        } else {
+            snp(
+                96,
+                cat(&[
+                    b"measuring (",
+                    &num(r.rvi("samples", 0)),
+                    b" of ",
+                    &num(crate::consts::SKEW_MIN_SAMPLES as i64),
+                    b" samples)",
+                ]),
+            )
+        };
+        let who = r.rv("who").unwrap_or(b"?");
+        let mut pad = who.to_vec();
+        if pad.len() < 28 {
+            pad.resize(28, b' ');
+        }
+        line(
+            out,
+            if r.rvb("warn") { RL_WARN } else { RL_NORMAL },
+            &[b"  ", &pad, b" ", &v],
+        );
     }
 }
 
@@ -4214,6 +4458,7 @@ fn render_stats(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         }
     }
     render_timers(ctx, rep, ld, out);
+    render_clocks(ctx, rep, out);
     flines_add(out, RL_NORMAL, b"");
     title(ctx, out, b"Traffic by message", Some(b"sorted by bytes"));
     // FM2-6 (review 2026-12-13): each row's bytes and code read once, not
@@ -4590,12 +4835,23 @@ fn acl_covers(pattern: Option<&[u8]>, ip: Option<&[u8]>) -> bool {
     } else {
         128
     };
-    let bits = match sl {
-        Some(sl) => strtoll(&pattern[sl + 1..]).0,
-        None => max,
-    };
-    if !(0..=max).contains(&bits) {
-        return false;
+    let mut bits = max;
+    if let Some(sl) = sl {
+        // the prefix length must be a nonempty run of decimal digits
+        let suf = &pattern[sl + 1..];
+        if suf.is_empty() {
+            return false;
+        }
+        bits = 0;
+        for &d in suf {
+            if !d.is_ascii_digit() {
+                return false;
+            }
+            bits = bits * 10 + i64::from(d - b'0');
+            if bits > max {
+                return false;
+            }
+        }
     }
     let whole = (bits / 8) as usize;
     let rem = bits % 8;
@@ -5014,6 +5270,19 @@ fn render_option_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             b"   clear with option set -",
         ],
     );
+    // 2.5.7: one standing line while h is off
+    if !flags.contains(&b'h') {
+        line(
+            out,
+            RL_WARN,
+            &[
+                b"  ",
+                glyph(ctx, G_WARN),
+                b" option h is off: any single bot can create admins, opers, usermasks and \
+                  channels for the whole network (option set h)",
+            ],
+        );
+    }
 }
 
 fn render_option_set(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
@@ -5056,6 +5325,15 @@ fn user_access(ctx: &Ctx, u: &Crec) -> Vec<u8> {
     }
 }
 
+#[test]
+fn flags_words_small_cap_matches_c() {
+    // C flags_words uses usnprintf with room for the terminating NUL.
+    for flags in [None, Some(b"".as_slice()), Some(b"?".as_slice())] {
+        assert_eq!(flags_words(flags, 1), b"");
+        assert_eq!(flags_words(flags, 5), b"no f");
+    }
+}
+
 /// "chu" -> "channels, opers, upgrades"; "a" -> "full admin".  C
 /// `flags_words` (cap bytes with the NUL).
 fn flags_words(flags: Option<&[u8]>, cap: usize) -> Vec<u8> {
@@ -5079,7 +5357,7 @@ fn flags_words(flags: Option<&[u8]>, cap: usize) -> Vec<u8> {
         }
     }
     if out.is_empty() {
-        out = b"no flags: views only".to_vec();
+        out = snp(cap, b"no flags: views only".to_vec());
     }
     out
 }
@@ -5200,13 +5478,13 @@ fn render_user_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 Some(b"*") => b"* (every channel)",
                 Some(c) => c,
             };
-            let v = snp(160, v.to_vec());
+            // the list itself, not a copy cut to 160 bytes
             let lv = if u.rvs("chans").is_some() {
                 RL_NORMAL
             } else {
                 RL_WARN
             };
-            card(out, L, "channels", &v, lv);
+            card(out, L, "channels", v, lv);
         }
         card(
             out,
@@ -6455,7 +6733,7 @@ fn ban_expiry(ctx: &Ctx, expires: i64, cap: usize) -> Vec<u8> {
         b"expired".to_vec()
     } else {
         let w = when(expires, ctx.now);
-        let sp = span(expires - ctx.now);
+        let sp = span(expires.saturating_sub(ctx.now));
         snp(cap, cat(&[&w, b" ", glyph(ctx, G_DOT), b" in ", &sp]))
     }
 }
@@ -6522,8 +6800,111 @@ fn pool_state_text(c: &Crec) -> Vec<u8> {
         )
     } else if st == b"disabled" {
         b"disabled".to_vec()
-    } else {
+    } else if st == b"ok" {
         b"ok".to_vec()
+    } else {
+        b"unknown".to_vec()
+    }
+}
+
+/// The TLS column of a server row (2.5.7): verify, noverify, off, checking (no
+/// record yet, on the TLS port) or NEEDS TLS (off, but a bot's plain connect
+/// got a TLS alert).  A hub older than 2.5.7 sends no tls key: a dash.
+fn pool_tls_cell(c: &Crec) -> Vec<u8> {
+    let t = c.rvs("tls");
+    snp(
+        24,
+        match t {
+            None => b"-".to_vec(),
+            Some(_) if c.rvb("needs_tls") => b"NEEDS TLS".to_vec(),
+            Some(t) => t.to_vec(),
+        },
+    )
+}
+
+/// The warnings under the table that go with a row's TLS state (2.5.7).
+fn pool_tls_notes(ctx: &Ctx, c: &Crec, out: &mut Flines) {
+    let Some(tls) = c.rvs("tls") else {
+        return;
+    };
+    let host: &[u8] = c.rv("host").unwrap_or(b"?");
+    let last: &[u8] = c.rvs("tls_last").unwrap_or(b"");
+    let why = c.rvs("tls_reason");
+    let sub = snp(300, cat(&[host, b":", &num(c.rvi("port", 0))]));
+    let failed = last == b"bad" || last == b"err";
+    let paren = |lead: &[u8]| -> Vec<u8> {
+        match why {
+            Some(w) => cat(&[lead, b" (", w, b")"]),
+            None => lead.to_vec(),
+        }
+    };
+    if c.rvb("needs_tls") {
+        let w = snp(
+            480,
+            cat(&[&sub, b" expects TLS, but tls is off: bots cannot connect"]),
+        );
+        warn(ctx, out, &w);
+        hint(out, &snp(200, cat(&[b"server set ", &sub, b" tls=verify"])));
+    } else if tls == b"noverify" && c.rv("tls_by").filter(|v| !v.is_empty()) == Some(b"auto") {
+        if last == b"ok" {
+            // the warning becomes a note: the certificate checks out now
+            let w = snp(
+                480,
+                cat(&[
+                    b"note: the certificate of ",
+                    &sub,
+                    b" now checks out; verify is safe",
+                ]),
+            );
+            line(out, RL_DIM, &[b"   ", &w]);
+        } else {
+            let w = snp(480, cat(&[&sub, &paren(b": certificate not verified")]));
+            warn(ctx, out, &w);
+            if let Some(n) = c.rvs("tls_names") {
+                let w = snp(480, cat(&[b"certificate names: ", n]));
+                line(out, RL_WARN, &[b"     ", &w]);
+            }
+            line(
+                out,
+                RL_WARN,
+                &[b"     set to noverify by the 2.5.7 upgrade: encrypted, but the server's identity is unchecked"],
+            );
+        }
+        hint(out, &snp(200, cat(&[b"server set ", &sub, b" tls=verify"])));
+    } else if tls == b"verify" && failed {
+        let w = snp(
+            480,
+            cat(&[
+                &sub,
+                &paren(b": certificate refused"),
+                b": bots cannot connect",
+            ]),
+        );
+        warn(ctx, out, &w);
+        if let Some(n) = c.rvs("tls_names") {
+            let w = snp(480, cat(&[b"certificate names: ", n]));
+            line(out, RL_WARN, &[b"     ", &w]);
+        }
+        hint(
+            out,
+            &snp(
+                200,
+                cat(&[
+                    b"server set ",
+                    &sub,
+                    b" tls=noverify   (or fix the certificate)",
+                ]),
+            ),
+        );
+    } else if tls == b"checking" {
+        let w = snp(
+            480,
+            cat(&[
+                &sub,
+                b": checking: bots use TLS and any certificate while they test it; verify is set after a day of good checks, noverify at once on a bad one",
+            ]),
+        );
+        line(out, RL_DIM, &[b"   ", &w]);
     }
 }
 
@@ -6567,9 +6948,10 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         return;
     }
     rows.sort_by(pool_row_cmp);
-    const COLS: [Col; 9] = [
+    const COLS: [Col; 10] = [
         col("HOST", b'L', 1),
         col("PORT", b'R', 1),
+        col("TLS", b'L', 1),
         col("NETWORK", b'L', 1),
         col("STATE", b'L', 1),
         col("BOTS", b'R', 1),
@@ -6579,7 +6961,7 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         col("MODIFIED", b'L', 2),
     ];
     let mut t = Tbl::new(&COLS, -1, 1, 1);
-    for c in rows {
+    for &c in &rows {
         let port = num(c.rvi("port", 0));
         let st = pool_state_text(c);
         let (up, conn) = (c.rvi("up", 0), c.rvi("connecting", 0));
@@ -6600,7 +6982,8 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             glyph(ctx, G_DASH).to_vec()
         };
         let when_s = when_ago(ctx, c.rvi("ts", 0), 64);
-        let bad = c.rv("state").is_some_and(|x| x != b"ok");
+        let tls = pool_tls_cell(c);
+        let bad = c.rv("state") != Some(b"ok".as_slice());
         let over = c.rvi("max", 0) > 0 && c.rvi("assigned", 0) > c.rvi("max", 0);
         t.row(
             ctx,
@@ -6609,6 +6992,7 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             &[
                 c.rv("host"),
                 Some(&port),
+                Some(&tls),
                 Some(netn),
                 Some(&st),
                 Some(&bots),
@@ -6620,6 +7004,9 @@ fn render_pool_list(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         );
     }
     t.render(ctx, out);
+    for &c in &rows {
+        pool_tls_notes(ctx, c, out);
+    }
     if usable == 0 {
         warn(
             ctx,
@@ -6845,7 +7232,7 @@ fn render_pool_order(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 None => glyph(ctx, G_DASH).to_vec(),
             }
         };
-        let slot = if c.rvi("slots", 1) > 1 {
+        let slot = if c.rvi("slots", 1) > 1 && (0..c.rvi("slots", 1)).contains(&c.rvi("slot", 0)) {
             snp(
                 32,
                 cat(&[&num(c.rvi("slot", 0) + 1), b" of ", &num(c.rvi("slots", 1))]),
@@ -7048,7 +7435,9 @@ fn render_pool_rebalance(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 96,
                 cat(&[
                     &num(r.rvi("moved", 0)),
-                    b" moved in ",
+                    b" of ",
+                    &num(r.rvi("queued", r.rvi("moved", 0))),
+                    b" queued moves confirmed in ",
                     &num(waves),
                     b" wave",
                     pl(waves),
@@ -7098,7 +7487,8 @@ fn render_network_show(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     let (peers, bots, held) = (r.rvi("peers", 0), r.rvi("bots", 0), r.rvi("held", 0));
     // peers = the other hubs this one is configured with, bots = every bot in
     // the network's store: the hub count includes this hub
-    let hubs = peers + 1;
+    let peers = peers.max(0);
+    let hubs = peers.saturating_add(1);
     let v = cat(&[
         &num(hubs),
         b" hub",
@@ -7234,13 +7624,6 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
     if moved {
         let np = r.rvi("port", 0);
         let op = r.rvi("was_port", 0);
-        let tls: &[u8] = if np == 6697 {
-            b" (TLS)"
-        } else if op == 6697 {
-            b" (no TLS)"
-        } else {
-            b""
-        };
         let mv = cat(&[
             b"was port ",
             &num(op),
@@ -7248,7 +7631,6 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             glyph(ctx, G_DOT),
             b" bots on it stay until they disconnect, then dial ",
             &num(np),
-            tls,
         ]);
         effect(ctx, out, &mv);
     }
@@ -7291,6 +7673,32 @@ fn render_pool_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             ])
         };
         effect(ctx, out, &snp(160, ph));
+        if let Some(t) = r.rvs("tls") {
+            // 2.5.7: the reply says which TLS setting is in force, and when it is
+            // the default because none was typed
+            let tl = if r.rvb("tls_default") {
+                cat(&[
+                    b"tls ",
+                    t,
+                    b": no tls= given, so plain text on every port (server set ",
+                    &subj,
+                    b" tls=verify)",
+                ])
+            } else if t == b"checking" {
+                b"tls checking: TLS with any certificate while the bots check it".to_vec()
+            } else {
+                cat(&[
+                    b"tls ",
+                    t,
+                    if t == b"noverify" {
+                        b": encrypted, but the server's identity is unchecked".as_slice()
+                    } else {
+                        b""
+                    },
+                ])
+            };
+            effect(ctx, out, &snp(200, tl));
+        }
     }
     push_effects(ctx, r, out);
 }
@@ -8044,6 +8452,7 @@ fn render_upg_current(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         } else {
             card(out, L, "roll-up plan", b"none", RL_NORMAL);
         }
+        upg_rolled(ctx, rep, L, out); // roll-up outcomes do not need a run
         if r.rvb("frozen") {
             warn(
                 ctx,
@@ -8661,7 +9070,8 @@ fn render_network_tree(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         if !h && !b {
             continue;
         }
-        let depth = atoi(pos(r, 0)).clamp(0, 8);
+        let raw = atoi(pos(r, 0));
+        let depth = raw.clamp(0, 8);
         let mut n = Sb::default();
         n.rep(b"  ", depth);
         if h {
@@ -8679,11 +9089,11 @@ fn render_network_tree(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
         } else {
             let mut last = true;
             for x in &rep.r[i + 1..] {
-                if x.is("B") && atoi(pos(x, 0)) == depth {
+                if x.is("B") && atoi(pos(x, 0)) == raw {
                     last = false;
                     break;
                 }
-                if !x.is("B") || atoi(pos(x, 0)) < depth {
+                if !x.is("B") || atoi(pos(x, 0)) < raw {
                     break;
                 }
             }
@@ -8809,17 +9219,30 @@ fn render_bot_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 pl(hubs)
             )
         } else {
-            let subj = cat(&[r.rv("nick").unwrap_or(b"?"), b"  ", uuid]);
-            ok(ctx, b"Full config queued", Some(&snp(256, subj)), out);
-            if here != 0 {
-                "it is connected to this hub: sent now".to_string()
-            } else if hubs != 0 {
-                format!(
-                    "it is not on this hub: {hubs} other hub{} asked to send it",
-                    pl(hubs)
-                )
+            let subj = snp(256, cat(&[r.rv("nick").unwrap_or(b"?"), b"  ", uuid]));
+            if here == 0 && hubs == 0 {
+                line(
+                    out,
+                    RL_WARN,
+                    &[
+                        b" ",
+                        glyph(ctx, G_WARN),
+                        b" Full config not queued   ",
+                        &subj,
+                    ],
+                );
+                "it is not on this hub, and no other hub is linked to ask: nothing was sent"
+                    .to_string()
             } else {
-                "it is not on this hub, and no other hub is linked to ask".to_string()
+                ok(ctx, b"Full config queued", Some(&subj), out);
+                if here != 0 {
+                    "it is connected to this hub: sent now".to_string()
+                } else {
+                    format!(
+                        "it is not on this hub: {hubs} other hub{} asked to send it",
+                        pl(hubs)
+                    )
+                }
             }
         };
         effect(ctx, out, &snp(192, e.into_bytes()));
@@ -8983,10 +9406,12 @@ fn render_peer_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             );
         }
     } else {
-        let peers = r.rvi("peers", 0);
+        // the hubs the sync was queued for, not the linked ones
+        let mut peers = 0i64;
         let mut names = Sb::default();
         let mut skipped = Sb::default();
         for p in rep.r.iter().filter(|p| p.is("peer")) {
+            peers += i64::from(p.rvb("sent"));
             let b = if p.rvb("sent") {
                 &mut names
             } else {
@@ -9002,8 +9427,8 @@ fn render_peer_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
             cat(&[b"Full sync sent to ", &num(peers), b" other hub", pl(peers)]),
         );
         ok(ctx, &what, names.opt(), out);
-        let sz = bytes(r.rvi("bytes", 0) as u64);
-        let c = count(r.rvi("records", 0) as u64);
+        let sz = u64::try_from(r.rvi("bytes", 0)).map_or_else(|_| b"unavailable".to_vec(), bytes);
+        let c = u64::try_from(r.rvi("records", 0)).map_or_else(|_| b"unavailable".to_vec(), count);
         effect(
             ctx,
             out,
@@ -9015,7 +9440,7 @@ fn render_peer_change(ctx: &Ctx, rep: &Creply, out: &mut Flines) {
                 &skipped.p,
                 b" ",
                 if many { b"are" } else { b"is" },
-                b" down and ",
+                b" down or not ready and ",
                 if many { b"were" } else { b"was" },
                 b" skipped",
             ]);
@@ -9183,7 +9608,10 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_peer_show(ctx, rep, out);
     } else if c == b"peer.refs" {
         render_peer_refs(ctx, rep, out);
-    } else if has(b"peer.") || c == b"mesh.synced" {
+    } else if matches!(
+        c,
+        b"peer.added" | b"peer.removed" | b"peer.set" | b"mesh.synced"
+    ) {
         render_peer_change(ctx, rep, out);
     } else if c == b"hub.show" {
         render_hub_show(ctx, &rep.res, out);
@@ -9255,7 +9683,16 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
         render_upg_history(ctx, rep, out);
     } else if c == b"upg.run" {
         render_upg_run(ctx, rep, out);
-    } else if has(b"upg.") || c == b"cron.set" {
+    } else if matches!(
+        c,
+        b"upg.started"
+            | b"upg.aborted"
+            | b"upg.continued"
+            | b"upg.keep"
+            | b"upg.abort_sent"
+            | b"upg.forgotten"
+            | b"cron.set"
+    ) {
         // FM2-2
         render_upg_change(ctx, rep, out);
     } else if c == b"network.tree" {
@@ -9272,6 +9709,91 @@ pub fn reply(ctx: &Ctx, rep: &Creply, _words: &[u8], out: &mut Flines) {
 
 #[cfg(test)]
 mod traffic_tests {
+    /// tls1222_ui_probe list_render(): the server list with the TLS column and notes
+    #[test]
+    fn server_list_shows_tls_column_and_warnings() {
+        let rep = "ok|pool.list|net=main|name=Net|usable=4|idle=0|maxperhost=0|mph_set=0|orderbots=3|room=-1|over=0|unplaced=0|count=5\n\
+server|uuid=11111111-2222-4333-8444-555555555551|host=irc1.example.net|port=6697|weight=1|max=0|state=ok|up=2|connecting=0|assigned=2|ts=1|tls=verify|tls_by=admin\n\
+server|uuid=11111111-2222-4333-8444-555555555552|host=irc2.example.net|port=6697|weight=1|max=0|state=ok|up=1|connecting=0|assigned=1|ts=1|tls=noverify|tls_by=auto|tls_last=bad|tls_reason=self-signed certificate\n\
+server|uuid=11111111-2222-4333-8444-555555555553|host=irc3.example.net|port=6667|weight=1|max=0|state=ok|up=0|connecting=0|assigned=0|ts=1|tls=off|tls_by=admin\n\
+server|uuid=11111111-2222-4333-8444-555555555554|host=irc4.example.net|port=9999|weight=1|max=0|state=ok|up=0|connecting=0|assigned=0|ts=1|tls=off|tls_by=admin|needs_tls=1\n\
+server|uuid=11111111-2222-4333-8444-555555555555|host=irc5.example.net|port=6697|weight=1|max=0|state=ok|up=0|connecting=0|assigned=0|ts=1|tls=checking\n";
+        let r = creply_parse(rep.as_bytes());
+        for width in [80, 100, 140] {
+            let mut out = Vec::new();
+            reply(&test_ctx(0, width), &r, b"server list", &mut out);
+            wrap(&mut out, width);
+            let all = text_of(&out).join("\n");
+            // the notes wrap at narrow widths: compare them with the breaks folded
+            let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(all.contains("TLS"), "{all}");
+            for w in ["verify", "noverify", "NEEDS TLS", "checking"] {
+                assert!(all.contains(w), "{w}\n{all}");
+            }
+            assert!(flat.contains(
+                "irc2.example.net:6697: certificate not verified (self-signed certificate)"
+            ));
+            assert!(flat.contains("set to noverify by the 2.5.7 upgrade: encrypted, but the server's identity is unchecked"), "{width}\n{all}");
+            assert!(all.contains("hint  server set irc2.example.net:6697 tls=verify"));
+            assert!(flat.contains(
+                "irc4.example.net:9999 expects TLS, but tls is off: bots cannot connect"
+            ));
+            assert!(all.contains("hint  server set irc4.example.net:9999 tls=verify"));
+            assert!(!all.contains("irc1.example.net:6697: certificate"));
+            assert!(!all.contains("irc3.example.net:6667:"));
+            for l in all.lines() {
+                assert!(str_width(l.as_bytes()) <= width + 4, "{l}");
+            }
+        }
+    }
+
+    fn test_ctx(now: i64, width: i32) -> Ctx<'static> {
+        Ctx {
+            width,
+            height: 0,
+            ascii: true,
+            now,
+            admin: b"",
+            ip: b"",
+            hubname: b"",
+            mode: 0,
+            session_log: b"",
+            upg_sel: b"",
+        }
+    }
+
+    #[test]
+    fn delta_percentage_handles_large_counters() {
+        assert_eq!(delta_share(0, 0), 0);
+        assert_eq!(delta_share(u64::MAX, u64::MAX), 50);
+        assert_eq!(delta_share(0, u64::MAX), 100);
+        let rep =
+            creply_parse(b"ok|stats\ncfg|full=18446744073709551615|delta=18446744073709551615");
+        for width in [80, 120] {
+            let mut out = Vec::new();
+            render_stats(&test_ctx(0, width), &rep, &mut out);
+            assert!(out.iter().any(|l| l.text.windows(3).any(|s| s == b"50%")));
+        }
+    }
+
+    #[test]
+    fn expiry_duration_saturates() {
+        let ctx = test_ctx(-1, 80);
+        let text = ban_expiry(&ctx, i64::MAX, 96);
+        assert!(text.ends_with(&span(i64::MAX)));
+    }
+
+    #[test]
+    fn negative_sync_counts_are_unavailable() {
+        let rep = creply_parse(b"ok|mesh.synced|peers=1|bytes=-1|records=-1");
+        let mut out = Vec::new();
+        reply(&test_ctx(0, 80), &rep, b"", &mut out);
+        assert!(
+            out.iter()
+                .any(|l| l.text.windows(19).any(|s| s == b"unavailable records"))
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -9279,5 +9801,417 @@ mod traffic_tests {
         let total = u128::from(u64::MAX) + 1;
         assert_eq!(count_wide(total, 56), b"18,446,744,073,709,551,616");
         assert_eq!(bytes_wide(total), b"16777216.00 TiB");
+    }
+
+    fn text_of(out: &Flines) -> Vec<String> {
+        out.iter()
+            .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn mesh_compact_columns_follow_head_width() {
+        let rep = creply_parse(
+            "ok|mesh.x\nself|uuid=u1|name=日本語中文\npeer|uuid=u2|name=韓国語中文\npeer|uuid=u3|name=英語中国文\nlink|a=u1|b=u2|state=up|b_name=x\nlink|a=u1|b=u3|state=down|b_name=x"
+                .as_bytes(),
+        );
+        let mut out = Vec::new();
+        render_mesh(&test_ctx(0, 50), &rep, &mut out);
+        let lines = text_of(&out);
+        for l in lines.iter().filter(|l| !l.contains("link up")) {
+            assert!(str_width(l.as_bytes()) <= 50, "{l}");
+        }
+        // heads are 10 cells wide: columns are 11 cells apart, glyphs
+        // sit under their own head
+        let head = lines
+            .iter()
+            .find(|l| l.contains("韓国語中文") && l.trim_start().starts_with("日本"))
+            .unwrap();
+        let (a, b) = (
+            head.find("日本語中文").unwrap(),
+            head.find("韓国語中文").unwrap(),
+        );
+        assert_eq!(str_width(&head.as_bytes()[a..b]), 11);
+    }
+
+    fn render_text(text: &str, width: i32) -> String {
+        let rep = creply_parse(text.as_bytes());
+        let mut out = Vec::new();
+        reply(&test_ctx(0, width), &rep, b"", &mut out);
+        text_of(&out).join("\n")
+    }
+
+    #[test]
+    fn acl_prefix_suffix_must_be_decimal() {
+        let ip = Some(b"10.1.2.3".as_slice());
+        assert!(acl_covers(Some(b"10.0.0.0/8"), ip));
+        assert!(acl_covers(Some(b"10.1.2.3"), ip));
+        for bad in [
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "10.0.0.0/ 8",
+            "10.0.0.0/8x",
+            "10.0.0.0/-1",
+            "10.0.0.0/33",
+        ] {
+            assert!(!acl_covers(Some(bad.as_bytes()), ip), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pool_state_unknown_is_not_ok() {
+        for rec in ["server|host=a|port=1|state=future", "server|host=a|port=1"] {
+            let t = render_text(&format!("ok|pool.list|count=1|usable=1\n{rec}"), 100);
+            assert!(t.contains("unknown"), "{t}");
+        }
+        let t = render_text(
+            "ok|pool.list|count=1|usable=1\nserver|host=a|port=1|state=ok",
+            100,
+        );
+        assert!(!t.contains("unknown"), "{t}");
+    }
+
+    #[test]
+    fn server_order_slot_is_range_checked() {
+        for slot in ["9223372036854775807", "-1", "3"] {
+            let t = render_text(
+                &format!("ok|pool.order\norder|nick=n|slots=3|slot={slot}|link=up"),
+                100,
+            );
+            assert!(!t.contains(" of 3"), "{t}");
+        }
+        let t = render_text("ok|pool.order\norder|nick=n|slots=3|slot=2|link=up", 100);
+        assert!(t.contains("3 of 3"), "{t}");
+    }
+
+    #[test]
+    fn network_show_peer_count_is_bounded() {
+        let t = render_text(
+            "ok|network.show|state=sealed|peers=9223372036854775807|bots=0",
+            100,
+        );
+        assert!(t.contains("9223372036854775807 hubs"), "{t}");
+        let t = render_text("ok|network.show|state=sealed|peers=-5|bots=0", 100);
+        assert!(t.contains("1 hub,"), "{t}");
+    }
+
+    #[test]
+    fn tree_last_child_uses_raw_depth() {
+        let t = render_text(
+            "ok|network.tree\nH|0|hub|u0|1|0|v|c|1\nB|9|first|u1|v|s|0|c|1\nB|9|second|u2|v|s|0|c|1",
+            100,
+        );
+        let l: Vec<&str> = t.lines().collect();
+        let first = l.iter().find(|x| x.contains("first")).unwrap();
+        let second = l.iter().find(|x| x.contains("second")).unwrap();
+        let mark = |x: &str, n: &str| x[..x.find(n).unwrap()].trim_end().chars().last().unwrap();
+        assert_ne!(mark(first, "first"), mark(second, "second"), "{t}");
+    }
+
+    #[test]
+    fn unknown_success_codes_render_generically() {
+        for code in ["upg.future", "peer.future"] {
+            let t = render_text(&format!("ok|{code}|x=1"), 100);
+            assert!(t.contains(code), "{t}");
+        }
+        let t = render_text("ok|upg.forgotten|had=1|bot_ver=2.5.6|peers=1", 100);
+        assert!(t.contains("Roll-up plan forgotten"), "{t}");
+    }
+}
+
+#[cfg(test)]
+mod clock1222_tests {
+    //! clock1222_ui_probe.c: what the console shows -- the option h warning, the
+    //! peer clock block of hub stats, the peer card line, the clock_skew health
+    //! line, the refusal an admin gets.
+    use super::*;
+
+    fn render(text: &str) -> String {
+        let rep = creply_parse(text.as_bytes());
+        let ctx = Ctx {
+            width: 140,
+            height: 0,
+            ascii: true,
+            now: 1_700_000_000,
+            admin: b"",
+            ip: b"",
+            hubname: b"",
+            mode: 0,
+            session_log: b"",
+            upg_sel: b"",
+        };
+        let mut out = Vec::new();
+        reply(&ctx, &rep, b"", &mut out);
+        out.iter()
+            .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn shows(text: &str, needle: &str) -> bool {
+        let r = render(text);
+        r.contains(needle) || {
+            eprintln!("missing {needle:?} in:\n{r}");
+            false
+        }
+    }
+
+    fn absent(text: &str, needle: &str) -> bool {
+        let r = render(text);
+        !r.contains(needle) || {
+            eprintln!("unexpected {needle:?} in:\n{r}");
+            false
+        }
+    }
+
+    #[test]
+    fn option_warning() {
+        let w = "option h is off: any single bot can create admins";
+        assert!(shows("ok|option.list|flags=", w));
+        assert!(shows("ok|option.list|flags=F|ts=100", w));
+        assert!(absent("ok|option.list|flags=h|ts=1", w));
+        assert!(absent("ok|option.list|flags=hF|ts=100", w));
+        // the card of this hub
+        assert!(shows("ok|hub.show|name=a|uuid=u|ver=2.5.7|opt_h=0", w));
+        assert!(absent("ok|hub.show|name=a|uuid=u|ver=2.5.7|opt_h=1", w));
+    }
+
+    #[test]
+    fn clock_lines() {
+        // the card: only while this hub's clock is refused; clock_off_ms = ours - theirs
+        assert!(shows(
+            "ok|hub.show|name=a|uuid=u|opt_h=1|clock_off_ms=-252000",
+            "this hub's clock is about 252 s behind most linked hubs: console changes are refused"
+        ));
+        assert!(shows(
+            "ok|hub.show|name=a|uuid=u|opt_h=1|clock_off_ms=90000",
+            "this hub's clock is about 90 s ahead of most linked hubs"
+        ));
+        assert!(absent(
+            "ok|hub.show|name=a|uuid=u|opt_h=1",
+            "this hub's clock is about"
+        ));
+        // a peer card: the line, with and without the warning
+        assert!(shows(
+            "ok|peer.show\npeer|n=1|uuid=p|name=b|up=1|skew_ms=-1500",
+            "-1.5 s behind this hub"
+        ));
+        assert!(shows(
+            "ok|peer.show\npeer|n=1|uuid=p|name=b|up=1|skew_ms=12300|skew_warn=0",
+            "+12.3 s ahead of this hub"
+        ));
+        assert!(shows(
+            "ok|peer.show\npeer|n=1|uuid=p|name=b|up=1|skew_ms=45000|skew_warn=1",
+            "warning above 30 s, clears below 20 s"
+        ));
+        assert!(shows(
+            "ok|peer.show\npeer|n=1|uuid=p|name=b|up=1|skew_ms=400",
+            "in step"
+        ));
+        assert!(absent("ok|peer.show\npeer|n=1|uuid=p|name=b|up=1", "clock"));
+    }
+
+    /// hub stats: the Peer clocks block
+    #[test]
+    fn stats_block() {
+        let stats = "ok|stats|up=100\nclock|refused=0|known=2|linked=3|mid_ms=500\n\
+skew|who=hub b|known=1|samples=5|ms=45000|warn=1\n\
+skew|who=hub c|known=1|samples=4|ms=-200|warn=0\n\
+skew|who=hub d|known=0|samples=1|warn=0\n";
+        assert!(shows(stats, "Peer clocks"));
+        assert!(shows(
+            stats,
+            "peer minus this hub (warn above 30 s, clear below 20 s)"
+        ));
+        assert!(shows(stats, "+45.0 s  warning"));
+        assert!(shows(stats, "-0.2 s"));
+        assert!(shows(stats, "measuring (1 of 3 samples)"));
+        assert!(absent(stats, "console changes refused"));
+        assert!(shows(
+            "ok|stats|up=100\nclock|refused=1|known=2|linked=2|mid_ms=500\nskew|who=hub b|known=1|samples=5|ms=-250000|warn=1\n",
+            "this hub's clock is off: console changes refused"
+        ));
+        assert!(absent("ok|stats|up=100\n", "Peer clocks"));
+    }
+
+    /// hub list: the Health line for a warned peer
+    #[test]
+    fn health_line() {
+        assert!(shows(
+            "ok|peer.list|configured=1|up=1\nissue|kind=clock_skew|n=1|name=far|skew_ms=-45000\n",
+            "far's clock is 45 s behind this hub's"
+        ));
+        assert!(shows(
+            "ok|peer.list|configured=1|up=1\nissue|kind=clock_skew|n=1|name=far|skew_ms=61000\n",
+            "ahead of"
+        ));
+    }
+
+    /// the refusal an admin gets, as the console prints it
+    #[test]
+    fn refusal_text() {
+        let r = "err|clock.skew|msg=this hub's clock is about 4 min 12 s ahead of the hubs it is linked to \
+(3 of 4 measured, most off by more than 60 s): a change made now would carry a time they refuse \
+or ignore|hint=set this host's clock (ntp/chrony), then retry; views, hub settings, hub and \
+network commands and upgrade abort still work";
+        assert!(shows(r, "4 min 12 s ahead of the hubs it is linked to"));
+        assert!(shows(r, "set this host's clock (ntp/chrony), then retry"));
+    }
+}
+
+#[cfg(test)]
+mod fix1224b_tests {
+    //! fix1224b_con_fmt_probe.c: what the console shows -- the health of a mesh with a link
+    //! down between other hubs, flood clear / bot resync reaching nobody, flood list of one
+    //! bot, a long address in the hub del preview, the rekey steps, an oper's whole channel
+    //! list, roll-up outcomes without a run, the full-sync title, a partial-view list that
+    //! never cuts a name, the version footer of 70 bots.
+    use super::*;
+
+    fn render(text: &str, width: i32) -> String {
+        let rep = creply_parse(text.as_bytes());
+        let ctx = Ctx {
+            width,
+            height: 0,
+            ascii: false,
+            now: 1000,
+            admin: b"",
+            ip: b"",
+            hubname: b"",
+            mode: 0,
+            session_log: b"",
+            upg_sel: b"",
+        };
+        let mut out = Vec::new();
+        reply(&ctx, &rep, b"", &mut out);
+        out.iter()
+            .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn shows(text: &str, width: i32, needle: &str) -> bool {
+        let r = render(text, width);
+        r.contains(needle) || {
+            eprintln!("missing {needle:?} in:\n{r}");
+            false
+        }
+    }
+
+    fn absent(text: &str, width: i32, needle: &str) -> bool {
+        let r = render(text, width);
+        !r.contains(needle) || {
+            eprintln!("unexpected {needle:?} in:\n{r}");
+            false
+        }
+    }
+
+    #[test]
+    fn health_with_a_far_down_link() {
+        let head = "ok|peer.list|configured=2|up=2\nself|uuid=A|name=A|port=1|bots=0\n\
+                    peer|n=1|name=B|uuid=B|ip=1.1.1.1|port=1|up=1\n\
+                    peer|n=2|name=C|uuid=C|ip=2.2.2.2|port=1|up=1\n\
+                    link|a=A|b=B|state=up\nlink|a=A|b=C|state=up\n";
+        let up = format!("{head}link|a=B|b=C|state=up\nlink|a=C|b=B|state=up\n");
+        assert!(shows(&up, 120, "every configured link up"));
+        let down = format!("{head}link|a=B|b=C|state=down\nlink|a=C|b=B|state=down\n");
+        assert!(absent(&down, 120, "every configured link up"));
+        assert!(shows(
+            &down,
+            120,
+            "1 configured link is down between other hubs"
+        ));
+        assert!(shows(&down, 120, "1 issue"));
+    }
+
+    #[test]
+    fn flood_clear_resync_and_list() {
+        let fc = |here: u8, hubs: u8| {
+            format!("ok|flood.clear|nick=b1|uuid=U|source=all|here={here}|hubs={hubs}")
+        };
+        assert!(shows(&fc(0, 0), 100, "Flood clear not sent"));
+        assert!(absent(&fc(0, 0), 100, "quiet mode ends"));
+        assert!(shows(&fc(1, 0), 100, "Flood clear sent"));
+        assert!(shows(&fc(0, 2), 100, "2 other hubs asked"));
+        assert!(shows(
+            "ok|flood.list|bot=U",
+            100,
+            "that bot holds no ignore now"
+        ));
+        assert!(shows("ok|flood.list", 100, "no bot holds an ignore now"));
+        let rs =
+            |here: u8, hubs: u8| format!("ok|bot.resync|uuid=U|nick=b1|here={here}|hubs={hubs}");
+        assert!(shows(&rs(0, 0), 100, "Full config not queued"));
+        assert!(absent(&rs(0, 0), 100, "Full config queued"));
+        assert!(shows(&rs(1, 0), 100, "Full config queued"));
+    }
+
+    #[test]
+    fn texts() {
+        // a 158-byte name and a five-digit port
+        let host = "a".repeat(158);
+        let t = format!("ok|peer.refs|hubs=1\npeer|name=h|uuid=U|ip={host}|port=12345|up=0|fp=x");
+        assert!(shows(&t, 400, &format!("{host}:12345")));
+        let rk = "ok|hub.rekeyed|name=west|uuid=U|port=4000|key=K|fp=F|ssh_fp=S|peers=1|bots=1";
+        assert!(shows(
+            rk,
+            120,
+            "-hub <host>:4000  then  +hub <host>:4000 <new key>"
+        ));
+        assert!(absent(rk, 120, "-hub west"));
+        // four 40-byte channels
+        let ch = (0..4)
+            .map(|i| {
+                format!(
+                    "#{}{}",
+                    (b'a' + i) as char,
+                    "bcdefghijklmnopqrstuvwxyzbcdefghijklmn"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let t = format!("ok|user.show\nuser|name=o|role=oper|chans={ch}|fp=x");
+        assert!(shows(&t, 300, &ch));
+        assert!(shows(
+            "ok|upg.status\nrolled|name=bot1|step=2.5.7|when=100|tries=3|note=timed out",
+            120,
+            "tries: timed out"
+        ));
+        let ms = "ok|mesh.synced|peers=3|records=1|bytes=10\npeer|n=1|name=a|sent=1\n\
+                  peer|n=2|name=b|sent=0\npeer|n=3|name=c|sent=0";
+        assert!(shows(ms, 120, "Full sync sent to 1 other hub"));
+        assert!(shows(
+            ms,
+            120,
+            "b, c are down or not ready and were skipped"
+        ));
+    }
+
+    #[test]
+    fn partial_view_never_cuts_a_name() {
+        let (n1, n2, n3) = ("x".repeat(63), "y".repeat(63), "z".repeat(63));
+        let t = format!(
+            "ok|peer.list|configured=3|up=3\nself|uuid=S|name=S|port=1\n\
+             peer|n=1|name={n1}|uuid=P1|ip=1.1.1.1|port=1|up=1\n\
+             peer|n=2|name={n2}|uuid=P2|ip=1.1.1.2|port=1|up=1\n\
+             peer|n=3|name={n3}|uuid=P3|ip=1.1.1.3|port=1|up=1\n\
+             link|a=S|b=P1|state=up\nlink|a=S|b=P2|state=up\nlink|a=S|b=P3|state=up\n"
+        );
+        assert!(shows(
+            &t,
+            300,
+            &format!("partial view: {n1} +2 reported no links yet")
+        ));
+    }
+
+    #[test]
+    fn version_footer_covers_every_bot() {
+        let mut t = String::from("ok|bot.list|total=70|online=70\n");
+        for i in 0..70 {
+            t.push_str(&format!(
+                "bot|nick=b{i}|uuid=u{i}|online=1|ver=1.0.{i}|base=c|hub=local\n"
+            ));
+        }
+        assert_eq!(render(&t, 4000).matches("×1").count(), 70);
     }
 }
